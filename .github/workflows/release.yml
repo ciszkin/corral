@@ -127,6 +127,16 @@ jobs:
           echo "TAG=$TAG" >> "$GITHUB_ENV"
           echo "Resolved tag=$TAG version=$VERSION"
 
+      - name: Verify curated release notes
+        run: |
+          set -euo pipefail
+          NOTES="release-notes/v${VERSION}.md"
+          if [ ! -s "$NOTES" ]; then
+            echo "::error::missing curated release notes: $NOTES (copy corral-docs/RELEASE-vX.Y.Z.md before tagging)"
+            exit 1
+          fi
+          echo "Using curated release notes: $NOTES"
+
       - name: Run module tests
         run: ./gradlew :corral-common:test :corral-daemon:test :corral-ui:test
 
@@ -248,17 +258,8 @@ jobs:
         run: |
           set -euo pipefail
           ZIP="dist/corral-${VERSION}.zip"
-          NOTES="dist/RELEASE_NOTES.md"
-          {
-            echo "Corral ${VERSION}"
-            echo
-            echo "Unpack \`corral-${VERSION}.zip\` and run \`./install.sh\`; the bundle's files sit at"
-            echo "the zip root, as the installer expects."
-            echo
-            echo "This build was cut by the release workflow from tag \`${TAG}\` and passed the full"
-            echo "gate suite: module tests, the end-to-end, wrapper and install-sandbox suites, and"
-            echo "the installer bundle drift check. Verify the download with the attached \`.sha256\`."
-          } > "$NOTES"
+          NOTES="release-notes/v${VERSION}.md"
+          [ -s "$NOTES" ] || { echo "::error::missing curated release notes: $NOTES"; exit 1; }
           # A `-` in the version marks a pre-release (e.g. -rc1): a release candidate is not a
           # final release and must be labelled `--prerelease`. A plain x.y.z (even 0.x) is a
           # deliberate final cut, so it is not. Nothing else auto-classifies a release.

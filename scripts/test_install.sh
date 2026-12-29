@@ -1265,7 +1265,7 @@ jarof() { # jarof <command line> <jar name>
   printf '%s' "\$_j"
 }
 case "\$cmd" in
-  *CreateShortcut*)
+  *CreateShortcut*Save*)
     # Task 5 app registration: record the shortcut path and fields in a TSV table so uninstall rows
     # (Task 6) can check ownership without a real WScript.Shell. The full command is already logged.
     [ "\${PS_CREATE_FAIL:-0}" = 1 ] && exit 1
@@ -1276,6 +1276,36 @@ case "\$cmd" in
     wd=\$(printf '%s\n' "\$cmd" | sed -n "s/.*WorkingDirectory = '\([^']*\)'.*/\1/p")
     printf '%s\tCorral.lnk\t%s\t%s\t%s\n' "\$dest" "\$tgt" "\$ico" "\$wd" >> "\$SHORTCUTS"
     exit 0;;
+  *CreateShortcut*TargetPath*)
+    # Task 6 unregistration: READ a shortcut's TargetPath (the CreateShortcut call has .TargetPath
+    # but no .Save()). Prints the target for the destination's most recent row, nothing when absent.
+    [ "\${PS_READ_FAIL:-0}" = 1 ] && exit 1
+    dest=Desktop
+    case "\$cmd" in *"GetFolderPath('Programs')"*) dest=Programs;; esac
+    if [ -f "\$SHORTCUTS" ]; then
+      awk -F '\t' -v d="\$dest" '\$1 == d { t = \$3; f = 1 } END { if (f && t != "") print t }' "\$SHORTCUTS" 2>/dev/null
+    fi
+    exit 0;;
+  *Remove-Item*)
+    # Task 6 unregistration: Corral.lnk removal drops the destination's row(s); the folder-only
+    # removal (no Corral.lnk in the command) removes the Corral folder only when empty, i.e. no
+    # Programs shortcut rows remain, and prints RMDIR-OK only when it did so.
+    dest=Desktop
+    case "\$cmd" in *"GetFolderPath('Programs')"*) dest=Programs;; esac
+    case "\$cmd" in
+      *Corral.lnk*)
+        [ "\${PS_REMOVE_FAIL:-0}" = 1 ] && exit 1
+        if [ -f "\$SHORTCUTS" ]; then
+          awk -F '\t' -v d="\$dest" '\$1 != d' "\$SHORTCUTS" > "\$SHORTCUTS.tmp" && mv -f "\$SHORTCUTS.tmp" "\$SHORTCUTS"
+        fi
+        exit 0;;
+      *)
+        if [ -f "\$SHORTCUTS" ] && awk -F '\t' '\$1 == "Programs" { f = 1 } END { exit !f }' "\$SHORTCUTS" 2>/dev/null; then
+          exit 0
+        fi
+        printf 'RMDIR-OK\n'
+        exit 0;;
+    esac;;
   *Stop-Process*)
     ids=\${cmd#*Stop-Process -Id }; ids=\${ids%% *}
     printf 'stop root=%s\n' "\${CORRAL_INSTALL_ROOT:-<unset>}" >> "\$PSLOG"
@@ -5940,6 +5970,231 @@ check "registration: Windows summary names the App registration outcome" bash -c
    grep -qF 'App registration: Add/Remove Programs entry (no console launcher, so no shortcuts)' '$REG/agent.log' && \
    ! grep -qF 'no Start Menu entry' '$REG/both.log' && \
    ! grep -qF 'no Start Menu entry' '$REG/agent.log'"
+
+# ===== unregistration: uninstall removes owned registration, leaves foreign ====================
+# Task 6: a non-sandbox Windows --uninstall checks ownership before removing the Add/Remove
+# Programs entry and the Start Menu/desktop shortcuts. The ARP key is deleted only when its
+# DisplayIcon or UninstallString names this install root; a shortcut is deleted only when its
+# TargetPath is this root's bin\corral-ui.bat; foreign or unreadable pieces are left in place and
+# named, and companions are never invoked or removed. Every scenario starts from reg_reset so the
+# shared reg/ps stub state cannot leak between rows; the install log and uninstall log are separate,
+# and the stub logs are cleared before the uninstall when a row asserts on the uninstall calls only.
+reg_win_uninstall() { # reg_win_uninstall <home> <log> [args...]
+  local home="$1" log="$2"; shift 2
+  env HOME="$home" PATH="$WIN_STUB:$STUB:$PATH" PS_LOG="$TMP/ps.log" CORRAL_UI_JAR="$UI_JAR" \
+    bash "$SRC/install.sh" --home "$home" --uninstall "$@" </dev/null >"$log" 2>&1
+}
+shortcut_set_target() { # shortcut_set_target <Programs|Desktop> <target>
+  local dest="$1" tgt="$2"
+  [ -f "$TMP/ps-shortcuts.tsv" ] || return 0
+  awk -F '\t' -v d="$dest" -v t="$tgt" 'BEGIN { OFS = "\t" } $1 == d { $3 = t } { print }' \
+    "$TMP/ps-shortcuts.tsv" > "$TMP/ps-shortcuts.tsv.tmp" && mv -f "$TMP/ps-shortcuts.tsv.tmp" "$TMP/ps-shortcuts.tsv"
+}
+
+# (a) owned ARP entry and owned shortcuts: all removed and claimed.
+REG_UN_OWNED="$TMP/reg-un-owned"; profile_home "$REG_UN_OWNED"
+reg_reset
+reg_win_run "$REG_UN_OWNED" "$REG/un-owned-install.log" --profile both --ui; rc_reg_un_oi=$?
+dump_on_fail "$rc_reg_un_oi" "$REG/un-owned-install.log"
+: > "$TMP/reg.log"; : > "$TMP/ps.log"
+reg_win_uninstall "$REG_UN_OWNED" "$REG/un-owned.log"; rc_reg_un_o=$?
+dump_on_fail "$rc_reg_un_o" "$REG/un-owned.log"
+check "uninstall: owned ARP key and owned shortcuts are removed" bash -c \
+  "[ '$rc_reg_un_o' -eq 0 ] && \
+   grep -qF 'delete HKCU' '$TMP/reg.log' && \
+   grep -F 'delete HKCU' '$TMP/reg.log' | grep -qF 'Uninstall' && \
+   ! grep -qF 'Uninstall' '$TMP/reg-store.tsv' 2>/dev/null && \
+   grep '^Removed:' '$REG/un-owned.log' | grep -qF 'Add/Remove Programs entry' && \
+   grep '^Removed:' '$REG/un-owned.log' | grep -qF 'Start Menu shortcut (Corral.lnk)' && \
+   grep '^Removed:' '$REG/un-owned.log' | grep -qF 'desktop shortcut (Corral.lnk)' && \
+   grep -qF 'Remove-Item' '$TMP/ps.log' && \
+   grep -qF 'Get-ChildItem' '$TMP/ps.log' && \
+   [ ! -s '$TMP/ps-shortcuts.tsv' ]"
+
+# (b) a foreign ARP key (another install root) is never deleted and is named.
+REG_UN_FOREIGN="$TMP/reg-un-foreign"; profile_home "$REG_UN_FOREIGN"
+reg_reset
+reg_win_run "$REG_UN_FOREIGN" "$REG/un-foreign-install.log" --profile both --ui; rc_reg_un_fi=$?
+dump_on_fail "$rc_reg_un_fi" "$REG/un-foreign-install.log"
+PATH="$STUB:$PATH" MSYS2_ARG_CONV_EXCL='*' MSYS_NO_PATHCONV=1 reg.exe add \
+  'HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Corral' \
+  /v DisplayIcon /t REG_SZ /d 'C:/Other/.corral/corral.ico' /f
+PATH="$STUB:$PATH" MSYS2_ARG_CONV_EXCL='*' MSYS_NO_PATHCONV=1 reg.exe add \
+  'HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Corral' \
+  /v UninstallString /t REG_SZ /d '"C:/Other/bash.exe" "C:/Other/.corral/install.sh" --uninstall' /f
+: > "$TMP/reg.log"
+reg_win_uninstall "$REG_UN_FOREIGN" "$REG/un-foreign.log"; rc_reg_un_f=$?
+dump_on_fail "$rc_reg_un_f" "$REG/un-foreign.log"
+check "uninstall: a foreign ARP key is left in place and named" bash -c \
+  "[ '$rc_reg_un_f' -eq 0 ] && \
+   grep -qF 'Left in place (the Add/Remove Programs entry belongs to another install: C:/Other/.corral/corral.ico)' '$REG/un-foreign.log' && \
+   ! grep -qF 'delete HKCU' '$TMP/reg.log' && \
+   grep -qF 'C:/Other/.corral/corral.ico' '$TMP/reg-store.tsv' && \
+   grep -qF 'C:/Other/.corral/install.sh' '$TMP/reg-store.tsv' && \
+   ! grep '^Removed:' '$REG/un-foreign.log' | grep -qF 'Add/Remove Programs entry'"
+
+# (c) a desktop shortcut pointing at another launcher is left in place and named; the owned Start
+#     Menu shortcut and ARP entry still go.
+REG_UN_SH="$TMP/reg-un-shortcut"; profile_home "$REG_UN_SH"
+reg_reset
+reg_win_run "$REG_UN_SH" "$REG/un-shortcut-install.log" --profile both --ui; rc_reg_un_si=$?
+dump_on_fail "$rc_reg_un_si" "$REG/un-shortcut-install.log"
+shortcut_set_target Desktop 'C:/Other/bin/corral-ui.bat'
+: > "$TMP/reg.log"; : > "$TMP/ps.log"
+reg_win_uninstall "$REG_UN_SH" "$REG/un-shortcut.log"; rc_reg_un_s=$?
+dump_on_fail "$rc_reg_un_s" "$REG/un-shortcut.log"
+check "uninstall: a shortcut pointing at another launcher is left in place" bash -c \
+  "[ '$rc_reg_un_s' -eq 0 ] && \
+   grep -qF 'Left in place (the desktop shortcut points at another launcher: C:/Other/bin/corral-ui.bat)' '$REG/un-shortcut.log' && \
+   grep '^Desktop' '$TMP/ps-shortcuts.tsv' | grep -qF 'C:/Other/bin/corral-ui.bat' && \
+   ! grep -q '^Programs' '$TMP/ps-shortcuts.tsv' && \
+   ! grep '^Removed:' '$REG/un-shortcut.log' | grep -qF 'desktop shortcut' && \
+   grep '^Removed:' '$REG/un-shortcut.log' | grep -qF 'Start Menu shortcut (Corral.lnk)' && \
+   grep '^Removed:' '$REG/un-shortcut.log' | grep -qF 'Add/Remove Programs entry' && \
+   ! grep -qF 'Uninstall' '$TMP/reg-store.tsv' 2>/dev/null"
+
+# (d) no PowerShell on PATH: shortcuts cannot be checked, so they are left and the line says why;
+#     the ARP part still removes when owned (reg.exe is present), and no shell error leaks.
+REG_UN_NP="$TMP/reg-un-no-ps"; profile_home "$REG_UN_NP"
+reg_reset
+reg_win_run "$REG_UN_NP" "$REG/un-nops-install.log" --profile both --ui; rc_reg_un_npi=$?
+dump_on_fail "$rc_reg_un_npi" "$REG/un-nops-install.log"
+REG_NOPPS_STUB="$TMP/reg-un-nops-stub"; rm -rf "$REG_NOPPS_STUB"; mkdir -p "$REG_NOPPS_STUB"
+printf '%s\n' '#!/bin/sh' 'echo "MINGW64_NT-10.0-22631"' > "$REG_NOPPS_STUB/uname"
+cp "$TMP/reg-stub.sh" "$REG_NOPPS_STUB/reg.exe"
+printf '#!/bin/sh\nexec "%s" "$@"\n' "$(command -v tr)" > "$REG_NOPPS_STUB/tr"
+# Keep win_path's rendering identical to the install run (cygpath wins where the host has it; tr's
+# fallback is present too), so the ARP entry is recognised as this root's and removed.
+if command -v cygpath >/dev/null 2>&1; then
+  printf '#!/bin/sh\nexec "%s" "$@"\n' "$(command -v cygpath)" > "$REG_NOPPS_STUB/cygpath"
+fi
+chmod +x "$REG_NOPPS_STUB/uname" "$REG_NOPPS_STUB/reg.exe" "$REG_NOPPS_STUB/tr"
+[ -f "$REG_NOPPS_STUB/cygpath" ] && chmod +x "$REG_NOPPS_STUB/cygpath"
+: > "$TMP/reg.log"; : > "$TMP/ps.log"
+env HOME="$REG_UN_NP" PATH="$REG_NOPPS_STUB:$CORETOOLS" "$BASH_BIN" \
+  "$SRC/install.sh" --home "$REG_UN_NP" --uninstall >"$REG/un-no-ps.log" 2>&1; rc_reg_un_np=$?
+dump_on_fail "$rc_reg_un_np" "$REG/un-no-ps.log"
+check "uninstall: no PowerShell available leaves shortcuts and says so" bash -c \
+  "[ '$rc_reg_un_np' -eq 0 ] && \
+   grep -qF 'Left in place (no PowerShell available, so the Start Menu and desktop shortcuts could not be checked): Corral.lnk' '$REG/un-no-ps.log' && \
+   grep -qF 'shortcut' '$REG/un-no-ps.log' && \
+   grep -q '^Programs' '$TMP/ps-shortcuts.tsv' && grep -q '^Desktop' '$TMP/ps-shortcuts.tsv' && \
+   [ ! -s '$TMP/ps.log' ] && \
+   ! grep -q 'command not found' '$REG/un-no-ps.log' && \
+   grep -qF 'delete HKCU' '$TMP/reg.log' && \
+   ! grep -qF 'Uninstall' '$TMP/reg-store.tsv' 2>/dev/null && \
+   grep '^Removed:' '$REG/un-no-ps.log' | grep -qF 'Add/Remove Programs entry'"
+
+# (e) companions are never invoked or removed by uninstall (package-manager stubs stay silent;
+#     a planted companion-like tool in the install root survives byte-for-byte).
+REG_UN_CP="$TMP/reg-un-companions"; profile_home "$REG_UN_CP"
+reg_reset
+reg_win_run "$REG_UN_CP" "$REG/un-companions-install.log" --profile both --ui; rc_reg_un_cpi=$?
+dump_on_fail "$rc_reg_un_cpi" "$REG/un-companions-install.log"
+printf '#!/bin/sh\necho companion-scrcpy\n' > "$REG_UN_CP/bin/scrcpy"; chmod +x "$REG_UN_CP/bin/scrcpy"
+REG_UN_CP_SHA=$(sha256sum "$REG_UN_CP/bin/scrcpy" | cut -d' ' -f1)
+rm -f "$TMP/pkg.log"; : > "$TMP/reg.log"; : > "$TMP/ps.log"
+env HOME="$REG_UN_CP" PATH="$WIN_STUB:$PKG_STUB:$STUB:$PATH" PS_LOG="$TMP/ps.log" \
+  bash "$SRC/install.sh" --home "$REG_UN_CP" --uninstall --suggest-tools \
+  </dev/null >"$REG/un-companions.log" 2>&1; rc_reg_un_cp=$?
+dump_on_fail "$rc_reg_un_cp" "$REG/un-companions.log"
+check "uninstall: companions are never invoked or removed" bash -c \
+  "[ '$rc_reg_un_cp' -eq 0 ] && \
+   { [ ! -e '$TMP/pkg.log' ] || [ ! -s '$TMP/pkg.log' ]; } && \
+   [ -f '$REG_UN_CP/bin/scrcpy' ] && \
+   [ \"\$(sha256sum '$REG_UN_CP/bin/scrcpy' | cut -d' ' -f1)\" = '$REG_UN_CP_SHA' ] && \
+   ! grep -qF 'Optional companion tools' '$REG/un-companions.log'"
+
+# monitor profile: its Windows install registers ARP + shortcuts, so its uninstall unregisters both.
+REG_UN_MON="$TMP/reg-un-monitor"; profile_home "$REG_UN_MON"
+reg_reset
+reg_win_run "$REG_UN_MON" "$REG/un-mon-install.log" --profile monitor --ui; rc_reg_un_mi=$?
+dump_on_fail "$rc_reg_un_mi" "$REG/un-mon-install.log"
+: > "$TMP/reg.log"; : > "$TMP/ps.log"
+reg_win_uninstall "$REG_UN_MON" "$REG/un-monitor.log" --profile monitor; rc_reg_un_m=$?
+dump_on_fail "$rc_reg_un_m" "$REG/un-monitor.log"
+check "uninstall: monitor profile uninstall removes its owned registration" bash -c \
+  "[ '$rc_reg_un_m' -eq 0 ] && \
+   grep -qF 'delete HKCU' '$TMP/reg.log' && \
+   ! grep -qF 'Uninstall' '$TMP/reg-store.tsv' 2>/dev/null && \
+   grep '^Removed:' '$REG/un-monitor.log' | grep -qF 'Add/Remove Programs entry' && \
+   grep '^Removed:' '$REG/un-monitor.log' | grep -qF 'Start Menu shortcut (Corral.lnk)' && \
+   grep '^Removed:' '$REG/un-monitor.log' | grep -qF 'desktop shortcut (Corral.lnk)' && \
+   [ ! -s '$TMP/ps-shortcuts.tsv' ]"
+
+# agent profile: ARP only, no shortcuts created; uninstall deletes the owned ARP key and claims no
+# shortcut lines.
+REG_UN_AG="$TMP/reg-un-agent"; profile_home "$REG_UN_AG"
+reg_reset
+reg_win_run "$REG_UN_AG" "$REG/un-agent-install.log" --profile agent --url "http://corral-lab:8798"; rc_reg_un_ai=$?
+dump_on_fail "$rc_reg_un_ai" "$REG/un-agent-install.log"
+: > "$TMP/reg.log"; : > "$TMP/ps.log"
+reg_win_uninstall "$REG_UN_AG" "$REG/un-agent.log" --profile agent; rc_reg_un_a=$?
+dump_on_fail "$rc_reg_un_a" "$REG/un-agent.log"
+check "uninstall: agent profile uninstall removes its owned ARP key and claims no shortcuts" bash -c \
+  "[ '$rc_reg_un_a' -eq 0 ] && \
+   grep -qF 'delete HKCU' '$TMP/reg.log' && \
+   ! grep -qF 'Uninstall' '$TMP/reg-store.tsv' 2>/dev/null && \
+   grep '^Removed:' '$REG/un-agent.log' | grep -qF 'Add/Remove Programs entry' && \
+   ! grep -q 'shortcut' '$REG/un-agent.log' && \
+   ! grep -qF 'Remove-Item' '$TMP/ps.log' && \
+   { [ ! -e '$TMP/ps-shortcuts.tsv' ] || [ ! -s '$TMP/ps-shortcuts.tsv' ]; }"
+
+# an unreadable shortcut: read fails, so it is left in place and named; ARP (owned) still goes.
+REG_UN_UR="$TMP/reg-un-unreadable"; profile_home "$REG_UN_UR"
+reg_reset
+reg_win_run "$REG_UN_UR" "$REG/un-unreadable-install.log" --profile both --ui; rc_reg_un_ui=$?
+dump_on_fail "$rc_reg_un_ui" "$REG/un-unreadable-install.log"
+: > "$TMP/reg.log"; : > "$TMP/ps.log"
+env HOME="$REG_UN_UR" PATH="$WIN_STUB:$STUB:$PATH" PS_LOG="$TMP/ps.log" PS_READ_FAIL=1 \
+  bash "$SRC/install.sh" --home "$REG_UN_UR" --uninstall </dev/null >"$REG/un-unreadable.log" 2>&1; rc_reg_un_ur=$?
+dump_on_fail "$rc_reg_un_ur" "$REG/un-unreadable.log"
+check "uninstall: an unreadable shortcut is left in place and named" bash -c \
+  "[ '$rc_reg_un_ur' -eq 0 ] && \
+   grep -qF 'Left in place (the Start Menu shortcut could not be read): Corral.lnk' '$REG/un-unreadable.log' && \
+   grep -qF 'Left in place (the desktop shortcut could not be read): Corral.lnk' '$REG/un-unreadable.log' && \
+   grep -q '^Programs' '$TMP/ps-shortcuts.tsv' && grep -q '^Desktop' '$TMP/ps-shortcuts.tsv' && \
+   ! grep -qF 'Remove-Item' '$TMP/ps.log' && \
+   ! grep '^Removed:' '$REG/un-unreadable.log' | grep -qF 'shortcut' && \
+   grep -qF 'delete HKCU' '$TMP/reg.log'"
+
+# a foreign Start Menu shortcut keeps the Corral folder (never removed while non-empty) and is named;
+# the owned desktop shortcut and ARP entry still go.
+REG_UN_FSM="$TMP/reg-un-foreign-sm"; profile_home "$REG_UN_FSM"
+reg_reset
+reg_win_run "$REG_UN_FSM" "$REG/un-fsm-install.log" --profile both --ui; rc_reg_un_fsmi=$?
+dump_on_fail "$rc_reg_un_fsmi" "$REG/un-fsm-install.log"
+shortcut_set_target Programs 'C:/Other/bin/corral-ui.bat'
+: > "$TMP/reg.log"; : > "$TMP/ps.log"
+reg_win_uninstall "$REG_UN_FSM" "$REG/un-fsm.log"; rc_reg_un_fsm=$?
+dump_on_fail "$rc_reg_un_fsm" "$REG/un-fsm.log"
+check "uninstall: a foreign Start Menu shortcut keeps the Corral folder and names it" bash -c \
+  "[ '$rc_reg_un_fsm' -eq 0 ] && \
+   grep -qF 'Left in place (the Start Menu shortcut points at another launcher: C:/Other/bin/corral-ui.bat)' '$REG/un-fsm.log' && \
+   grep '^Programs' '$TMP/ps-shortcuts.tsv' | grep -qF 'C:/Other/bin/corral-ui.bat' && \
+   ! grep -q '^Desktop' '$TMP/ps-shortcuts.tsv' && \
+   ! grep -qF 'Get-ChildItem' '$TMP/ps.log' && \
+   ! grep '^Removed:' '$REG/un-fsm.log' | grep -qF 'Start Menu shortcut' && \
+   ! grep '^Removed:' '$REG/un-fsm.log' | grep -qF 'Start Menu Corral folder' && \
+   grep '^Removed:' '$REG/un-fsm.log' | grep -qF 'desktop shortcut (Corral.lnk)'"
+
+# a shortcut removal that fails is left in place and named, never claimed removed.
+REG_UN_RMF="$TMP/reg-un-rmfail"; profile_home "$REG_UN_RMF"
+reg_reset
+reg_win_run "$REG_UN_RMF" "$REG/un-rmfail-install.log" --profile both --ui; rc_reg_un_rmi=$?
+dump_on_fail "$rc_reg_un_rmi" "$REG/un-rmfail-install.log"
+: > "$TMP/reg.log"; : > "$TMP/ps.log"
+env HOME="$REG_UN_RMF" PATH="$WIN_STUB:$STUB:$PATH" PS_LOG="$TMP/ps.log" PS_REMOVE_FAIL=1 \
+  bash "$SRC/install.sh" --home "$REG_UN_RMF" --uninstall </dev/null >"$REG/un-rmfail.log" 2>&1; rc_reg_un_rm=$?
+dump_on_fail "$rc_reg_un_rm" "$REG/un-rmfail.log"
+check "uninstall: a shortcut that cannot be removed is left in place and named" bash -c \
+  "[ '$rc_reg_un_rm' -eq 0 ] && \
+   grep -qF 'Left in place (the Start Menu shortcut could not be removed): Corral.lnk' '$REG/un-rmfail.log' && \
+   grep -qF 'Left in place (the desktop shortcut could not be removed): Corral.lnk' '$REG/un-rmfail.log' && \
+   grep -q '^Programs' '$TMP/ps-shortcuts.tsv' && grep -q '^Desktop' '$TMP/ps-shortcuts.tsv' && \
+   ! grep -qF 'Get-ChildItem' '$TMP/ps.log' && \
+   ! grep '^Removed:' '$REG/un-rmfail.log' | grep -qF 'shortcut' && \
+   grep -qF 'delete HKCU' '$TMP/reg.log'"
 
 # ===== review 43 §3: the README's cutover links must resolve where the README is =====
 # README.md is shipped verbatim in the bundle, so its [CUTOVER.md](CUTOVER.md#updates) link has to

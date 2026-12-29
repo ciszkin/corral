@@ -2133,6 +2133,144 @@ EOF
   fi
   remove_shim "$BIN_DIR/corral-daemon.bat" "$MARKER_DAEMON_BAT" '~/bin/corral-daemon.bat'
 }
+
+# Git Bash rewrites native-program arguments that start with `/` (e.g. `/v` and `/d` here) into
+# paths. These two switches are the documented opt-out, the same guard schtasks_run uses.
+reg_run() { MSYS2_ARG_CONV_EXCL='*' MSYS_NO_PATHCONV=1 reg.exe "$@"; }
+
+# Remove the Windows app registration written by register_windows_app, but ONLY the pieces this
+# install root can be shown to own: the Add/Remove Programs entry goes when its DisplayIcon equals
+# this root's corral.ico or its UninstallString names this root's install.sh, and each Start Menu/
+# desktop shortcut goes when its TargetPath is this root's bin\corral-ui.bat. Foreign or unreadable
+# pieces are left in place and named; the Start Menu Corral folder is removed only while empty;
+# companion tools are never touched. Called from all three --uninstall branches, so it lives before
+# them and self-gates on Windows + non-sandbox + --uninstall: POSIX/sandbox uninstall output stays
+# byte-identical. Failures are notes; this always returns 0 so an uninstall stays exit-0.
+unregister_windows_app() {
+  [[ $IS_WINDOWS -eq 1 && $SANDBOX -eq 0 && ${UNINSTALL:-0} -eq 1 ]] || return 0
+  local key='HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Corral'
+  local home_w target_w ico_w install_w ui_target_w
+  local out rc line v icon_val uninst_val owned norm_ico norm_inst norm_uninst norm_want
+  local ps ps_bin sm_read sm_rm sm_dir dk_read dk_rm dir_out t_norm
+
+  # --- Add/Remove Programs entry -------------------------------------------------------------
+  if ! command -v reg.exe >/dev/null 2>&1; then
+    note_left_in_place "Left in place (reg.exe not found, so the Add/Remove Programs entry could not be checked): $key"
+  else
+    out=$(reg_run query "$key" 2>/dev/null); rc=$?
+    if [[ $rc -eq 0 && -n "$out" ]]; then
+      home_w=$(win_path "$CORRAL_HOME")
+      ico_w="$home_w\\corral.ico"
+      install_w="$home_w\\install.sh"
+      icon_val=""; uninst_val=""
+      while IFS= read -r line; do
+        line=${line%$'\r'}
+        case "$line" in
+          *DisplayIcon*)
+            v="${line#*DisplayIcon}"
+            case "$v" in *REG_EXPAND_SZ*) v="${v#*REG_EXPAND_SZ}";; *REG_SZ*) v="${v#*REG_SZ}";; esac
+            v="${v#"${v%%[![:space:]]*}"}"
+            v="${v%"${v##*[![:space:]]}"}"
+            icon_val="$v";;
+          *UninstallString*)
+            v="${line#*UninstallString}"
+            case "$v" in *REG_EXPAND_SZ*) v="${v#*REG_EXPAND_SZ}";; *REG_SZ*) v="${v#*REG_SZ}";; esac
+            v="${v#"${v%%[![:space:]]*}"}"
+            v="${v%"${v##*[![:space:]]}"}"
+            uninst_val="$v";;
+        esac
+      done <<< "$out"
+      # Separator-blind and case-insensitive (Windows paths), with pure bash parameter expansion so
+      # a restricted PATH needs neither tr nor sed/awk for this check.
+      norm_ico="${icon_val,,}"; norm_ico="${norm_ico//\\//}"
+      norm_uninst="${uninst_val,,}"; norm_uninst="${norm_uninst//\\//}"
+      norm_inst="$ico_w"; norm_inst="${norm_inst,,}"; norm_inst="${norm_inst//\\//}"
+      norm_want="$install_w"; norm_want="${norm_want,,}"; norm_want="${norm_want//\\//}"
+      owned=0
+      if [[ -n "$norm_ico" && "$norm_ico" = "$norm_inst" ]]; then owned=1; fi
+      if [[ -n "$norm_uninst" && "$norm_uninst" == *"$norm_want"* ]]; then owned=1; fi
+      if [[ $owned -eq 1 ]]; then
+        reg_run delete "$key" /f >/dev/null 2>&1
+        rc=$?
+        if [[ $rc -eq 0 ]]; then
+          note_removed "the Add/Remove Programs entry (HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Corral)"
+        else
+          note_left_in_place "Left in place (the Add/Remove Programs entry could not be removed): $key"
+        fi
+      else
+        v="${icon_val:-$uninst_val}"
+        [[ -n "$v" ]] || v="unknown owner"
+        note_left_in_place "Left in place (the Add/Remove Programs entry belongs to another install: $v)"
+      fi
+    fi
+    # rc != 0 (key absent or unreadable) or empty output: nothing is claimed and nothing is deleted.
+  fi
+
+  # --- Start Menu and desktop shortcuts ------------------------------------------------------
+  ps_bin=""
+  for ps in powershell.exe powershell pwsh.exe pwsh; do
+    if command -v "$ps" >/dev/null 2>&1; then ps_bin="$ps"; break; fi
+  done
+  if [[ -z "$ps_bin" ]]; then
+    note_left_in_place "Left in place (no PowerShell available, so the Start Menu and desktop shortcuts could not be checked): Corral.lnk"
+    return 0
+  fi
+  target_w=$(win_path "$TARGET_HOME")
+  ui_target_w="$target_w\\bin\\corral-ui.bat"
+  t_norm="$ui_target_w"; t_norm="${t_norm,,}"; t_norm="${t_norm//\\//}"
+  local ui_norm="$t_norm"
+  sm_read="\$p = Join-Path ([Environment]::GetFolderPath('Programs')) 'Corral\\Corral.lnk'; if (Test-Path -LiteralPath \$p) { (New-Object -ComObject WScript.Shell).CreateShortcut(\$p).TargetPath } else { '' }"
+  sm_rm="\$p = Join-Path ([Environment]::GetFolderPath('Programs')) 'Corral\\Corral.lnk'; if (Test-Path -LiteralPath \$p) { Remove-Item -LiteralPath \$p -Force -ErrorAction Stop }"
+  sm_dir="\$d = Join-Path ([Environment]::GetFolderPath('Programs')) 'Corral'; if ((Test-Path -LiteralPath \$d) -and -not (Get-ChildItem -LiteralPath \$d -Force)) { Remove-Item -LiteralPath \$d; 'RMDIR-OK' }"
+  dk_read="\$p = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Corral.lnk'; if (Test-Path -LiteralPath \$p) { (New-Object -ComObject WScript.Shell).CreateShortcut(\$p).TargetPath } else { '' }"
+  dk_rm="\$p = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Corral.lnk'; if (Test-Path -LiteralPath \$p) { Remove-Item -LiteralPath \$p -Force -ErrorAction Stop }"
+
+  out=$("$ps_bin" -NoProfile -Command "$sm_read" 2>/dev/null); rc=$?
+  if [[ $rc -ne 0 ]]; then
+    note_left_in_place "Left in place (the Start Menu shortcut could not be read): Corral.lnk"
+  elif [[ -n "$out" ]]; then
+    out="${out%$'\r'}"
+    t_norm="${out,,}"; t_norm="${t_norm//\\//}"
+    if [[ "$t_norm" = "$ui_norm" ]]; then
+      "$ps_bin" -NoProfile -Command "$sm_rm" >/dev/null 2>&1
+      rc=$?
+      if [[ $rc -eq 0 ]]; then
+        note_removed "the Start Menu shortcut (Corral.lnk)"
+        # The folder goes only when it is empty; PowerShell prints RMDIR-OK only when it really
+        # removed the folder, so an emptied-by-hand or non-empty folder (a foreign file inside) is
+        # never claimed as removed.
+        dir_out=$("$ps_bin" -NoProfile -Command "$sm_dir" 2>/dev/null)
+        if [[ "$dir_out" == *RMDIR-OK* ]]; then
+          note_removed "the Start Menu Corral folder"
+        fi
+      else
+        note_left_in_place "Left in place (the Start Menu shortcut could not be removed): Corral.lnk"
+      fi
+    else
+      note_left_in_place "Left in place (the Start Menu shortcut points at another launcher: $out)"
+    fi
+  fi
+
+  out=$("$ps_bin" -NoProfile -Command "$dk_read" 2>/dev/null); rc=$?
+  if [[ $rc -ne 0 ]]; then
+    note_left_in_place "Left in place (the desktop shortcut could not be read): Corral.lnk"
+  elif [[ -n "$out" ]]; then
+    out="${out%$'\r'}"
+    t_norm="${out,,}"; t_norm="${t_norm//\\//}"
+    if [[ "$t_norm" = "$ui_norm" ]]; then
+      "$ps_bin" -NoProfile -Command "$dk_rm" >/dev/null 2>&1
+      rc=$?
+      if [[ $rc -eq 0 ]]; then
+        note_removed "the desktop shortcut (Corral.lnk)"
+      else
+        note_left_in_place "Left in place (the desktop shortcut could not be removed): Corral.lnk"
+      fi
+    else
+      note_left_in_place "Left in place (the desktop shortcut points at another launcher: $out)"
+    fi
+  fi
+  return 0
+}
 if [[ $UNINSTALL -eq 1 ]]; then
   # The monitor profile is console-only. Its uninstall removes only the console artifacts and the
   # console's own ui.conf; the daemon jar, unit/task, access file, gates and skill are never touched.
@@ -2160,6 +2298,7 @@ if [[ $UNINSTALL -eq 1 ]]; then
     if [[ -e "$TARGET_HOME/.config/corral/ui.conf" ]]; then
       remove_ours "$TARGET_HOME/.config/corral/ui.conf" "~/.config/corral/ui.conf"
     fi
+    unregister_windows_app
     if [[ -n "$REMOVED" ]]; then
       echo "Removed: ${REMOVED%, }"
     else
@@ -2352,6 +2491,8 @@ if [[ $UNINSTALL -eq 1 ]]; then
     if [[ -e "$TARGET_HOME/.config/corral/daemon.env" ]]; then
       note_left_in_place "Left in place (daemon.env is the host daemon's config; a device host does not use it): $TARGET_HOME/.config/corral/daemon.env"
     fi
+
+    unregister_windows_app
 
     # Build the coexistence note from what was ACTUALLY removed, so it cannot claim a piece that
     # stayed. The labels are the same ones note_removed recorded; a shim whose content is not ours is
@@ -2570,11 +2711,17 @@ if [[ $UNINSTALL -eq 1 ]]; then
     done
   done
 
+  unregister_windows_app
+
   if [[ -n "$REMOVED" ]]; then
     echo "Removed: ${REMOVED%, }"
   else
     echo "Removed: nothing (no corral install found here)"
   fi
+  # Empty on every POSIX uninstall (nothing there uses note_left_in_place), so POSIX output stays
+  # byte-identical; on Windows this prints the foreign/unreadable app-registration keeps named by
+  # unregister_windows_app.
+  if [[ -n "$LEFT_IN_PLACE" ]]; then printf '%s' "$LEFT_IN_PLACE"; fi
   if [[ -n "$TASK_LEFT" ]]; then
     echo "Left alone ($TASK_LEFT)"
   fi
@@ -2717,9 +2864,8 @@ replace_file() { # replace_file <src> <dst> <label> [mode]
   fi
 }
 
-# Git Bash rewrites native-program arguments that start with `/` (e.g. `/v` and `/d` here) into
-# paths. These two switches are the documented opt-out, the same guard schtasks_run uses.
-reg_run() { MSYS2_ARG_CONV_EXCL='*' MSYS_NO_PATHCONV=1 reg.exe "$@"; }
+# reg_run lives beside unregister_windows_app, before the --uninstall branches that call it; this
+# install-time registration reuses it.
 
 # Register Corral as an installed per-user Windows app: an Add/Remove Programs entry under
 # HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Corral for EVERY non-sandbox install

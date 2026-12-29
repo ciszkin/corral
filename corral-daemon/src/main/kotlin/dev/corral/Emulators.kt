@@ -75,12 +75,15 @@ internal fun emulatorArgv(bin: String, avd: String, adbPath: String?): List<Stri
 }
 
 /** Child of this JVM: fine outside systemd, dies with `corral.service`'s cgroup under it. */
-class DefaultLauncher(private val adbPath: String? = null) : EmulatorLauncher {
+class DefaultLauncher(
+    private val adbPath: String? = null,
+    private val argvFor: (List<String>) -> List<String> = { commandArgv(it) },
+) : EmulatorLauncher {
     private val processes = ConcurrentHashMap<String, Process>()
 
     override fun start(bin: String, avd: String, log: Path) {
         val p = try {
-            ProcessBuilder(emulatorArgv(bin, avd, adbPath))
+            ProcessBuilder(argvFor(emulatorArgv(bin, avd, adbPath)))
                 .redirectOutput(log.toFile())
                 .redirectErrorStream(true)
                 .start()
@@ -320,11 +323,12 @@ fun launcherFor(
     cgroup: () -> String? = { runCatching { Files.readString(Path.of("/proc/self/cgroup")) }.getOrNull() },
     override: String? = env["CORRAL_EMULATOR_LAUNCHER"],
     adbPath: String? = null,
+    argvFor: (List<String>) -> List<String> = { commandArgv(it) },
 ): EmulatorLauncher = when (override?.trim()?.lowercase()) {
     "systemd" -> SystemdLauncher(env, adbPath = adbPath)
-    "direct" -> DefaultLauncher(adbPath)
+    "direct" -> DefaultLauncher(adbPath, argvFor)
     else -> if (cgroup()?.contains("corral.service") == true) SystemdLauncher(env, adbPath = adbPath)
-    else DefaultLauncher(adbPath)
+    else DefaultLauncher(adbPath, argvFor)
 }
 
 private val ACTIVE_STATES = setOf("active", "activating", "reloading")
@@ -371,9 +375,14 @@ interface EmulatorHost {
 class Emulators(
     private val adbPath: String,
     private val emulatorPath: () -> String?,
-    private val launcher: EmulatorLauncher = launcherFor(adbPath = adbPath),
+    launcher: EmulatorLauncher? = null,
     private val now: () -> Long = { System.currentTimeMillis() },
+    private val argvFor: (List<String>) -> List<String> = { commandArgv(it) },
 ) : EmulatorHost {
+    // Row 113 nit: the implicit launcher shares this seam, so an injected argvFor (the Windows
+    // cmd.exe wrapping) also transforms start(); list()/stop() already go through it. An explicit
+    // launcher still wins unchanged.
+    private val launcher: EmulatorLauncher = launcher ?: launcherFor(adbPath = adbPath, argvFor = argvFor)
     private val locks = ConcurrentHashMap<String, Any>()
     /** AVD -> when this daemon spawned it; only a daemon-launched AVD can be reported wedged. */
     private val launchedAt = ConcurrentHashMap<String, Long>()
@@ -387,7 +396,7 @@ class Emulators(
      */
     override fun list(): List<String>? = runCatching {
         val bin = emulatorPath() ?: return@runCatching null
-        val p = ProcessBuilder(bin, "-list-avds").redirectErrorStream(true).start()
+        val p = ProcessBuilder(argvFor(listOf(bin, "-list-avds"))).redirectErrorStream(true).start()
         if (!p.waitFor(2, TimeUnit.SECONDS)) { p.destroy(); return@runCatching null }
         if (p.exitValue() != 0) null
         else p.inputStream.bufferedReader().readText().lineSequence()
@@ -396,7 +405,7 @@ class Emulators(
 
     /** Spawns [avd]; false when an instance is already live (or won the race under systemd). */
     override fun start(avd: String): Boolean {
-        val bin = emulatorPath() ?: throw EmulatorException("emulator binary not found — set CORRAL_EMULATOR")
+        val bin = emulatorPath() ?: throw EmulatorException("emulator binary not found - set CORRAL_EMULATOR")
         val log = emulatorLogPath(avd)
         log.parent?.let { Files.createDirectories(it) }
         val lock = locks.computeIfAbsent(avd) { Any() }
@@ -484,13 +493,13 @@ class Emulators(
 
     override fun stop(serial: String) {
         val p = try {
-            ProcessBuilder(adbPath, "-s", serial, "emu", "kill").start()
+            ProcessBuilder(argvFor(listOf(adbPath, "-s", serial, "emu", "kill"))).start()
         } catch (e: IOException) {
             throw EmulatorException("cannot run adb for $serial (set CORRAL_ADB): ${e.message}")
         }
         if (!p.waitFor(2, TimeUnit.SECONDS)) {
             p.destroy()
-            throw EmulatorException("emu kill on $serial did not finish — is the emulator console wedged?")
+            throw EmulatorException("emu kill on $serial did not finish - is the emulator console wedged?")
         }
         val err = p.errorStream.bufferedReader().readText().lineSequence()
             .firstOrNull { it.isNotBlank() } ?: ""

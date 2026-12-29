@@ -8,6 +8,7 @@ import dev.corral.ui.Capabilities
 import dev.corral.ui.architecture.MviEffect
 import dev.corral.ui.architecture.MviIntent
 import dev.corral.ui.architecture.MviState
+import dev.corral.ui.data.ClientLinkSnapshot
 import dev.corral.ui.data.DoctorResponse
 
 data class DeviceView(val d: Device, val lease: Lease?) {
@@ -21,10 +22,15 @@ data class PoolState(
     val emulators: List<AvdStatus> = emptyList(),
     val startingEmulators: Set<String> = emptySet(),
     val doctor: DoctorResponse? = null,
+    /** Local client-link facts, gathered from the shipped doctor decision on this machine. */
+    val clientLink: ClientLinkSnapshot? = null,
+    /** A Re-check is gathering the local facts; the header shows the spinner. */
+    val clientLinkChecking: Boolean = false,
     val thumbnails: Map<String, ByteArray?> = emptyMap(),
     val denied: Boolean = false,
     val deniedReason: String? = null,
     val confirmFree: String? = null,
+    /** Effective capabilities: the daemon's flags ANDed with the session role (MONITOR -> all false). */
     val capabilities: Capabilities = Capabilities(false),
     /** The daemon serves a simulated pool: live view is disabled and the pool is labelled (I7). */
     val demo: Boolean = false,

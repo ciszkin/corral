@@ -22,6 +22,23 @@
     <string name="status_stale_updated">Daemon unreachable — showing the last known state · updated %1$s. Reconnecting automatically.</string>
     <string name="banner_screenshots_denied">screenshots denied — is this client named in the daemon's CORRAL_SCREENSHOT_OBSERVERS?</string>
 
+    <!-- Role-aware console (row 104): identity by words, never by colour. The exact phrase
+         "read-only by convention, not enforced" is a test pin, not styling. -->
+    <string name="role_monitor_banner">MONITOR — this console reads the daemon but does not change it: force-free, emulator control, config saving and Install are hidden, and the console refuses them even if invoked. This session is read-only by convention, not enforced — a hidden button is not a security boundary; the daemon still trusts any client that can reach it.</string>
+    <string name="role_monitor_banner_enforced">MONITOR — this console reads the daemon but does not change it: force-free, emulator control, config saving, Install and the MCP endpoint are refused by the daemon server-side for this session's token. This session is read-only, enforced by the daemon — the hidden controls and this banner are only the visible half.</string>
+    <string name="role_source_daemon">daemon capability</string>
+    <string name="role_source_env">CORRAL_UI_ROLE</string>
+    <string name="role_source_default">no daemon capability (fail-closed default)</string>
+    <string name="role_pill_host">HOST · %1$s</string>
+    <string name="role_pill_monitor">MONITOR · %1$s</string>
+    <string name="role_daemon_refused">The daemon refused a mutating request (HTTP %1$d). Nothing was changed, and this session's role did not change.</string>
+
+    <string name="link_source_arg">--url</string>
+    <string name="link_source_env">CORRAL_URL</string>
+    <string name="link_source_record">record</string>
+    <string name="link_source_prefs">ui.conf</string>
+    <string name="link_source_default">default</string>
+
     <string name="device_free">free</string>
     <string name="device_offering">offering → %1$s</string>
     <string name="device_expiring">expiring</string>
@@ -83,6 +100,7 @@
     <string name="settings_theme">Theme</string>
     <string name="settings_url">Daemon URL</string>
     <string name="settings_saved">saved</string>
+    <string name="settings_readonly_monitor">A MONITOR session can read these values but not change them.</string>
     <string name="settings_paths">client prefs → ~/.config/corral/ui.conf · daemon prefs → daemon config</string>
     <string name="settings_default">default: %1$s</string>
     <string name="settings_default_empty">(empty)</string>
@@ -98,8 +116,15 @@
     <string name="settings_adb_desc">adb binary the daemon drives.</string>
     <string name="settings_emulator_desc">Emulator binary for start/stop — empty uses the SDK emulator or PATH.</string>
     <string name="settings_launcher_desc">How a started emulator is run: "systemd" keeps it alive across daemon restarts via its own user unit; "direct" runs it as a child process; empty picks systemd when the daemon is the corral service, else direct.</string>
+    <string name="settings_launcher_auto">auto</string>
+    <string name="settings_launcher_systemd">systemd</string>
+    <string name="settings_launcher_direct">direct</string>
+    <string name="field_browse">Browse…</string>
     <string name="settings_db_desc">SQLite file for leases and queue.</string>
     <string name="settings_gradle_tasks_desc">Tasks the gate treats as device-touching.</string>
+    <string name="settings_update_check_desc">Check the release feed once a day for a newer console. Applies live — no daemon restart.</string>
+    <string name="settings_switch_on">On</string>
+    <string name="settings_switch_off">Off</string>
     <string name="settings_load_error">Could not load config.</string>
     <string name="config_loading">loading…</string>
 
@@ -185,6 +210,38 @@
     <string name="doctor_status_info">info</string>
     <string name="doctor_layer_demo">Demo</string>
 
+    <!-- Client-link diagnosis (row 106): this console views the shipped doctor decision on an
+         agent machine. Shipped doctor text stays verbatim; console-authored copy names machines,
+         never hosts or socket targets, and carries no literal timeout value. -->
+    <string name="client_link_group_this_machine">This machine — client link</string>
+    <string name="client_link_group_daemon">Daemon side</string>
+    <string name="client_link_label_record">Link record</string>
+    <string name="client_link_label_socket_source">Socket in force</string>
+    <string name="client_link_label_socket_reach">ADB server</string>
+    <string name="client_link_label_adb_version">adb versions</string>
+    <string name="client_link_label_version">Versions</string>
+    <string name="client_link_label_daemon">Daemon link</string>
+    <string name="client_link_label_link">Client link</string>
+    <string name="client_link_label_hint">Next step</string>
+    <string name="client_link_label_note">Doctor note</string>
+    <string name="client_link_record_parsed">present · parsed</string>
+    <string name="client_link_record_unparsed">present · could not be parsed</string>
+    <string name="client_link_daemon_reachable">reachable — daemon v%1$s</string>
+    <string name="client_link_daemon_reachable_no_version">reachable</string>
+    <string name="client_link_daemon_host_guard">refused (403): the daemon only answers requests from its own machine</string>
+    <string name="client_link_daemon_screenshot_policy">refused (403): screenshot policy — a monitor needs the serial (or *) in CORRAL_MONITOR_SCREENSHOTS; the local observer policy names CORRAL_SCREENSHOT_OBSERVERS</string>
+    <string name="client_link_daemon_timeout">no answer before the timeout</string>
+    <string name="client_link_daemon_unreachable">the daemon did not answer</string>
+    <string name="client_link_unavailable">client-link diagnosis unavailable — corral doctor could not be run on this machine</string>
+    <string name="client_link_hint_socket_reach">The daemon machine is reachable; the adb server on this machine is not answering at the socket above. Start or repair it on this machine, then Re-check.</string>
+    <string name="client_link_hint_no_socket">Add the adb socket to the link record in the connection editor (Settings ▸ This client, or the status-bar endpoint), then Re-check. Fallback: re-run the client setup on this machine.</string>
+    <string name="client_link_hint_record">Repair or remove the record file on this machine, then Re-check. The console never changes it by itself.</string>
+    <string name="client_link_hint_host_guard">Open the console on the daemon machine. Remote console access is not available yet.</string>
+    <string name="client_link_hint_unreachable">Check the tunnel to the daemon machine and that its Corral daemon is running, then Re-check.</string>
+    <string name="client_link_hint_unavailable">Install or repair the Corral client on this machine, then Re-check.</string>
+    <string name="client_link_recheck_running">Re-check running</string>
+    <string name="rail_needs_attention">needs attention</string>
+
     <string name="status_stale_watermark">STALE</string>
     <string name="force_free_nobody">nobody</string>
     <string name="force_free_failed">Force free failed — the daemon refused the request.</string>
@@ -220,4 +277,36 @@
     <string name="update_confirm_title">Install update v%1$s?</string>
     <string name="update_confirm_body">Corral will download the release, verify its checksum, install it and restart the daemon. The update runs in the background, so closing this window will not interrupt it. Active leases and connected devices are interrupted; restart the console afterwards.</string>
     <string name="update_pill">v%1$s available</string>
+
+    <!-- Connection editor (row 103): UI-only, never writes without the explicit toggle -->
+    <string name="connection_title">Connection</string>
+    <string name="connection_edit_endpoint">Edit connection — %1$s</string>
+    <string name="connection_source">source: %1$s</string>
+    <string name="connection_url">Daemon URL</string>
+    <string name="connection_socket">ADB server socket</string>
+    <string name="connection_socket_desc">tcp:&lt;host&gt;:&lt;port&gt;</string>
+    <string name="connection_token">Access token (remote monitors)</string>
+    <string name="connection_token_desc">monitor token from the daemon host — kept in memory, never saved</string>
+    <string name="connection_record_path">~/.config/corral/url</string>
+    <string name="connection_preview_title">Record lines</string>
+    <string name="connection_preview_note">Written to %1$s — the installer's two-key record. Other lines are preserved.</string>
+    <string name="connection_not_written">Not written</string>
+    <string name="connection_will_write">Will be written</string>
+    <string name="connection_record_written">Record written</string>
+    <string name="connection_apply_toggle">Apply to this machine's gates</string>
+    <string name="connection_apply_desc">Writes both record lines, then ui.conf, then reconnects.</string>
+    <string name="connection_env_warning">Environment override: %1$s — this console reads it before either file. Saving here does not change the CLI, wrappers or your shells.</string>
+    <string name="connection_test">Test connection</string>
+    <string name="connection_test_checking">Checking…</string>
+    <string name="connection_test_untested">Not tested — the daemon and the ADB socket are checked separately, capped at 1 s each, and nothing is changed.</string>
+    <string name="connection_daemon">Daemon</string>
+    <string name="connection_socket_row">ADB socket</string>
+    <string name="connection_status_ok">OK</string>
+    <string name="connection_status_fail">FAIL</string>
+    <string name="connection_status_blocked">BLOCKED</string>
+    <string name="connection_daemon_ok">v%1$s</string>
+    <string name="connection_socket_ok">%1$s reachable</string>
+    <string name="connection_apply_gates">Apply to gates</string>
+    <string name="connection_save">Save</string>
+    <string name="connection_dismiss">Dismiss</string>
 </resources>

@@ -86,6 +86,35 @@ jobs:
       - name: Install sandbox suite
         run: bash scripts/test_install.sh
 
+      # Row 111: both OS legs are assembled on the Linux runner (the Windows jar's Skiko native
+      # comes from its Maven artifact; no Windows runner is requested here -- that is row 113).
+      - name: Build and verify both OS packaging legs
+        run: |
+          set -euo pipefail
+          for os in linux windows; do
+            ./gradlew :corral-ui:verifyOsNatives -Pcorral.targetOs="$os"
+            bash scripts/make-installer.sh --zip --os "$os"
+            bash scripts/make-installer.sh --check --os "$os"
+          done
+
+      # TRANSITION-ONLY capability (item 65): tested on every CI run so the next transition release
+      # can ship it, but release.yml builds/ships the bridge only when the dispatch sets
+      # ship_bridge=true (default false), so later releases do not carry it. It is a real
+      # cross-platform leg: one UI jar with BOTH linux-x64 and windows-x64 Skiko natives under the
+      # legacy flat name dist/corral-<version>.zip that pre-per-OS appliers request.
+      - name: Build and verify the transition bridge leg
+        run: |
+          set -euo pipefail
+          ./gradlew :corral-ui:verifyOsNatives -Pcorral.targetOs=bridge
+          bash scripts/make-installer.sh --zip --os bridge
+          bash scripts/make-installer.sh --check --os bridge
+
+      - name: Per-OS bundle suites
+        run: bash scripts/test_per_os.sh --no-build
+
+      - name: Bridge bundle suite (transition-only leg)
+        run: bash scripts/test_per_os.sh --no-build bridge
+
       - name: Mirror and verify installer bundle
         run: bash scripts/make-installer.sh
 

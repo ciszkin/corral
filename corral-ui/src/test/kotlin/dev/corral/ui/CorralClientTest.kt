@@ -9,6 +9,7 @@ import dev.corral.ui.data.ConfigRules
 import dev.corral.ui.data.ConfigSetting
 import io.ktor.client.plugins.ClientRequestException
 import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.install
@@ -45,12 +46,20 @@ class CorralClientTest {
     private val freed = mutableListOf<Pair<String, String>>()
     private val started = mutableListOf<String>()
     private val stopped = mutableListOf<Pair<String, String>>()
+    private var whoamiBody = """{"role":"rule","capabilities":{"pool:read":true}}"""
+    private var whoamiStatus = HttpStatusCode.OK
+    private var lastAuthorization: String? = null
+    private var lastWsAuthorization: String? = null
 
     private fun ApplicationTestBuilder.cannedServer() {
         application {
             install(ServerWebSockets)
             install(ServerContentNegotiation) { json(corralJson) }
             routing {
+                get("/api/whoami") {
+                    lastAuthorization = call.request.headers[HttpHeaders.Authorization]
+                    call.respondText(whoamiBody, ContentType.Application.Json, whoamiStatus)
+                }
                 get("/api/status") { call.respond(StatusResponse(listOf(DeviceStatus("dev1", null)), "/fake/adb")) }
                 get("/api/devices") {
                     call.respondText(
@@ -73,7 +82,14 @@ class CorralClientTest {
                     call.respondBytes("png".encodeToByteArray(), ContentType.Image.PNG)
                 }
                 delete("/api/leases/{serial}") {
-                    if (call.parameters["serial"] == "denied") { call.respond(HttpStatusCode.Conflict); return@delete }
+                    when (call.parameters["serial"]) {
+                        "denied" -> { call.respond(HttpStatusCode.Conflict); return@delete }
+                        "unauthorized" -> { call.respond(HttpStatusCode.Unauthorized); return@delete }
+                        "forbidden" -> {
+                            call.respondText("corral: local only", status = HttpStatusCode.Forbidden)
+                            return@delete
+                        }
+                    }
                     freed += call.parameters["serial"]!! to call.receiveText()
                     call.respond(HttpStatusCode.OK)
                 }
@@ -88,12 +104,18 @@ class CorralClientTest {
                     val payload = call.receiveText()
                     when {
                         payload.contains("\"CORRAL_PORT\":\"80\"") ->
-                            call.respondText("""{"errors":["CORRAL_PORT must be 1024–65535"]}""",
+                            call.respondText("""{"errors":["CORRAL_PORT must be 1024 - 65535"]}""",
                                 ContentType.Application.Json, HttpStatusCode.BadRequest)
                         payload.contains("\"CORRAL_PORT\":\"81\"") ->
                             call.respondText("corral: bad request", ContentType.Text.Plain, HttpStatusCode.BadRequest)
                         payload.contains("\"CORRAL_PORT\":\"82\"") ->
                             call.respondText("corral: local only", status = HttpStatusCode.Forbidden)
+                        payload.contains("\"CORRAL_PORT\":\"83\"") ->
+                            call.respondText("corral: authentication required", status = HttpStatusCode.Unauthorized)
+                        payload.contains("\"CORRAL_PORT\":\"84\"") ->
+                            call.respondText("corral: local only", status = HttpStatusCode.Forbidden)
+                        payload.contains("\"CORRAL_PORT\":\"85\"") ->
+                            call.respondText("corral: not found", status = HttpStatusCode.NotFound)
                         else ->
                             call.respondText("""{"restartRequired":true,"rulesLive":false,"warnings":["CORRAL_ADB not on PATH"]}""",
                                 ContentType.Application.Json)
@@ -106,10 +128,24 @@ class CorralClientTest {
                         ContentType.Application.Json)
                 }
                 post("/api/emulators/{avd}/start") {
+                    when (call.parameters["avd"]) {
+                        "UnauthorizedAVD" -> { call.respond(HttpStatusCode.Unauthorized); return@post }
+                        "ForbiddenAVD" -> {
+                            call.respondText("corral: emulator control is local only", status = HttpStatusCode.Forbidden)
+                            return@post
+                        }
+                    }
                     started += call.parameters["avd"]!!
                     call.respondText("""{"started":true,"alreadyRunning":false}""", ContentType.Application.Json)
                 }
                 post("/api/emulators/{avd}/stop") {
+                    when (call.parameters["avd"]) {
+                        "UnauthorizedAVD" -> { call.respond(HttpStatusCode.Unauthorized); return@post }
+                        "ForbiddenAVD" -> {
+                            call.respondText("corral: emulator control is local only", status = HttpStatusCode.Forbidden)
+                            return@post
+                        }
+                    }
                     stopped += call.parameters["avd"]!! to call.receiveText()
                     call.respondText("""{"stopped":["emulator-5554"]}""", ContentType.Application.Json)
                 }
@@ -120,15 +156,16 @@ class CorralClientTest {
                         ContentType.Application.Json)
                 }
                 webSocket("/ws/events") {
+                    lastWsAuthorization = call.request.headers[HttpHeaders.Authorization]
                     send(Frame.Text("""{"type":"hello","resources":["devices","queue"],"seq":0}"""))
                 }
             }
         }
     }
 
-    private fun ApplicationTestBuilder.client(): CorralClient {
+    private fun ApplicationTestBuilder.client(token: String? = null): CorralClient {
         cannedServer()
-        val http = createClient { corralClientConfig() }
+        val http = createClient { corralClientConfig(token) }
         return CorralClient("", "ui-owner", http)
     }
 
@@ -187,8 +224,57 @@ class CorralClientTest {
         assertTrue(client().events().first().contains("\"hello\""))
     }
 
-    @Test fun capabilitiesAllowForceFree() = testApplication {
-        assertEquals(Capabilities(canForceFree = true), client().capabilities())
+    @Test fun ruleWhoamiMapsToTheFullHostCapabilities() = testApplication {
+        whoamiBody = """{"role":"rule","capabilities":{"pool:read":true,"mcp:use":true}}"""
+        val c = client()
+        c.refreshCapabilities()
+        assertEquals(Capabilities(canForceFree = true, canSaveConfig = true, canControlEmulators = true,
+            canInstallUpdate = true, daemonHost = true), c.capabilities())
+    }
+
+    @Test fun monitorWhoamiMapsToFailClosedCapabilities() = testApplication {
+        whoamiBody = """{"role":"monitor","capabilities":{"pool:read":true,"lease:write":false}}"""
+        val c = client()
+        c.refreshCapabilities()
+        assertEquals(Capabilities(canForceFree = false, canSaveConfig = false, canControlEmulators = false,
+            canInstallUpdate = false, daemonHost = false), c.capabilities())
+    }
+
+    @Test fun whoamiFailureIsTheSameFailClosedDefault() = testApplication {
+        whoamiStatus = HttpStatusCode.Unauthorized
+        val c = client()
+        c.refreshCapabilities()
+        assertEquals(Capabilities(canForceFree = false, canSaveConfig = false, canControlEmulators = false,
+            canInstallUpdate = false, daemonHost = null), c.capabilities())
+    }
+
+    @Test fun everyRequestCarriesTheBearerWhenATokenIsConfigured() = testApplication {
+        val c = client(token = "rule-token")
+        c.refreshCapabilities()
+        assertEquals("Bearer rule-token", lastAuthorization)
+    }
+
+    @Test fun noTokenMeansNoAuthorizationHeader() = testApplication {
+        val c = client(token = null)
+        c.refreshCapabilities()
+        assertNull(lastAuthorization)
+    }
+
+    @Test fun theWebsocketUpgradeCarriesTheSameBearer() = testApplication {
+        val c = client(token = "monitor-token")
+        c.events().first()
+        assertEquals("Bearer monitor-token", lastWsAuthorization)
+    }
+
+    @Test fun readAccessRuleTokenToleratesCommentsCrlfAndQuotes() {
+        val dir = java.nio.file.Files.createTempDirectory("ui-access")
+        val file = dir.resolve("access")
+        java.nio.file.Files.writeString(file,
+            "# operator note\r\nCORRAL_MONITOR_TOKEN = monitor-x \r\nCORRAL_RULE_TOKEN= \"rule-x\"\r\n")
+        assertEquals("rule-x", readAccessRuleToken(file))
+        assertNull(readAccessRuleToken(dir.resolve("absent")))
+        java.nio.file.Files.writeString(file, "CORRAL_MONITOR_TOKEN=monitor-x\n")
+        assertNull(readAccessRuleToken(file))
     }
 
     @Test fun configParsesResponse() = testApplication {
@@ -221,7 +307,7 @@ class CorralClientTest {
     @Test fun putConfigBadRequestBecomesConfigApiException() = testApplication {
         val e = client().putConfig(mapOf("CORRAL_PORT" to "80"), null).exceptionOrNull()
         assertTrue(e is ConfigApiException)
-        assertEquals(listOf("CORRAL_PORT must be 1024–65535"), (e as ConfigApiException).errors)
+        assertEquals(listOf("CORRAL_PORT must be 1024 - 65535"), (e as ConfigApiException).errors)
     }
 
     @Test fun putConfigNonJsonBadRequestStaysInResult() = testApplication {
@@ -230,8 +316,47 @@ class CorralClientTest {
         assertTrue((e as ConfigApiException).errors.single().isNotEmpty())
     }
 
-    @Test fun putConfigNonBadRequest4xxRethrows() = testApplication {
-        assertFailsWith<ClientRequestException> { client().putConfig(mapOf("CORRAL_PORT" to "82"), null) }
+    @Test fun putConfigForbiddenBecomesADaemonRefusal() = testApplication {
+        val e = assertFailsWith<DaemonRefusedException> { client().putConfig(mapOf("CORRAL_PORT" to "82"), null) }
+        assertEquals(403, e.status)
+        assertEquals("corral: local only", e.reason)
+    }
+
+    @Test fun putConfigUnauthorizedBecomesADaemonRefusal() = testApplication {
+        val e = assertFailsWith<DaemonRefusedException> { client().putConfig(mapOf("CORRAL_PORT" to "83"), null) }
+        assertEquals(401, e.status)
+        assertEquals("corral: authentication required", e.reason)
+    }
+
+    @Test fun putConfigOther4xxStillRethrows() = testApplication {
+        assertFailsWith<ClientRequestException> { client().putConfig(mapOf("CORRAL_PORT" to "85"), null) }
+    }
+
+    @Test fun forceFree403BecomesADaemonRefusal() = testApplication {
+        val e = assertFailsWith<DaemonRefusedException> { client().forceFree("forbidden") }
+        assertEquals(403, e.status)
+        assertEquals("corral: local only", e.reason)
+        assertTrue(freed.isEmpty(), "a refused free must not be recorded as freed")
+    }
+
+    @Test fun emulatorStartAndStop403BecomeDaemonRefusals() = testApplication {
+        val c = client()
+        val start = assertFailsWith<DaemonRefusedException> { c.emulatorStart("ForbiddenAVD") }
+        assertEquals(403, start.status)
+        val stop = assertFailsWith<DaemonRefusedException> { c.emulatorStop("UnauthorizedAVD", force = false) }
+        assertEquals(401, stop.status)
+        assertTrue(started.isEmpty() && stopped.isEmpty())
+    }
+
+    /**
+     * The taxonomy line: a screenshot 403 is policy, never a role refusal. It keeps its own type and
+     * the daemon's reason, so the pool banner can explain it without demoting the session.
+     */
+    @Test fun screenshot403StaysPolicyDenial() = testApplication {
+        val c = client()
+        assertFailsWith<ScreenshotDeniedException> { c.screenshot("denied") }
+        val e = assertFailsWith<ScreenshotDeniedException> { c.screenshot("denied-body") }
+        assertEquals(DENIAL_BODY, e.reason)
     }
 
     @Test fun doctorParsesLayers() = testApplication {

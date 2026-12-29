@@ -45,25 +45,60 @@ interface DeviceSource {
  */
 class DeviceMonitor(private val adbPath: String,
                     private val fakeDevicesFile: String? = null,
-                    private val scope: CoroutineScope) : DeviceSource {
+                    private val scope: CoroutineScope,
+                    private val argvFor: (List<String>) -> List<String> = { commandArgv(it) },
+                    // Test seam: a fake `track-devices` stream factory, tried before fakeDevicesFile and
+                    // the real subprocess. Each call is one (re)connect, so an empty stream means silent.
+                    private val trackStream: (() -> InputStream)? = null) : DeviceSource {
+    companion object {
+        /** How often booting emulators are re-polled (review 62 F1: boot completes after `device`). */
+        const val BOOT_POLL_MS = 1000L
+    }
+
     @Volatile override var devices: List<Device> = emptyList(); private set
+
+    /** Serializes read-modify-write updates: the track loop and the boot poll both write [devices]. */
+    private fun updateDevices(transform: (List<Device>) -> List<Device>) {
+        synchronized(this) { devices = transform(devices) }
+    }
 
     override var onChange: (suspend () -> Unit)? = null
 
     override fun start() {
+        scope.launch { bootPollLoop() }
         scope.launch {
             var proc: Process? = null
             coroutineContext[Job]?.invokeOnCompletion { proc?.destroy() }
             while (true) {
                 try {
-                    val stream: InputStream = if (fakeDevicesFile != null) fakeStream() else {
-                        proc = ProcessBuilder(adbPath, "track-devices").start()
-                        proc!!.inputStream
+                    val stream: InputStream = when {
+                        trackStream != null -> trackStream.invoke()
+                        fakeDevicesFile != null -> fakeStream()
+                        else -> {
+                            proc = ProcessBuilder(argvFor(listOf(adbPath, "track-devices"))).start()
+                            proc!!.inputStream
+                        }
                     }
                     stream.use { readLoop(it) }
                 } catch (_: Exception) { /* subprocess died or file replaced; loop */ }
                 delay(2000)
             }
+        }
+    }
+
+    /**
+     * `track-devices` is silent when boot completes: an emulator is already `device` (adbd up) long
+     * before Android finishes booting, and the device list does not change at the flip. So while any
+     * emulator is `device` and unbooted, re-read `sys.boot_completed` until it flips, then notify.
+     */
+    private suspend fun bootPollLoop() {
+        while (true) {
+            delay(BOOT_POLL_MS)
+            val pending = devices.filter { it.state == "device" && it.transport == "emulator" && !it.booted }
+            if (pending.isEmpty()) continue
+            var flipped = false
+            pending.forEach { if (checkBoot(it.serial)) flipped = true }
+            if (flipped) onChange?.let { runCatching { it() } }
         }
     }
 
@@ -80,11 +115,13 @@ class DeviceMonitor(private val adbPath: String,
         while (true) {
             val head = reader.read4Hex() ?: break
             val body = reader.readNChars(head) ?: break
-            devices = TrackParser.parse(head.toString(16).padStart(4, '0') + body).map { (s, st) ->
-                val cols = st.trim().split(Regex("\\s+"))   // fake seam: [state, model?, os?, avd?]
-                devices.firstOrNull { it.serial == s }?.copy(state = cols[0])
-                    ?: Device(s, cols[0], model = cols.getOrNull(1),
-                              osVersion = cols.getOrNull(2), avd = cols.getOrNull(3))
+            updateDevices { prev ->
+                TrackParser.parse(head.toString(16).padStart(4, '0') + body).map { (s, st) ->
+                    val cols = st.trim().split(Regex("\\s+"))   // fake seam: [state, model?, os?, avd?]
+                    prev.firstOrNull { it.serial == s }?.copy(state = cols[0])
+                        ?: Device(s, cols[0], model = cols.getOrNull(1),
+                                  osVersion = cols.getOrNull(2), avd = cols.getOrNull(3))
+                }
             }
             devices.filter { it.state == "device" && it.model == null }.forEach { enrich(it.serial) }
             devices.filter { it.state == "device" && it.transport == "emulator" && it.avd == null }
@@ -96,28 +133,30 @@ class DeviceMonitor(private val adbPath: String,
     }
 
     private fun enrich(serial: String) = runCatching {
-        val p = ProcessBuilder(adbPath, "-s", serial, "shell",
-            "getprop ro.product.model; getprop ro.build.version.release").start()
+        val p = ProcessBuilder(argvFor(listOf(adbPath, "-s", serial, "shell",
+            "getprop ro.product.model; getprop ro.build.version.release"))).start()
         if (!p.waitFor(2, TimeUnit.SECONDS)) { p.destroy(); return@runCatching }
         val out = p.inputStream.bufferedReader().readText().lines().filter { it.isNotBlank() }
-        if (out.size == 2) devices = devices.map {
-            if (it.serial == serial) it.copy(model = out[0].trim(), osVersion = out[1].trim()) else it }
+        if (out.size == 2) updateDevices { prev -> prev.map {
+            if (it.serial == serial) it.copy(model = out[0].trim(), osVersion = out[1].trim()) else it } }
     }
 
     private fun enrichAvd(serial: String) = runCatching {
-        val p = ProcessBuilder(adbPath, "-s", serial, "emu", "avd", "name").start()
+        val p = ProcessBuilder(argvFor(listOf(adbPath, "-s", serial, "emu", "avd", "name"))).start()
         if (!p.waitFor(2, TimeUnit.SECONDS)) { p.destroy(); return@runCatching }
         p.inputStream.bufferedReader().readLines().firstOrNull { it.isNotBlank() }?.let { name ->
-            devices = devices.map { if (it.serial == serial) it.copy(avd = name.trim()) else it }
+            updateDevices { prev -> prev.map { if (it.serial == serial) it.copy(avd = name.trim()) else it } }
         }
     }
 
-    private fun checkBoot(serial: String) = runCatching {
-        val p = ProcessBuilder(adbPath, "-s", serial, "shell", "getprop sys.boot_completed").start()
-        if (!p.waitFor(2, TimeUnit.SECONDS)) { p.destroy(); return@runCatching }
-        if (p.inputStream.bufferedReader().readText().trim() == "1")
-            devices = devices.map { if (it.serial == serial) it.copy(booted = true) else it }
-    }
+    private fun checkBoot(serial: String): Boolean = runCatching {
+        val p = ProcessBuilder(argvFor(listOf(adbPath, "-s", serial, "shell", "getprop sys.boot_completed"))).start()
+        if (!p.waitFor(2, TimeUnit.SECONDS)) { p.destroy(); return@runCatching false }
+        if (p.inputStream.bufferedReader().readText().trim() == "1") {
+            updateDevices { prev -> prev.map { if (it.serial == serial) it.copy(booted = true) else it } }
+            true
+        } else false
+    }.getOrDefault(false)
 
     private fun BufferedReader.read4Hex(): Int? {
         val h = readNChars(4) ?: return null

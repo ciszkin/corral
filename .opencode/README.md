@@ -29,8 +29,38 @@ server to the current project. It writes:
 }
 ```
 
-- **No OAuth, no headers.** The daemon is loopback-only and answers `403 corral: local only` to any
-  other `Host`, so opencode never sees a `401` and never starts a sign-in. Leave `oauth` out.
+- **Legacy-local mode: no OAuth, no headers.** With no `~/.config/corral/access` on the daemon
+  host, the daemon answers `403 corral: local only` to any non-local `Host` and never issues a
+  `401`; leave `oauth` out and opencode never starts a sign-in.
+- **Token mode /mcp wants the rule token.** The installer creates `~/.config/corral/access` with a
+  **rule** token and a **monitor** token; when that file exists the daemon requires
+  `Authorization: Bearer <CORRAL_RULE_TOKEN>` on `/mcp`, `initialize` included, so opencode **will**
+  see `401` if you reuse the snippet above unchanged, and a monitor token is refused (`403`) on
+  every call. Put the rule token in the environment (never in the config file) and configure the
+  header explicitly with OAuth off:
+
+  ```sh
+  export CORRAL_RULE_TOKEN=$(sed -n 's/^CORRAL_RULE_TOKEN=//p' ~/.config/corral/access)
+  ```
+
+  ```jsonc
+  {
+    "mcp": {
+      "servers": {
+        "corral": {
+          "type": "remote",
+          "url": "http://127.0.0.1:8798/mcp",
+          "oauth": false,
+          "headers": { "Authorization": "Bearer {env:CORRAL_RULE_TOKEN}" },
+        },
+      },
+    },
+  }
+  ```
+
+  For a remote console use the **monitor** token instead; `/mcp` stays rule-only, so MCP needs the
+  rule token. MCP over stdio (the daemon jar's `--stdio` mode) opens no port and needs no token or
+  header; the legacy-local bullet still applies when no access file exists.
 - **Leave `protocol` at its default.** The daemon speaks the classic `initialize` handshake (it
   answered `protocolVersion: 2025-06-18` to a curl handshake and listed all eight tools).
 - Code Mode is on by default, so the tools are grouped as `tools.corral.claim(...)` and cost one
@@ -87,6 +117,9 @@ await ctx.mcp.transform((editor) => {
 - Kept elsewhere, reference it by path:
   `"plugins": [{"package": "/path/to/corral/.opencode/plugins/corral", "options": {"url": "http://127.0.0.1:<port>/mcp"}}]`.
   `options.url` exists only for a daemon on a non-default `CORRAL_PORT`.
+- The plugin registers only the URL, with no `oauth`/`headers` block: it matches legacy-local mode
+  and a token-mode daemon answers it `401`. On a token-mode host configure the `headers` entry
+  above instead.
 - It costs what it buys: for a single user `opencode mcp add --global` is one command and shows up
   in `/mcps`, so the plugin is not needed. It cannot add more than registration — a plugin cannot
   deny a tool call (`execute.before` may only inspect or replace input), and the Corral gates
@@ -102,7 +135,7 @@ await ctx.mcp.transform((editor) => {
 npx tsc --noEmit --target es2022 --module esnext --moduleResolution bundler --strict \
   --skipLibCheck .opencode/plugins/corral/index.ts
 
-# the daemon side, from the served binary
+# the daemon side, from the served binary (add -H "Authorization: Bearer $CORRAL_RULE_TOKEN" in token mode)
 curl -s -X POST http://127.0.0.1:8798/mcp -H 'Content-Type: application/json' \
   -H 'Accept: application/json, text/event-stream' \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"curl","version":"1"}}}'

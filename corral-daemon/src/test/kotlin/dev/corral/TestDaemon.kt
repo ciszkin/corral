@@ -8,8 +8,12 @@ fun ApplicationTestBuilder.testDaemon(
     now: () -> Long = { 1500L },
     db: Db? = null,
     adbPath: String? = null,
+    access: AccessControl? = null,
+    screenshotter: ScreenshotSource? = null,
+    config: DaemonConfig? = null,
 ): AppEnv {
-    val env = AppEnv({ devices }, LeaseManager({ devices }, db, now), adbPath)
+    val env = AppEnv({ devices }, LeaseManager({ devices }, db, now), adbPath,
+        screenshotter = screenshotter, config = config, access = access)
     application { guardLocalHost(); corralModule(env); installMcp(env) }
     return env
 }

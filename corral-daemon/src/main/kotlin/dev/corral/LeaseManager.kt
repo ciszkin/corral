@@ -10,7 +10,7 @@ class LeaseBusyException(val busy: List<BusyInfo>, val matching: Int = 0, val ti
                          val booting: Int = 0) :
     RuntimeException("busy: " + busy.joinToString { "${it.serial}/${it.owner}/${it.ttlLeft}s" } +
         if (booting > 0)
-            " — $booting emulator(s) booting — corral wait --type emulator queues until boot" else "")
+            " - $booting emulator(s) booting - corral wait --type emulator queues until boot" else "")
 
 @Serializable data class BusyInfo(val serial: String, val owner: String, val ttlLeft: Long)
 @Serializable data class CheckResult(val allowed: Boolean, val reason: String)
@@ -59,7 +59,7 @@ sealed interface Poll {
 class Ticket internal constructor(
     val id: String, val selector: Selector, val owner: String, val pid: Long,
     val ttl: Long, val enqueuedAt: Long, val deadline: Long, internal var lastPolledAt: Long,
-    val pollCadenceMs: Long,
+    val pollCadenceMs: Long, val hostId: String? = null,
 ) { internal var offered: Lease? = null; internal var offeredAt: Long = 0 }
 
 /**
@@ -70,7 +70,10 @@ class Ticket internal constructor(
 class LeaseManager(private val devices: () -> List<Device>,
                    private val db: Db?,
                    private val clock: () -> Long = { System.currentTimeMillis() / 1000 },
-                   private val offerHold: Long = OFFER_HOLD_S) {
+                   private val offerHold: Long = OFFER_HOLD_S,
+                   /** This daemon's own machine id; a claim from another id is remote, so its PID is
+                    *  not looked up here. Tests and legacy callers get the real host by default. */
+                   private val hostId: String = HostIdentity.id) {
     private val mutex = Mutex()
     private val leases = ConcurrentHashMap<String, Lease>()
     private val tickets = LinkedHashMap<String, Ticket>()
@@ -80,7 +83,7 @@ class LeaseManager(private val devices: () -> List<Device>,
 
     suspend fun queueSnapshot(): List<QueueEntry> = mutex.withLock {
         tickets.values.filter {
-            !isDeadPid(it.pid) && it.deadline > clock() && clock() - it.lastPolledAt <= POLL_SILENCE_S
+            !isDeadTicket(it) && it.deadline > clock() && clock() - it.lastPolledAt <= POLL_SILENCE_S
         }.mapIndexed { i, t ->
                 QueueEntry(i + 1, t.owner, t.selector.toString(), clock() - t.enqueuedAt, t.deadline - clock())
             }
@@ -88,21 +91,22 @@ class LeaseManager(private val devices: () -> List<Device>,
 
     /** Immediate claim: hand over a free match now, else fail fast. Waiting is ticket-based ([enqueue]/[poll]). */
     suspend fun requestClaim(selector: Selector, owner: String, pid: Long = 0,
-                             ttl: Long = 1800): Lease = mutex.withLock {
+                             ttl: Long = 1800, hostId: String? = null): Lease = mutex.withLock {
         sweepLocked()
-        takeFree(selector)?.let { return createLeaseLocked(it.serial, owner, pid, ttl, "claim") }
+        takeFree(selector)?.let { return createLeaseLocked(it.serial, owner, pid, ttl, "claim", hostId = hostId) }
         throw busyFor(selector)
     }
 
     /** Register a ticket and return at once; the client polls [poll] for its outcome. */
     suspend fun enqueue(selector: Selector, owner: String, pid: Long, ttl: Long,
-                        waitSeconds: Long, retryAfterMs: Long = DEFAULT_RETRY_AFTER_MS): Ticket = mutex.withLock {
+                        waitSeconds: Long, retryAfterMs: Long = DEFAULT_RETRY_AFTER_MS,
+                        hostId: String? = null): Ticket = mutex.withLock {
         sweepLocked()
         val now = clock()
         val t = Ticket(UUID.randomUUID().toString(), selector, owner, pid, ttl,
-            now, now + waitSeconds.coerceIn(0, MAX_WAIT_S), now, clampRetryAfterMs(retryAfterMs))
+            now, now + waitSeconds.coerceIn(0, MAX_WAIT_S), now, clampRetryAfterMs(retryAfterMs), hostId)
         takeFree(selector)?.let { d ->                       // immediate match: hand straight over
-            t.offered = createLeaseLocked(d.serial, owner, 0, ttl, "claim")
+            t.offered = createLeaseLocked(d.serial, owner, 0, ttl, "claim", hostId = hostId)
         }
         tickets[t.id] = t; db?.log("enqueue", null, owner, selector.toString()); t
     }
@@ -144,18 +148,20 @@ class LeaseManager(private val devices: () -> List<Device>,
         mine.size
     }
 
-    suspend fun claim(serial: String, owner: String, pid: Long = 0, ttl: Long = 1800): Lease? {
+    suspend fun claim(serial: String, owner: String, pid: Long = 0, ttl: Long = 1800,
+                      hostId: String? = null): Lease? {
         if (devices().none { it.serial == serial && it.usable() }) return null
         return mutex.withLock {
             sweepLocked()   // expiry/dead-pid reclaim + ticket dispatch happen first
             if (leases.containsKey(serial)) throw busyFor(Selector(serial = serial))
-            createLeaseLocked(serial, owner, pid, ttl, "claim")
+            createLeaseLocked(serial, owner, pid, ttl, "claim", hostId = hostId)
         }
     }
 
     /** First free device (MVP parity). */
-    suspend fun claimAny(owner: String, pid: Long = 0, ttl: Long = 1800): Lease =
-        requestClaim(Selector(), owner, pid, ttl)
+    suspend fun claimAny(owner: String, pid: Long = 0, ttl: Long = 1800,
+                         hostId: String? = null): Lease =
+        requestClaim(Selector(), owner, pid, ttl, hostId)
 
     suspend fun free(serial: String, owner: String, force: Boolean = false) = mutex.withLock {
         val l = leases[serial] ?: return
@@ -232,11 +238,12 @@ class LeaseManager(private val devices: () -> List<Device>,
         for (d in devices()) {
             if (leases.containsKey(d.serial)) continue
             val t = tickets.values.firstOrNull {
-                it.offered == null && it.deadline > clock() && !isDeadPid(it.pid) &&
+                it.offered == null && it.deadline > clock() && !isDeadTicket(it) &&
                     it.selector.matches(d) && clock() - it.lastPolledAt <= POLL_SILENCE_S &&
                     clock() - it.lastPolledAt <= it.staleAfterS()
             } ?: continue
-            t.offered = createLeaseLocked(d.serial, t.owner, 0, t.ttl, "offer", pending = true); t.offeredAt = clock()
+            t.offered = createLeaseLocked(d.serial, t.owner, 0, t.ttl, "offer", pending = true,
+                hostId = t.hostId); t.offeredAt = clock()
         }
     }
 
@@ -244,7 +251,7 @@ class LeaseManager(private val devices: () -> List<Device>,
         ended.entries.removeAll { clock() - it.value.second > ENDED_TTL_S }
         tickets.values.removeAll { t ->
             val expired = t.deadline <= clock()
-            val dead = !expired && isDeadPid(t.pid)
+            val dead = !expired && isDeadTicket(t)
             val silent = clock() - t.lastPolledAt > POLL_SILENCE_S
             val gone = expired || dead
             if (gone || silent) {
@@ -279,9 +286,10 @@ class LeaseManager(private val devices: () -> List<Device>,
         devices().firstOrNull { selector.matches(it) && !leases.containsKey(it.serial) }
 
     private fun createLeaseLocked(serial: String, owner: String, pid: Long, ttl: Long,
-                                  event: String, pending: Boolean = false): Lease {
+                                  event: String, pending: Boolean = false,
+                                  hostId: String? = null): Lease {
         val l = Lease(serial, owner, pid, clock() + ttl, pendingAccept = pending,
-                      offeredAt = if (pending) clock() else 0)
+                      offeredAt = if (pending) clock() else 0, hostId = hostId)
         leases[serial] = l; db?.upsertLease(l); db?.log(event, serial, owner, "pid=$pid ttl=$ttl")
         return l
     }
@@ -298,9 +306,16 @@ class LeaseManager(private val devices: () -> List<Device>,
      * A lease whose holder is gone. The holder's own pid is not the whole truth: the command it
      * started (registered in [Lease.pids]) outlives a SIGKILLed CLI, so the lease is dead only once
      * every registered pid is gone too. The TTL still bounds it — this frees earlier, never later.
+     *
+     * A PID is only visible on the machine that owns it, so the check runs only for a local or
+     * legacy claimant. A remote host id means the holder is alive from this daemon's point of view
+     * until it is renewed, freed, or its TTL runs out (review 54 §5).
      */
     private fun isDead(l: Lease) =
-        isDeadPid(l.pid) && l.pids.none { it != 0L && ProcessHandle.of(it).isPresent }
+        isLocalHost(l.hostId) && isDeadPid(l.pid) &&
+            l.pids.none { it != 0L && ProcessHandle.of(it).isPresent }
+    private fun isDeadTicket(t: Ticket) = isLocalHost(t.hostId) && isDeadPid(t.pid)
+    private fun isLocalHost(claimant: String?) = claimant == null || claimant == hostId
     private fun isDeadPid(pid: Long) = pid != 0L && ProcessHandle.of(pid).isEmpty
 
     private fun busyFor(selector: Selector, timedOut: Boolean = false): LeaseBusyException {

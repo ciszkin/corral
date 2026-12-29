@@ -62,7 +62,13 @@ import org.jetbrains.compose.resources.stringResource
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun EmulatorsSection(state: PoolState, onIntent: (PoolIntent) -> Unit, expanded: Boolean, onToggle: () -> Unit) {
+fun EmulatorsSection(
+    state: PoolState,
+    onIntent: (PoolIntent) -> Unit,
+    canControlEmulators: Boolean,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+) {
     val colors = LocalExtendedColors.current
     var confirmStop by remember { mutableStateOf<String?>(null) }
     Column(Modifier.fillMaxWidth()) {
@@ -89,6 +95,7 @@ fun EmulatorsSection(state: PoolState, onIntent: (PoolIntent) -> Unit, expanded:
                     EmulatorCard(
                         state = state,
                         status = status,
+                        canControl = canControlEmulators,
                         onStart = { onIntent(PoolIntent.StartEmulator(status.avd)) },
                         onStop = { force ->
                             val leased = isLeased(state, status)
@@ -128,6 +135,7 @@ private fun holderOf(state: PoolState, status: AvdStatus): String? =
 private fun EmulatorCard(
     state: PoolState,
     status: AvdStatus,
+    canControl: Boolean,
     onStart: () -> Unit,
     onStop: (force: Boolean) -> Unit,
 ) {
@@ -181,18 +189,22 @@ private fun EmulatorCard(
                 }
             }
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(Dimens.space8)) {
-            Button(onClick = onStart, enabled = !running && !starting) {
-                Text(stringResource(
-                    when {
-                        starting -> Res.string.emulator_starting
-                        running -> Res.string.emulator_running
-                        else -> Res.string.emulator_start
-                    },
-                ))
-            }
-            Button(onClick = { onStop(false) }, enabled = running) {
-                Text(stringResource(Res.string.emulator_stop))
+        // A MONITOR keeps every readable pill above; the button row is absent, not disabled —
+        // disabled is the stale/disconnected vocabulary and must not be reused for a permanent role.
+        if (canControl) {
+            Row(horizontalArrangement = Arrangement.spacedBy(Dimens.space8)) {
+                Button(onClick = onStart, enabled = !running && !starting) {
+                    Text(stringResource(
+                        when {
+                            starting -> Res.string.emulator_starting
+                            running -> Res.string.emulator_running
+                            else -> Res.string.emulator_start
+                        },
+                    ))
+                }
+                Button(onClick = { onStop(false) }, enabled = running) {
+                    Text(stringResource(Res.string.emulator_stop))
+                }
             }
         }
     }

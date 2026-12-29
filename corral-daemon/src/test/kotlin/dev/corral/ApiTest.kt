@@ -47,6 +47,9 @@ class ApiTest {
                Device("dev2", "device", model = "SM-S918B", osVersion = "13"))
     }
 
+    /** JSON string literal for a host path: Windows backslashes must be escaped before the API sees it. */
+    private fun jsonStr(value: String): String = JsonPrimitive(value).toString()
+
     /** Both ends: a stale file left by an earlier run must not decide what a config test writes. */
     @BeforeTest @AfterTest fun cleanConfigFixtures() {
         Files.deleteIfExists(RulesFile.defaultPath())
@@ -84,10 +87,8 @@ class ApiTest {
 
     private fun fakeScreenshotter(devices: List<Device>, fail: Boolean = false): Screenshotter {
         val dir = createTempDirectory("shot")
-        val fakeAdb = dir.resolve("fake-adb")
-        Files.writeString(fakeAdb, if (fail) "#!/usr/bin/env bash\necho boom >&2\nexit 3\n"
-                                       else "#!/usr/bin/env bash\nprintf 'fake-screen'\n")
-        fakeAdb.toFile().setExecutable(true)
+        val fakeAdb = if (fail) TestBinaries.failingAdb(dir, stderr = "boom", exit = 3)
+                      else TestBinaries.screenAdb(dir)
         return Screenshotter({ devices }, fakeAdb.toString())
     }
 
@@ -112,18 +113,6 @@ class ApiTest {
             CoroutineScope(coroutineContext).block(client)
         }
 
-    private fun fakeEmulator(dir: Path, avds: String, exit: Int, avdScript: String): Path = dir.resolve("emulator").also {
-        Files.writeString(it, """
-            #!/usr/bin/env bash
-            case "${'$'}1" in
-              -list-avds) printf '$avds'; exit $exit ;;
-              -avd) $avdScript ;;
-              *) exit 0 ;;
-            esac
-        """.trimIndent())
-        it.toFile().setExecutable(true)
-    }
-
     private class RecordingLauncher : EmulatorLauncher {
         val stopped = mutableListOf<String>()
         var running = false
@@ -146,24 +135,24 @@ class ApiTest {
         binary: Boolean = true,
         avds: String = "Pixel6AVD\nSmallAVD\n",
         listExit: Int = 0,
-        avdScript: String = "exec sleep 2",
+        avd: TestBinaries.AvdBehavior = TestBinaries.AvdBehavior.STAY_ALIVE,
         launcher: EmulatorLauncher = DefaultLauncher(),
         now: () -> Long = { System.currentTimeMillis() },
         block: suspend CoroutineScope.(HttpClient) -> Unit,
     ) = testApplication {
         val dir = createTempDirectory("emu")
-        val emu = if (binary) fakeEmulator(dir, avds, listExit, avdScript) else null
-        val adb = dir.resolve("fake-adb").also {
-            Files.writeString(it, "#!/usr/bin/env bash\n" +
-                (adbLog?.let { log -> "echo \"${'$'}*\" >> '$log'\n" } ?: "") + "exit 0\n")
-            it.toFile().setExecutable(true)
-        }
+        val emu = if (binary) TestBinaries.emulator(dir, listAvds = avds, listExit = listExit, avd = avd) else null
+        val adb = if (adbLog != null) TestBinaries.loggingAdb(dir, adbLog) else TestBinaries.noop(dir)
         val emulators = Emulators(adb.toString(), { emu?.toString() }, launcher, now)
-        val pool = { emulators.liveDevices(devices) }
-        application {
-            corralModule(AppEnv(pool, LeaseManager(pool, db = null), emulators = emulators))
+        try {
+            val pool = { emulators.liveDevices(devices) }
+            application {
+                corralModule(AppEnv(pool, LeaseManager(pool, db = null), emulators = emulators))
+            }
+            CoroutineScope(coroutineContext).block(client)
+        } finally {
+            emulators.shutdown()
         }
-        CoroutineScope(coroutineContext).block(client)
     }
 
     @Test fun configReportsEffectiveValuesDefaultsAndPaths() {
@@ -207,13 +196,18 @@ class ApiTest {
         }
     }
 
-    @Test fun configCarriesTheUpdateSourceAndStillListsOnlyTheNineWritableKnobs() {
+    @Test fun configCarriesTheUpdateSourceAndEveryWritableKnob() {
         withConfigApi(DaemonConfig(fileValues = emptyMap())) { c ->
             val body = Json.decodeFromString<ConfigResponse>(c.get("/api/config").bodyAsText())
             assertEquals(updateRepo(), body.updateRepo)
-            assertEquals(9, body.settings.size)
+            assertEquals(DaemonConfig.KEYS.size, body.settings.size)
             assertEquals(DaemonConfig.KEYS.map { it.key }, body.settings.map { it.key })
             assertTrue(body.settings.none { it.key == "CORRAL_REPO" })
+            // the row-86 listener knobs are default-off and visible to a rule client
+            assertEquals("off", body.settings.first { it.key == "CORRAL_REMOTE_ENABLE" }.value)
+            assertEquals("", body.settings.first { it.key == "CORRAL_UDS_PATH" }.value)
+            assertEquals("127.0.0.1", body.settings.first { it.key == "CORRAL_BIND" }.value)
+            assertEquals("", body.settings.first { it.key == "CORRAL_UDS_PATH" }.value)
         }
     }
 
@@ -289,7 +283,7 @@ class ApiTest {
 
         val longKey = "Z".repeat(500)
         val huge = Json.decodeFromString<ConfigErrors>(c.putConfig("""{"$longKey":1}""").bodyAsText()).errors.single()
-        assertContains(huge, "Z".repeat(40) + "…")
+        assertContains(huge, "Z".repeat(40) + "...")
         assertFalse(huge.contains("Z".repeat(41)))
     }
 
@@ -365,6 +359,36 @@ class ApiTest {
         assertEquals(rulesBefore, Files.readString(rulesPath))
     }
 
+    @Test fun putRefusesCorralBindAsOwnerManagedAndWritesNothingAtomically() = withConfigApi(DaemonConfig(fileValues = emptyMap())) { c ->
+        val envPath = DaemonConfig.defaultPath()
+        val expected = "CORRAL_BIND is owner-managed: edit daemon.env and restart the daemon"
+        listOf("0.0.0.0", "100.64.24.55", "127.0.0.1", "bogus").forEach { value ->
+            val r = c.putConfig("""{"settings":{"CORRAL_BIND":"$value"}}""")
+            assertEquals(HttpStatusCode.BadRequest, r.status, "PUT CORRAL_BIND '$value' must be refused")
+            val errs = Json.decodeFromString<ConfigErrors>(r.bodyAsText()).errors
+            assertEquals(listOf(expected), errs)
+            assertTrue(errs.all { e -> e.all { it.code in 0x20..0x7E } }, "API errors must be ASCII: $errs")
+        }
+        assertFalse(Files.exists(envPath), "refused CORRAL_BIND PUT must write nothing")
+
+        // Whole PUT is rejected atomically: another valid setting/rules in the same body is not written.
+        val mixed = c.putConfig(
+            """{"settings":{"CORRAL_SCREENSHOTS":"open","CORRAL_BIND":"100.64.24.55"},"rules":{"valueflags":["-p"]}}""")
+        assertEquals(HttpStatusCode.BadRequest, mixed.status)
+        assertTrue(Json.decodeFromString<ConfigErrors>(mixed.bodyAsText()).errors.contains(expected))
+        assertFalse(Files.exists(envPath), "no settings from a mixed refused PUT are written")
+        assertFalse(Files.exists(RulesFile.defaultPath()), "no rules from a mixed refused PUT are written")
+
+        // A valid single-setting PUT still succeeds, and a later mixed PUT leaves it untouched.
+        val ok = c.putConfig("""{"settings":{"CORRAL_SCREENSHOTS":"open"}}""")
+        assertEquals(HttpStatusCode.OK, ok.status)
+        assertEquals("open", EnvFile.read(envPath)["CORRAL_SCREENSHOTS"])
+        val laterMixed = c.putConfig("""{"settings":{"CORRAL_SCREENSHOTS":"strict","CORRAL_BIND":"0.0.0.0"}}""")
+        assertEquals(HttpStatusCode.BadRequest, laterMixed.status)
+        assertEquals("open", EnvFile.read(envPath)["CORRAL_SCREENSHOTS"], "the whole later PUT was rejected")
+        assertFalse(EnvFile.read(envPath).containsKey("CORRAL_BIND"))
+    }
+
     @Test fun putRejectsBadScreenshotsMode() = withConfigApi(DaemonConfig(fileValues = emptyMap())) { c ->
         val bad = c.putConfig("""{"settings":{"CORRAL_SCREENSHOTS":"sometimes"}}""")
         assertEquals(HttpStatusCode.BadRequest, bad.status)
@@ -385,7 +409,12 @@ class ApiTest {
             assertEquals(HttpStatusCode.BadRequest, r.status)
             val err = Json.decodeFromString<ConfigErrors>(r.bodyAsText()).errors.joinToString(" ")
             assertContains(err, "CORRAL_SCREENSHOT_OBSERVER")
-            assertContains(err, DaemonConfig.KEYS.joinToString(", ") { it.key })
+            val accepted = DaemonConfig.KEYS.map { it.key }
+                .filterNot { it in DaemonConfig.OWNER_MANAGED_KEYS }
+            assertContains(err, accepted.joinToString(", "))
+            assertContains(err, "CORRAL_PORT")
+            assertFalse(err.contains("CORRAL_BIND"),
+                "owner-managed CORRAL_BIND must not be listed as an accepted PUT key: $err")
             assertEquals(before, Files.readString(envPath))
 
             val after = Json.decodeFromString<ConfigResponse>(c.get("/api/config").bodyAsText())
@@ -457,7 +486,7 @@ class ApiTest {
 
         val file = Files.createTempFile("corral-db-parent", ".file")
         try {
-            val r = c.putConfig("""{"settings":{"CORRAL_DB":"$file/child/db"}}""")
+            val r = c.putConfig("""{"settings":{"CORRAL_DB":${jsonStr("$file/child/db")}}}""")
             assertEquals(HttpStatusCode.BadRequest, r.status)
             assertTrue(Json.decodeFromString<ConfigErrors>(r.bodyAsText()).errors.any { it.contains("CORRAL_DB") })
             assertEquals(envBefore, Files.readString(envPath))
@@ -477,7 +506,7 @@ class ApiTest {
 
         val dir = createTempDirectory("corral-db-dir")
         try {
-            val r = c.putConfig("""{"settings":{"CORRAL_DB":"$dir"}}""")
+            val r = c.putConfig("""{"settings":{"CORRAL_DB":${jsonStr(dir.toString())}}}""")
             assertEquals(HttpStatusCode.BadRequest, r.status)
             assertTrue(Json.decodeFromString<ConfigErrors>(r.bodyAsText()).errors.any { it.contains("CORRAL_DB") })
             assertEquals(envBefore, Files.readString(envPath))
@@ -519,10 +548,10 @@ class ApiTest {
 
     @Test fun putAcceptsValidAbsoluteDbAndAdb() = withConfigApi(DaemonConfig(fileValues = emptyMap())) { c ->
         val db = createTempDirectory("corral-db").resolve("db/corral.db")
-        val adb = Files.createTempFile("corral-adb", ".sh")
-        adb.toFile().setExecutable(true)
+        val adb = TestBinaries.noop(createTempDirectory("corral-adb"))
 
-        val r = c.putConfig("""{"settings":{"CORRAL_DB":"$db","CORRAL_ADB":"$adb"}}""")
+        val r = c.putConfig(
+            """{"settings":{"CORRAL_DB":${jsonStr(db.toString())},"CORRAL_ADB":${jsonStr(adb.toString())}}}""")
         assertEquals(HttpStatusCode.OK, r.status)
         val env = EnvFile.read(DaemonConfig.defaultPath())
         assertEquals(db.toString(), env["CORRAL_DB"])
@@ -942,11 +971,9 @@ class ApiTest {
     }
 
     @Test fun putEmulatorAcceptsAPathAndClearsOnBlank() = withConfigApi(DaemonConfig(fileValues = emptyMap())) { c ->
-        val emu = createTempDirectory("emulator").resolve("emulator")
-        Files.writeString(emu, "#!/bin/sh\n")
-        emu.toFile().setExecutable(true)
+        val emu = TestBinaries.emulator(createTempDirectory("emulator"), avd = TestBinaries.AvdBehavior.EXIT_NOW_0)
 
-        val ok = c.putConfig("""{"settings":{"CORRAL_EMULATOR":"$emu"}}""")
+        val ok = c.putConfig("""{"settings":{"CORRAL_EMULATOR":${jsonStr(emu.toString())}}}""")
         assertEquals(HttpStatusCode.OK, ok.status)
         assertEquals(emu.toString(), EnvFile.read(DaemonConfig.defaultPath())["CORRAL_EMULATOR"])
 
@@ -985,7 +1012,7 @@ class ApiTest {
         val envBefore = Files.readString(envPath)
         val rulesBefore = Files.readString(rulesPath)
 
-        val r = c.putConfig("""{"settings":{"CORRAL_DB":"\"$db\""}}""")
+        val r = c.putConfig("""{"settings":{"CORRAL_DB":${jsonStr("\"$db\"")}}}""")
         assertEquals(HttpStatusCode.BadRequest, r.status)
         assertTrue(Json.decodeFromString<ConfigErrors>(r.bodyAsText()).errors.any { it.contains("CORRAL_DB") })
         assertEquals(envBefore, Files.readString(envPath))
@@ -1179,7 +1206,7 @@ class ApiTest {
         Files.createDirectories(realAdb.parent)
         Files.writeString(realAdb, "REAL ADB v1")
         realAdb.toFile().setExecutable(true)
-        Files.writeString(realAdb.resolveSibling("adb"), "#!/usr/bin/env bash\n# corral adb wrapper: enforces leasing.\n")
+        Files.writeString(realAdb.resolveSibling("adb"), "# corral adb wrapper: enforces leasing.\n")
 
         val rulesPath = RulesFile.defaultPath()
         Files.createDirectories(rulesPath.parent)
@@ -1705,7 +1732,7 @@ class ApiTest {
     }
 
     @Test fun startDeadOnArrivalIs502WithTheLogTail() = withEmulatorApi(
-        emptyList(), avdScript = "echo 'requires hardware acceleration' >&2; exit 1"
+        emptyList(), avd = TestBinaries.AvdBehavior.DIE_IMMEDIATELY_1
     ) { c ->
         val previous = System.getProperty("user.home")
         val r = try {
@@ -1839,10 +1866,7 @@ class ApiTest {
     @Test fun aFailedKillIsStillReportedAndIsNotSuppressedFromThePool() {
         val launcher = RecordingLauncher().apply { running = true }
         val dir = createTempDirectory("emu")
-        val adb = dir.resolve("fake-adb").also {
-            Files.writeString(it, "#!/usr/bin/env bash\necho 'no emu' >&2\nexit 3\n")
-            it.toFile().setExecutable(true)
-        }
+        val adb = TestBinaries.failingAdb(dir, stderr = "no emu", exit = 3)
         val devs = listOf(Device("emulator-5554", "device", avd = "Pixel6AVD", booted = true))
         val emulators = Emulators(adb.toString(), { null }, launcher)
         testApplication {
@@ -1956,10 +1980,7 @@ class ApiTest {
     @Test fun stopEndsTheUnitWhenEmuKillFails() {
         val launcher = RecordingLauncher()
         val dir = createTempDirectory("emu")
-        val adb = dir.resolve("fake-adb").also {
-            Files.writeString(it, "#!/usr/bin/env bash\necho 'no emu' >&2\nexit 3\n")
-            it.toFile().setExecutable(true)
-        }
+        val adb = TestBinaries.failingAdb(dir, stderr = "no emu", exit = 3)
         val devs = listOf(Device("emulator-5554", "device", avd = "Pixel6AVD", booted = true))
         val emulators = Emulators(adb.toString(), { null }, launcher)
         testApplication {

@@ -22,9 +22,9 @@ class DaemonConfigTest {
 
     @Test fun registryCoversTheDaemonKeysWithRestartFlags() {
         assertEquals(
-            listOf("CORRAL_PORT", "CORRAL_SCREENSHOTS", "CORRAL_SCREENSHOT_OBSERVERS",
+            listOf("CORRAL_PORT", "CORRAL_BIND", "CORRAL_SCREENSHOTS", "CORRAL_SCREENSHOT_OBSERVERS",
                    "CORRAL_ADB", "CORRAL_EMULATOR", "CORRAL_EMULATOR_LAUNCHER", "CORRAL_DB", "CORRAL_GRADLE_TASKS",
-                   "CORRAL_UPDATE_CHECK"),
+                   "CORRAL_UPDATE_CHECK", "CORRAL_REMOTE_ENABLE", "CORRAL_UDS_PATH"),
             DaemonConfig.KEYS.map { it.key })
         assertTrue(DaemonConfig.KEYS.filter { it.key != "CORRAL_UPDATE_CHECK" }.all { it.restartRequired })
         assertFalse(DaemonConfig.KEYS.first { it.key == "CORRAL_UPDATE_CHECK" }.restartRequired)

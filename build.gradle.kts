@@ -40,3 +40,11 @@ subprojects {
         systemProperty("user.home", testHome.get().asFile.absolutePath)
     }
 }
+
+// Root convenience entry for the per-OS native-entry gate: `./gradlew verifyOsNatives
+// -Pcorral.targetOs=linux|windows|bridge` checks the selected leg's built UI jar.
+tasks.register("verifyOsNatives") {
+    group = "verification"
+    description = "Assert the selected OS leg's corral-ui-all.jar carries only that leg's Skiko native(s)."
+    dependsOn(":corral-ui:verifyOsNatives")
+}

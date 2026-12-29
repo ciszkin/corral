@@ -35,7 +35,10 @@ data class Lease(val serial: String, val owner: String, val pid: Long = 0,
                  val offeredAt: Long = 0,
                  /** Pids the holder registered as still driving this device — the command it started.
                   *  Survives the holder's own pid, so a SIGKILLed CLI does not free a live device. */
-                 val pids: List<Long> = emptyList())
+                 val pids: List<Long> = emptyList(),
+                 /** The claimant's machine id; null means a legacy client, treated as local so the
+                  *  PID check stays the old behaviour. A different id disables PID pruning. */
+                 val hostId: String? = null)
 
 @Serializable data class DeviceStatus(val serial: String, val lease: Lease?, val booted: Boolean = true)
 

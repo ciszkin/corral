@@ -1,0 +1,101 @@
+ok 1 adb devices allowed
+ok 2 adb --version passes through
+ok 3 adb --help passes through
+ok 4 adb -v devices passes through
+ok 5 adb -P 5037 devices (value flag) passes through
+ok 6 adb -t 3 shell ls denied (device selector, no pin)
+ok 7 adb shell ls denied, no pin
+ok 8 adb -s dev1 denied before lease
+ok 9 adb -s dev1 shell ls allowed with lease
+ok 10 ANDROID_SERIAL=dev1 env pin allowed
+ok 11 CORRAL_OWNER=other denied
+ok 12 fails closed when daemon down
+ok 13 two racing claims: one 200 one 409
+ok 14 adb install (no pin) denied
+ok 15 adb -s dev1 install allowed with lease
+ok 16 declared corral owner is namespaced and separates sessions
+ok 17 proc ancestry owner: shared cli/wrapper, distinct across trees
+skip: orphaned-client floor row needs setsid (POSIX reparenting onto init); this host has none,
+      so the row would test nothing. The floor itself is covered by AgentIdentityTest.
+ok 18 identity agreement: cli and wrapper resolve the same owner
+ok 19 no-proc host: wrapper delegates identity to corral owner
+ok 20 posix: a planted ./corral is not adopted for the owner fallback
+ok 21 blank identity keys keep defaults in both readers
+skip: host-chain identity-agreement row needs a POSIX /proc whose ancestry both walks can read
+      (on MSYS the fork copies can make the CLI and the wrapper legitimately disagree, row32
+      research §6.2a); running the deterministic wrapper half instead
+ok 22 uppercase/.exe identity entries are skipped by the wrapper (simulated chain)
+ok 23 windows .exe comm spellings are skipped by the wrapper's walk (F3 drift guard)
+skip: deployed bundle has no daemon sources to compare against
+ok 24 wrapper and CLI built-in identity lists agree (list-parity guard)
+ok 25 bash wrapper and corral gate agree on classification
+ok 26 api rejects non-dash valueflags
+ok 27 missing rules file fails closed in both readers
+ok 28 hand-edited rules parse identically in bash and kotlin
+ok 29 corral claim <serial> claims the pinned device
+ok 30 corral doctor reports daemon status
+bash: line 23: 23374 Killed                  env CORRAL_FAKE_DEVICES="$TMP/empty-devices" CORRAL_DB="$TMP/corral3.db" CORRAL_PORT=$port java -Dcorral.test.tag=doctor-empty -jar "$CORRAL_JAR" < /dev/null > "$TMP/daemon3.log" 2>&1
+ok 31 corral doctor prints the empty-pool hint and exits 0
+bash: line 20: 23385 Killed                  env CORRAL_ADB="$TMP/gone/adb.real" CORRAL_FAKE_DEVICES="$TMP/fake-devices" CORRAL_DB="$TMP/corral2.db" CORRAL_PORT=8800 java -Dcorral.test.tag=doctor-stale -jar "$CORRAL_JAR" < /dev/null > "$TMP/daemon2.log" 2>&1
+ok 32 doctor fails on the daemon's stale adb, not the shell's tree
+ok 33 corral owner prints a resolved identity
+ok 34 doctor finds the Windows SDK adb under LOCALAPPDATA
+ok 35 doctor's unreachable-daemon hint on a device host names the daemon host
+ok 36 corral check fails when not all devices are leased
+ok: 2 device(s) leased by tester
+ok: 1 device(s) leased by tester
+ok 37 corral check passes once everything is leased
+ok 38 corral free --all then check fails again
+ok 39 corral claim -> adb allowed -> corral free
+ok 40 corral lease runs child with ANDROID_SERIAL then frees
+ok 41 foreign corral free refused
+ok: 2 device(s) leased by tester
+ok 42 corral lease --all claims all then frees
+ok 43 selector claim by model via api
+ok 44 corral claim --model and queue listing
+ok 45 FIFO: first waiter gets the freed device
+ok 46 corral wait times out with exit 1
+ok 47 lapsed unpolled ticket is dropped and the next waiter is served
+ok 48 shipped .bat files are CRLF (real cmd.exe misparses LF batch)
+ok 49 win: a planted corral.bat or extensionless corral in the CWD is ignored
+ok 50 win: a planted CLI in the CWD is never executed as the gate
+ok 51 win: corral on PATH is resolved and delegated to, exit code preserved
+ok 52 win: relative, . and empty PATH entries do not satisfy resolution
+ok 53 win: corral.bat ignores a planted java in the CWD and fails closed
+ok 54 win: corral.bat runs the java named by CORRAL_JAVA
+ok 55 win: corral.bat passes CORRAL_JAR, else the default jar path
+ok 56 win: corral.bat resolves java from an absolute PATH entry
+ok 57 win: an inherited JAVA_HOME cannot outrank the planted java
+ok 58 win: a forward-slash absolute PATH entry resolves
+ok 59 win: corral.exe outranks corral.bat, matching cmd PATHEXT
+ok 60 client record file: wrapper falls back to ~/.config/corral/url when CORRAL_URL is unset
+ok 61 env still wins over the record file
+ok 62 client record file: a loopback URL honors the caller's tunnelled ADB_SERVER_SOCKET
+ok 63 client record file: a recorded ADB_SERVER_SOCKET reaches adb with no env socket
+ok 64 client record file: an env socket overrides the recorded one
+ok 65 client record file: an env URL equal to the record uses the recorded socket
+ok 66 client record file: an env loopback URL that differs from the record fails closed
+ok 67 client record file: an env socket still wins on an env URL equal to the record
+ok 68 no record file: a loopback env URL leaves ADB_SERVER_SOCKET alone
+ok 69 client record file: a loopback URL with no socket anywhere fails closed
+ok 70 client record file: a whitespace-only ADB_SERVER_SOCKET counts as unset
+ok 71 refuses an ADB_SERVER_SOCKET that does not match a remote CORRAL_URL
+ok 72 derives ADB_SERVER_SOCKET from a remote CORRAL_URL
+ok 73 an explicitly matching ADB_SERVER_SOCKET passes through
+ok 74 a matching ADB_SERVER_SOCKET is accepted case-insensitively and reaches the daemon check
+ok 75 refuses tcp:<daemon host>:9999 (right host, wrong port)
+ok 76 an uppercase LOCALHOST URL host is loopback: no socket derivation
+ok 77 record file: a line indented before CORRAL_URL= is honored
+ok 78 refuses a non-tcp ADB_SERVER_SOCKET against a remote CORRAL_URL
+ok 79 a remote IPv6 host derives a bracketed socket and accepts it explicitly
+ok 80 a 0.0.0.0 URL host is loopback: no socket derivation
+ok 81 an empty-host URL is loopback: no socket derivation
+ok 82 record scan skips a blank and an unusable value, taking the first usable line
+ok 83 a directory at the record path is ignored silently (default URL, no bash noise)
+ok 84 record value without a scheme gets http:// like the CLI
+ok 85 a trailing root dot (localhost.) is loopback: no socket derivation
+ok 86 an IPv4-mapped loopback host is loopback (dotted and hex spellings)
+ok 87 row86: the wrapper presents the access-file rule token (token-mode daemon)
+ok 88 row86: without the token the same call fails closed (401 is not a free pass)
+
+88 passed, 0 failed

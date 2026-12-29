@@ -1,6 +1,7 @@
 package dev.corral.ui.config
 
 import dev.corral.UpdateInfo
+import dev.corral.ui.Capabilities
 import dev.corral.ui.architecture.MviEffect
 import dev.corral.ui.architecture.MviIntent
 import dev.corral.ui.architecture.MviState
@@ -29,6 +30,8 @@ data class ConfigState(
     val relaunching: Boolean = false,
     /** The applier's own honest failure, shown verbatim. */
     val installError: String? = null,
+    /** Effective capabilities: the daemon's flags ANDed with the session role (MONITOR -> all false). */
+    val capabilities: Capabilities = Capabilities(false),
 ) : MviState
 
 private val RulesConcepts = listOf("readonly", "valueflags", "shell_skip", "init_floor", "-s")

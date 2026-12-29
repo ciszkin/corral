@@ -114,8 +114,20 @@ data class EmuStopArgs(val avd: String? = null)
 fun Application.installMcp(env: AppEnv) {
     val transports = ConcurrentHashMap<String, StreamableHttpServerTransport>()
     val sessions = ConcurrentHashMap<String, ServerSession>()
+    /** Each session remembers the access-table generation it was created under. */
+    val generations = ConcurrentHashMap<String, Long>()
     fun dropSessionTickets(session: ServerSession) {
         this@installMcp.launch { env.leases.cancelTickets(sessionOwner(session)) }
+    }
+    // Rotation is revocation for MCP too: a table change closes every session bound to it, which
+    // cancels that session's tickets through the same close path a client DELETE uses.
+    env.access?.onRevoked { fingerprint ->
+        sessions.values.filter { generations[it.sessionId] == fingerprint }.forEach { session ->
+            sessions.remove(session.sessionId)
+            generations.remove(session.sessionId)
+            dropSessionTickets(session)
+            launch { runCatching { session.close() } }
+        }
     }
     routing {
         route("/mcp") {
@@ -132,12 +144,21 @@ fun Application.installMcp(env: AppEnv) {
                         t.setOnSessionInitialized { id -> transports[id] = t }
                         t.setOnSessionClosed { id ->
                             transports.remove(id)
-                            session?.let { s -> sessions.remove(s.sessionId); dropSessionTickets(s) }
+                            session?.let { s ->
+                                sessions.remove(s.sessionId)
+                                generations.remove(s.sessionId)
+                                dropSessionTickets(s)
+                            }
                         }
                         session = corralMcpServer(env, sessions).createSession(t)
                         val s = session
                         sessions[s.sessionId] = s
-                        s.onClose { sessions.remove(s.sessionId); dropSessionTickets(s) }
+                        env.access?.let { generations[s.sessionId] = it.currentFingerprint() }
+                        s.onClose {
+                            sessions.remove(s.sessionId)
+                            generations.remove(s.sessionId)
+                            dropSessionTickets(s)
+                        }
                         t.handleRequest(null, call)
                     }
                 }
@@ -224,7 +245,7 @@ fun corralMcpServer(
             }
             putJsonObject("ttlSeconds") { put("type", "integer"); put("description", "lease TTL, default 1800") }
             putJsonObject("waitSeconds") { put("type", "integer"); put("description", "queue wait in seconds; >0 returns a ticket to poll, 0 = fail fast, capped at 600") }
-            putJsonObject("retryAfterMs") { put("type", "integer"); put("description", "proposed poll interval in ms; clamped to 1000–10000, default 5000") }
+            putJsonObject("retryAfterMs") { put("type", "integer"); put("description", "proposed poll interval in ms; clamped to 1000 - 10000, default 5000") }
             putJsonObject("ticket") { put("type", "string"); put("description", "poll a queued claim: re-call claim with the ticket to pick up the device") }
             putJsonObject("owner") { put("type", "string"); put("description", "override the derived mcp: owner") }
         }),
@@ -338,9 +359,9 @@ fun corralMcpServer(
                 running.isNotEmpty() || e.isRunning(avd) ->
                     "${mcpJson.encodeToString(Started(alreadyRunning = true))}\n$EMULATOR_START_NOTE"
                 avds == null ->
-                    throw IllegalStateException("emulator binary not usable — set CORRAL_EMULATOR")
+                    throw IllegalStateException("emulator binary not usable - set CORRAL_EMULATOR")
                 avd !in avds ->
-                    throw IllegalStateException("unknown avd $avd — known: ${avds.joinToString(", ")}")
+                    throw IllegalStateException("unknown avd $avd - known: ${avds.joinToString(", ")}")
                 else -> {
                     if (e.start(avd)) "${mcpJson.encodeToString(Started())}\n$EMULATOR_START_NOTE"
                     else "${mcpJson.encodeToString(Started(alreadyRunning = true))}\n$EMULATOR_START_NOTE"
@@ -364,7 +385,7 @@ fun corralMcpServer(
             val avd = args.avd ?: return@toolResult toolError("avd is required")
             val serials = env.devices().filter { it.transport == "emulator" && it.avd == avd }.map { it.serial }
             val held = serials.firstNotNullOfOrNull { env.leases.snapshot[it]?.owner }
-            if (held != null) throw IllegalStateException("$avd is leased by $held — free that lease first")
+            if (held != null) throw IllegalStateException("$avd is leased by $held - free that lease first")
             serials.forEach { e.stop(it); env.leases.free(it, owner = "", force = true) }
             mcpJson.encodeToString(Stopped(serials, e.stopAvd(avd)))
         }

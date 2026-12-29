@@ -2,9 +2,9 @@
 
 > Corral pools the Android devices attached to one host — USB, WiFi and emulators — and leases each
 > one exclusively to a single agent session, so two coding agents cannot drive the same device at
-> once: the second one queues, or gets a refusal that names the way through. It is a local-only
-> Kotlin/Ktor daemon on `127.0.0.1` with a CLI, a Compose Desktop console, an MCP endpoint, and
-> exec-time gates that turn away adb calls made without a lease.
+> once: the second one queues, or gets a refusal that names the way through. It is a local-first
+> Kotlin/Ktor daemon: loopback `127.0.0.1` by default, with an opt-in token-gated remote monitor
+> path, a CLI, a Compose Desktop console, an MCP endpoint, and exec-time gates that turn away adb calls made without a lease.
 
 ## Start here
 
@@ -26,6 +26,7 @@ corral status                         # devices and their current holders
 corral queue                          # waiting tickets with position and remaining wait
 corral doctor                         # per-layer host health; exits non-zero on a real problem
 corral demo                           # a simulated pool on a free loopback port: no adb, SDK, device or gate, nothing installed
+corral access token mint --role monitor   # on the daemon host; rotate replaces that line (rotation is revocation)
 ```
 
 - Selector: `--serial S --model M --os V(min) --type usb|wifi|emulator --avd A`.
@@ -41,21 +42,18 @@ The same lease API is exposed at `POST http://127.0.0.1:8798/mcp` (streamable HT
 MCP session) as eight tools: `list_devices`, `queue`, `claim`, `free`, `renew`, `screenshot`,
 `start_emulator`, `stop_emulator`.
 
-```sh
-claude mcp add --transport http corral http://127.0.0.1:8798/mcp
-```
+Legacy-local mode (no `~/.config/corral/access`): `claude mcp add --transport http corral http://127.0.0.1:8798/mcp`.
+Token mode (the installer creates the access file): `/mcp` requires the **rule** token — read it from
+`~/.config/corral/access` and pass `--header "Authorization: Bearer $TOKEN"`; a tokenless call is `401`
+even on loopback, and a monitor token is refused on every call. MCP over stdio (`--stdio`) has no port
+and needs no token.
 
 ## Limits — stated, not implied away
 
-- **Loopback only.** The daemon binds `127.0.0.1` and answers `403` to any non-local `Host`, `/mcp` included.
-- **The gates are guardrails between cooperating agents, not a security boundary.** Identity is
-  self-declared and the daemon believes it. A ddmlib client talking to the adb server on `:5037`
-  (Android Studio's Run, Logcat, Device Explorer), `platform-tools/adb.real`, or any adb reached by
-  absolute path outside the SDK shim sits outside the layers.
+- **Loopback by default.** The daemon binds `127.0.0.1` and answers `403` to any non-local `Host`, `/mcp` included. With the installer's `~/.config/corral/access` present (token mode), every route, the `/ws/events` upgrade and `/mcp` require `Authorization: Bearer <token>`, so a tokenless call is `401` even on loopback; a monitor is read-only server-side, and screenshots need a per-serial grant in `CORRAL_MONITOR_SCREENSHOTS` (`?owner=` is ignored for monitors). Remote monitors go through an operator TLS terminator (Caddy/nginx) in front of loopback — `CORRAL_REMOTE_ENABLE=on` is a fail-fast tripwire, not a listener. See CUTOVER.md § Access tokens and README.md § Remote monitor over TLS.
+- **The exec-time gates are guardrails between cooperating agents, not a security boundary.** Identity on that local path is self-declared and the daemon believes it. A ddmlib client talking to the adb server on `:5037` (Android Studio's Run, Logcat, Device Explorer), `platform-tools/adb.real`, or any adb reached by absolute path outside the SDK shim sits outside the layers. The token/interceptor boundary above is the exception: in token mode HTTP/WS/MCP are authenticated and deny-by-default, but it does not cover raw adb traffic or a local process on the host.
 - **Windows has two layers, not three** — the `.bat` wrapper and the Gradle gate; the SDK's `adb.exe`
   is not shimmed there.
 - **No macOS installer.** The daemon and CLI are portable, but nothing is packaged or verified on macOS.
-- **The demo is a simulation.** `corral demo` serves fake devices on a second, isolated loopback daemon;
-  its `/api/config` response carries `demo: true`, its inspection verbs print a DEMO line, and its
-  console shows a DEMO banner — never run a real build, test or adb command against them.
+- **The demo is a simulation.** `corral demo` serves fake devices on a second, isolated loopback daemon; its `/api/config` response carries `demo: true`, its inspection verbs print a DEMO line, and its console shows a DEMO banner — never run a real build, test or adb command against them.
 - **Not a device farm, not a test sharder.** One host, the devices attached to it.

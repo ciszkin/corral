@@ -22,6 +22,21 @@
     <string name="status_stale_updated">Дэман недаступны — паказваецца апошні вядомы стан · абноўлена %1$s. Перападключэнне аўтаматычнае.</string>
     <string name="banner_screenshots_denied">здымкі экрана забаронены — ці ўказаны гэты кліент у CORRAL_SCREENSHOT_OBSERVERS дэмана?</string>
 
+    <string name="role_monitor_banner">MONITOR — гэтая кансоль чытае дэмана, але не змяняе яго: прымусовае вызваленне, кіраванне эмулятарамі, захаванне налад і Install схаваныя, і кансоль адмаўляе іх, нават калі выклікаць. Гэтая сесія — read-only by convention, not enforced: схаваная кнопка не з'яўляецца мяжой бяспекі; дэман па-ранейшаму давярае любому кліенту, які можа да яго далучыцца.</string>
+    <string name="role_monitor_banner_enforced">MONITOR — гэтая кансоль чытае дэмана, але не змяняе яго: прымусовае вызваленне, кіраванне эмулятарамі, захаванне налад, Install і MCP-эндпоінт адмаўляе дэман на сваім баку для токена гэтай сесіі. Гэтая сесія — read-only, enforced by the daemon: схаваныя кнопкі і гэты банер — толькі бачная частка.</string>
+    <string name="role_source_daemon">магчымасць дэмана</string>
+    <string name="role_source_env">CORRAL_UI_ROLE</string>
+    <string name="role_source_default">няма магчымасці дэмана (тыпова, fail-closed)</string>
+    <string name="role_pill_host">HOST · %1$s</string>
+    <string name="role_pill_monitor">MONITOR · %1$s</string>
+    <string name="role_daemon_refused">Дэман адмовіў у запыце са зменамі (HTTP %1$d). Нічога не зменена, і роля гэтай сесіі не змянілася.</string>
+
+    <string name="link_source_arg">--url</string>
+    <string name="link_source_env">CORRAL_URL</string>
+    <string name="link_source_record">запіс</string>
+    <string name="link_source_prefs">ui.conf</string>
+    <string name="link_source_default">тыпова</string>
+
     <string name="device_free">вольная</string>
     <string name="device_offering">прапануецца → %1$s</string>
     <string name="device_expiring">заканчваецца</string>
@@ -86,6 +101,7 @@
     <string name="settings_theme">Тэма</string>
     <string name="settings_url">URL дэмана</string>
     <string name="settings_saved">захавана</string>
+    <string name="settings_readonly_monitor">Сесія MONITOR можа чытаць гэтыя значэнні, але не змяняць іх.</string>
     <string name="settings_paths">налады кліента → ~/.config/corral/ui.conf · налады дэмана → канфіг дэмана</string>
     <string name="settings_default">стандартна: %1$s</string>
     <string name="settings_default_empty">(пуста)</string>
@@ -101,8 +117,15 @@
     <string name="settings_adb_desc">Бінарнік adb, які выкарыстоўвае дэман.</string>
     <string name="settings_emulator_desc">Бінарнік эмулятара для запуску/спынення — пуста значыць эмулятар з SDK або PATH.</string>
     <string name="settings_launcher_desc">Як запускаецца эмулятар: "systemd" трымае яго жывым пасля перазапуску дэмана праз уласны карыстальніцкі unit; "direct" запускае як даччыны працэс; пуста выбірае systemd, калі дэман — служба corral, інакш direct.</string>
+    <string name="settings_launcher_auto">аўта</string>
+    <string name="settings_launcher_systemd">systemd</string>
+    <string name="settings_launcher_direct">direct</string>
+    <string name="field_browse">Выбраць…</string>
     <string name="settings_db_desc">Файл SQLite для арэнд і чаргі.</string>
     <string name="settings_gradle_tasks_desc">Заданні, якія шлюз лічыць якія зачэпліваюць прылады.</string>
+    <string name="settings_update_check_desc">Правяраць струмень рэлізаў раз на дзень на наяўнасць новай кансолі. Прымяняецца адразу — без перазапуску дэмана.</string>
+    <string name="settings_switch_on">Уключана</string>
+    <string name="settings_switch_off">Адключана</string>
     <string name="settings_load_error">Не ўдалося загрузіць канфіг.</string>
     <string name="config_loading">загрузка…</string>
 
@@ -202,6 +225,36 @@
     <string name="doctor_status_info">інфа</string>
     <string name="doctor_layer_demo">Дэма</string>
 
+    <!-- Client-link diagnosis (row 106), Belarusian draft mirroring the English keys. -->
+    <string name="client_link_group_this_machine">Гэтая машына — кліенцкае злучэнне</string>
+    <string name="client_link_group_daemon">Бок дэмана</string>
+    <string name="client_link_label_record">Запіс сувязі</string>
+    <string name="client_link_label_socket_source">Сокет у сіле</string>
+    <string name="client_link_label_socket_reach">Сервер ADB</string>
+    <string name="client_link_label_adb_version">Версіі adb</string>
+    <string name="client_link_label_version">Версіі</string>
+    <string name="client_link_label_daemon">Сувязь з дэманам</string>
+    <string name="client_link_label_link">Кліенцкае злучэнне</string>
+    <string name="client_link_label_hint">Наступны крок</string>
+    <string name="client_link_label_note">Заўвага доктара</string>
+    <string name="client_link_record_parsed">прысутнічае · разабраны</string>
+    <string name="client_link_record_unparsed">прысутнічае · не ўдалося разабраць</string>
+    <string name="client_link_daemon_reachable">дасяжны — дэман v%1$s</string>
+    <string name="client_link_daemon_reachable_no_version">дасяжны</string>
+    <string name="client_link_daemon_host_guard">адмоўлена (403): дэман адказвае толькі запытам са сваёй машыны</string>
+    <string name="client_link_daemon_screenshot_policy">адмоўлена (403): палітыка здымкаў — манітору патрэбна серыя (або *) у CORRAL_MONITOR_SCREENSHOTS; лакальная палітыка аглядальнікаў называе CORRAL_SCREENSHOT_OBSERVERS</string>
+    <string name="client_link_daemon_timeout">няма адказу да сканчэння часу чакання</string>
+    <string name="client_link_daemon_unreachable">дэман не адказаў</string>
+    <string name="client_link_unavailable">дыягностыка кліенцкага злучэння недаступная — corral doctor не ўдалося запусціць на гэтай машыне</string>
+    <string name="client_link_hint_socket_reach">Машына дэмана дасяжная; сервер adb на гэтай машыне не адказвае на сокеце вышэй. Запусціце або адрамантуйце яго на гэтай машыне, потым націсніце «Пераправерыць».</string>
+    <string name="client_link_hint_no_socket">Дадайце сокет adb у запіс сувязі ў рэдактары злучэння (Налады ▸ Гэты кліент, або канцавы пункт у радку стану), потым націсніце «Пераправерыць». Запасны варыянт: паўторна запусціце наладку кліента на гэтай машыне.</string>
+    <string name="client_link_hint_record">Адрамантуйце або выдаліце файл запісу на гэтай машыне, потым націсніце «Пераправерыць». Кансоль ніколі не змяняе яго сама.</string>
+    <string name="client_link_hint_host_guard">Адкрыйце кансоль на машыне дэмана. Аддалены доступ да кансолі пакуль недаступны.</string>
+    <string name="client_link_hint_unreachable">Праверце тунель да машыны дэмана і што яе дэман Corral запушчаны, потым націсніце «Пераправерыць».</string>
+    <string name="client_link_hint_unavailable">Усталюйце або адрамантуйце кліент Corral на гэтай машыне, потым націсніце «Пераправерыць».</string>
+    <string name="client_link_recheck_running">Пераправерка выконваецца</string>
+    <string name="rail_needs_attention">патрабуе ўвагі</string>
+
     <string name="status_stale_watermark">СТАРОЕ</string>
     <string name="force_free_nobody">ніхто</string>
     <string name="force_free_failed">Не ўдалося вызваліць — дэман адхіліў запыт.</string>
@@ -238,4 +291,36 @@
     <string name="update_confirm_title">Устанавіць абнаўленне v%1$s?</string>
     <string name="update_confirm_body">Corral спампуе рэліз, праверыць яго кантрольную суму, усталюе яго і перазапусціць дэман. Абнаўленне выконваецца ў фоне, таму закрыццё гэтага акна яго не перапыніць. Актыўныя лизы і падключаныя прылады будуць перапынены; пасля гэтага перазапусціце кансоль.</string>
     <string name="update_pill">даступна v%1$s</string>
+
+    <!-- Connection editor (row 103) — draft translation pending owner review -->
+    <string name="connection_title">Падключэнне</string>
+    <string name="connection_edit_endpoint">Змяніць падключэнне — %1$s</string>
+    <string name="connection_source">крыніца: %1$s</string>
+    <string name="connection_url">URL дэмана</string>
+    <string name="connection_socket">Сокет сервера ADB</string>
+    <string name="connection_socket_desc">tcp:&lt;host&gt;:&lt;port&gt;</string>
+    <string name="connection_token">Токен доступу (для аддаленых манітораў)</string>
+    <string name="connection_token_desc">токен манітора з хост-машыны дэмана — толькі ў памяці, не захоўваецца</string>
+    <string name="connection_record_path">~/.config/corral/url</string>
+    <string name="connection_preview_title">Радкі запісу</string>
+    <string name="connection_preview_note">Запісваецца ў %1$s — двухключны запіс інсталятара. Іншыя радкі захоўваюцца.</string>
+    <string name="connection_not_written">Не запісваецца</string>
+    <string name="connection_will_write">Будзе запісана</string>
+    <string name="connection_record_written">Запіс зроблены</string>
+    <string name="connection_apply_toggle">Ужыць да шлюзаў гэтай машыны</string>
+    <string name="connection_apply_desc">Запісвае абодва радкі запісу, потым ui.conf, потым перападключаецца.</string>
+    <string name="connection_env_warning">Перакрыццё асяроддзем: %1$s — кансоль чытае яго раней за абодва файлы. Захаванне тут не змяняе CLI, абгорткі ці вашыя абалонкі.</string>
+    <string name="connection_test">Праверыць падключэнне</string>
+    <string name="connection_test_checking">Праверка…</string>
+    <string name="connection_test_untested">Не праверана — дэман і сокет ADB правяраюцца асобна, кожная праверка абмежавана 1 с, нічога не змяняецца.</string>
+    <string name="connection_daemon">Дэман</string>
+    <string name="connection_socket_row">Сокет ADB</string>
+    <string name="connection_status_ok">OK</string>
+    <string name="connection_status_fail">FAIL</string>
+    <string name="connection_status_blocked">BLOCKED</string>
+    <string name="connection_daemon_ok">v%1$s</string>
+    <string name="connection_socket_ok">%1$s дасяжны</string>
+    <string name="connection_apply_gates">Ужыць да шлюзаў</string>
+    <string name="connection_save">Захаваць</string>
+    <string name="connection_dismiss">Адхіліць</string>
 </resources>

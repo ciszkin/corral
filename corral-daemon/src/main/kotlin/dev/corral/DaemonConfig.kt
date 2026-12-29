@@ -55,11 +55,13 @@ class DaemonConfig(
     /** Whether a file-sourced [value] is usable for [key]; unknown keys are always usable. */
     fun usable(key: String, value: String): Boolean = when (key) {
         "CORRAL_PORT" -> parsePort(value) != null
+        "CORRAL_BIND" -> bindHostValid(value)
         "CORRAL_DB" -> dbPathUsable(value)
         "CORRAL_ADB" -> adbValueUsable(value)
         "CORRAL_EMULATOR" -> adbValueUsable(value)
         "CORRAL_EMULATOR_LAUNCHER" -> value.trim().lowercase() in setOf("", "systemd", "direct")
         "CORRAL_SCREENSHOTS" -> value.trim().lowercase() in setOf("strict", "open")
+        "CORRAL_REMOTE_ENABLE" -> value.trim().lowercase() in setOf("", "off", "on", "true", "false", "1", "0", "yes", "no")
         "CORRAL_UPDATE_CHECK" -> value.trim().lowercase() in setOf("on", "off")
         else -> true
     }
@@ -92,6 +94,8 @@ class DaemonConfig(
 
         val KEYS = listOf(
             ConfigKey("CORRAL_PORT", "8798"),
+            // Bind address: an IP literal or host name; default keeps the historical loopback bind.
+            ConfigKey("CORRAL_BIND", "127.0.0.1"),
             ConfigKey("CORRAL_SCREENSHOTS", "strict"),
             ConfigKey("CORRAL_SCREENSHOT_OBSERVERS", ""),
             ConfigKey("CORRAL_ADB", "adb"),
@@ -101,6 +105,15 @@ class DaemonConfig(
             ConfigKey("CORRAL_GRADLE_TASKS", ""),
             // Read live every check cycle, so flipping it takes effect without a restart.
             ConfigKey("CORRAL_UPDATE_CHECK", "on", restartRequired = false),
+            // The opt-in remote listener (default-off). The pinned Ktor CIO engine has no HTTPS, so
+            // v1 serves remote monitors through an operator TLS terminator (Caddy/nginx); this knob
+            // is a tripwire that refuses at startup rather than pretending a built-in listener exists.
+            ConfigKey("CORRAL_REMOTE_ENABLE", "off"),
+            // Optional POSIX-only local socket; ignored with a warning on Windows (TCP loopback fallback).
+            ConfigKey("CORRAL_UDS_PATH", ""),
         )
+
+        /** Registered keys that are owner-managed files only: never offered as accepted PUT keys. */
+        val OWNER_MANAGED_KEYS = setOf("CORRAL_BIND")
     }
 }

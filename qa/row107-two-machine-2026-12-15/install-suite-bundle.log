@@ -1,0 +1,611 @@
+ok 1 9.0 install exits 0
+ok 2 row86: access file created by the installer
+ok 3 row86: access file carries both 43-char base64url tokens
+ok 4 row86: the installer guards the access file's 0600 mode (umask + chmod)
+ok 5 row86: access tokens never reach daemon.env or the unit
+ok 6 row86: the summary names the access file
+ok 7 9.1 unit file installed
+ok 8 9.1 unit puts the verified java's dir first on the daemon's PATH
+ok 9 9.1 unit does not bake an absolute JDK path into ExecStart
+ok 10 9.2 ~/bin/adb installed + executable
+ok 11 9.2 ~/bin/corral installed + executable
+ok 12 9.2 ~/bin/adb is the corral wrapper
+ok 13 90 skill: a fresh host (no ~/.agents) gets the skill installed
+ok 14 90 skill: the fresh host's copy carries its recorded hash
+ok 15 90 skill: the install says it installed the skill and names both harness paths
+ok 16 90 skill: no 'Agent skill not installed' line survives on a fresh host
+ok 17 90 skill: the install links ~/.claude/skills/corral at the installed skill
+ok 18 90 skill: and its summary names the link it created
+ok 19 9.4 SDK adb is now the corral wrapper
+ok 20 9.4 SDK adb.real keeps the original binary
+ok 21 9.4 .bashrc exports CORRAL_REAL_ADB to adb.real
+ok 22 9.5 gradle gate installed
+ok 23 9.5 gradle-tasks installed
+ok 24 9.5 gate placeholder substituted
+ok 25 9.5 gate points at the sandbox corral shim
+ok 26 9.6 rules installed
+ok 27 9.9 unit carries optional EnvironmentFile line
+ok 28 9.9 daemon.env created on install
+ok 29 jars: no in-place cp onto a live jar in install.sh (review 42 §1)
+ok 30 jars: all three jar install sites go through replace_file
+ok 31 9.3 re-run install exits 0
+ok 32 9.3 a re-run with the same jar is a true no-op: not renamed (same inode)
+ok 33 9.3 the installed jar is the source jar
+ok 34 9.3 no replacement temp file is left behind
+ok 35 9.3 a changed jar is still replaced by rename (new inode)
+ok 36 9.3 ... and holds the bundle's bytes again
+ok 37 44 skill: lands at ~/.agents/skills/corral/SKILL.md
+ok 38 44 skill: byte-identical to the shipped copy
+ok 39 48 skill: install records the shipped copy's hash beside the skill
+ok 40 90 skill: the re-run refreshes our unchanged copy instead of reinstalling it
+ok 41 44 skill: no replacement temp file is left behind
+ok 42 44 skill: install goes through replace_file, never cp in place
+ok 43 9.6 user rules edit survives re-run
+ok 44 9.9 daemon.env edit survives re-run
+ok 45 9.3 artifacts intact after re-run
+ok 46 row86: a re-install preserves both existing tokens
+ok 47 row86: a missing token line is filled on the next install
+ok 48 row86: ... while the surviving rule token stays byte-identical
+ok 49 shims: no in-place cp of the wrapper or the corral shim (review 43 §2)
+ok 50 shims: ~/bin/adb, ~/bin/corral and the SDK adb all go through replace_file
+ok 51 shims: every shim replace sets mode 755 on the temp file before the rename
+ok 52 shims: the installed SDK adb shim is executable
+ok 53 shims: the probe sandbox installs
+ok 54 shims: the next-release wrapper is a valid, shifted copy
+ok 55 shims: the adb call reached its gate check (probe is genuinely in flight)
+ok 56 shims: the re-install that replaces the wrapper mid-call exits 0
+--- in-flight call output (review 43 §2 probe) ---
+inflight-adb -s fakeA shell echo hi
+rc=0
+ok 57 shims: the in-flight call does not resume in the new file (no garbled line)
+ok 58 shims: the in-flight call still ran the real adb
+ok 59 shims: the in-flight call exits 0 for the right reason (adb ran)
+ok 60 shims: ~/bin/adb now holds the new wrapper, executable, no temp file left
+ok 61 shims: the SDK adb shim was replaced the same way
+ok 62 SDK shim replace fails: the install refuses (non-zero)
+ok 63 SDK shim replace fails: says the shim was not installed and the real adb was restored
+ok 64 SDK shim replace fails: the real adb is back, byte for byte, and executable
+ok 65 SDK shim replace fails: adb.real was consumed by the restore (no second copy left)
+ok 66 SDK shim replace fails: no temp file is left in the SDK dir
+ok 67 SDK shim replace fails: no install summary claims success
+ok 68 SDK shim replace fails: it says absolute-path adb calls are not gated
+ok 69 9.7 uninstall exits 0
+ok 70 9.7 unit file removed
+ok 71 9.7 ~/bin/adb removed
+ok 72 9.7 ~/bin/corral removed
+ok 73 9.7 ~/.corral removed
+ok 74 9.7 gradle gate removed
+ok 75 9.7 gradle-tasks removed
+ok 76 9.7 rules removed
+ok 77 9.7 daemon.env removed
+ok 78 44 skill: uninstall removes the installed copy
+ok 79 90 skill: uninstall takes the ~/.agents tree it created once it is empty
+ok 80 90 skill: and names ~/.agents/skills under Removed
+ok 81 90 skill: uninstall removes the Claude Code link it installed
+ok 82 9.8 SDK adb restored from adb.real
+ok 83 9.8 adb.real consumed
+ok 84 90 skill: the fresh sandbox starts with our skill installed
+ok 85 90 skill: our skill is removed even when another skill shares the directory
+ok 86 90 skill: the other skill's directory is untouched
+ok 87 90 skill: a non-empty ~/.agents/skills survives and is named under Left alone
+ok 88 90 skill: the Removed: line never claims ~/.agents/skills was removed
+ok 89 90 skill: the link into the removed skill does not dangle
+ok 90 install with --home != HOME exits 0
+ok 91 rc PATH line uses the absolute --home target
+ok 92 the differed HOME's .bashrc is untouched by --home override
+ok 93 systemctl stub handled daemon-reload (real session untouched)
+ok 94 --no-ui installs neither
+ok 95 --no-ui installs no launcher
+ok 96 --ui with a missing jar exits non-zero
+ok 97 --ui with a missing jar installs neither
+ok 98 ui jar + shim installed with --ui
+ok 99 observer line seeded in [Service] when ui installs
+ok 100 generated unit passes systemd-analyze verify
+ok 101 Corral launcher installed with --ui
+ok 102 launcher icon installed and referenced
+ok 103 launcher passes desktop-file-validate
+ok 104 launcher Exec is the absolute ~/bin/corral-ui script, not a java binary
+ok 105 installed corral-ui shim names the detected java
+ok 106 installed corral-ui shim runs with the sandbox HOME and no java on PATH
+ok 107 existing custom observer edit survives --ui reinstall
+ok 108 emptied observer line survives --ui reinstall
+ok 109 custom observer edit survives --no-ui reinstall
+ok 110 --no-ui leaves already-installed ui artifacts alone
+ok 111 uninstall removes ui artifacts
+ok 112 uninstall removes the launcher
+ok 113 uninstall removes the shim the launcher's Exec ran
+ok 114 uninstall removes the launcher icon
+ok 115 uninstall removes client prefs ui.conf
+ok 116 bundle-mode default installs ui when jar present
+ok 117 bundle-mode observer seeded in [Service]
+ok 118 bundle-mode installs the launcher too
+ok 119 reinstall refreshes the installed icon when the bundle png changes
+ok 120 uninstall keeps a user-replaced icon
+ok 121 install adopts a pre-sidecar icon equal to the bundle (writes the sidecar)
+ok 122 uninstall removes an adopted icon
+ok 123 sandboxed install with --home does not write outside the sandbox
+ok 124 sandboxed install uses an SDK inside the sandbox
+ok 125 sandboxed install refuses an out-of-sandbox adb
+ok 126 sandboxed install honours an explicit --adb
+--- log ---
+Using adb: /tmp/tmp.tZSNnTXtE1/path-bin/adb
+ERROR: adb at /tmp/tmp.tZSNnTXtE1/path-bin/adb is not in an Android SDK (nothing under $ANDROID_HOME, $ANDROID_SDK_ROOT
+       or /tmp/tmp.tZSNnTXtE1/home9/Android/Sdk); refusing to rewrite it. NOTHING was installed.
+       The install shims the SDK's platform-tools/adb to gate gradle/AGP absolute-path calls,
+       and an adb that is not the SDK's is the one thing it must not replace. Fix one of these,
+       then re-run:
+         - install Android SDK platform-tools (Android Studio, or: sdkmanager platform-tools)
+         - set ANDROID_HOME or ANDROID_SDK_ROOT to your SDK
+         - pass --adb PATH pointing at your SDK's platform-tools/adb
+         - pass --no-sdk-shim to use /tmp/tmp.tZSNnTXtE1/path-bin/adb as it is (absolute-path adb calls stay ungated)
+ok 127 a normal install detects a PATH adb but refuses to shim one outside an SDK (F4)
+ok 128 no adb found -> does NOT claim the shim is active, and says absolute-path calls are not gated
+ok 129 shim actually installed -> claims active, scoped to the SDK platform-tools path
+ok 130 a shim left by a previous install still counts as active
+ok 131 --no-sdk-shim -> never claims active
+--- log ---
+Using adb: /tmp/tmp.tZSNnTXtE1/home14/Android/Sdk/platform-tools/adb
+ERROR: /tmp/tmp.tZSNnTXtE1/broken-bundle/adb-wrapper missing from the bundle; the adb wrapper and SDK adb shim were NOT installed.
+ok 132 incomplete bundle -> refused before any mutation (real adb never stashed aside)
+--- log ---
+Using adb: /tmp/tmp.tZSNnTXtE1/home15/Android/Sdk/platform-tools/adb
+ERROR: /tmp/tmp.tZSNnTXtE1/broken-bundle2/adb-wrapper missing from the bundle; the adb wrapper and SDK adb shim were NOT installed.
+ok 133 failed shim install keeps an existing wrapper with no adb.real byte-for-byte intact
+ok 134 a foreign adb.real is kept as adb.real.corral-backup (bytes intact) and the shim still installs
+ok 135 the install summary names the kept adb.real and its backup path
+ok 136 a second install numbers the next stash (.1) and never overwrites the earlier one
+ok 137 uninstall restores adb.real but keeps both foreign stashes byte-for-byte
+ok 138 uninstall names where the kept adb.real stashes are
+ok 139 F1: the summary names the installed CLI and wrapper by absolute path
+ok 140 F1: the summary prints the exact one-line PATH export for this install
+ok 141 F1: the PATH line says the wrapper has to precede the SDK (or adb is the ungated one)
+ok 142 F1: the summary names the rc file it really appended the line to
+ok 143 F2: the default smoke check names 8798
+ok 144 F2: the smoke line announces the port it probes
+ok 145 F2: daemon.env's CORRAL_PORT is the port the smoke check probes (it beats the shell)
+ok 146 F2: with no daemon.env value, the shell's CORRAL_PORT is the one the smoke check probes
+ok 147 F3: the sandbox installs against a SDKMAN! version dir
+ok 148 F3: ExecStart runs java through the unit's PATH, not one absolute JDK path
+ok 149 F3: the unit's PATH starts with the JDK this install verified
+ok 150 F3: that PATH carries SDKMAN!'s stable current link (a default change is followed)
+ok 151 F3: the unit's java resolves now — the verified JDK answers
+FAIL 1 F3: after the upgrade deleted the pinned JDK, the unit's java still resolves — the new one, no reinstall
+ok 152 F3: the upgrade did not leave the unit naming a dead java as its exec
+--- log ---
+Using adb: /tmp/tmp.tZSNnTXtE1/f4stub/adb
+ERROR: adb at /tmp/tmp.tZSNnTXtE1/f4stub/adb is not in an Android SDK (nothing under $ANDROID_HOME, $ANDROID_SDK_ROOT
+       or /tmp/tmp.tZSNnTXtE1/home-f4/Android/Sdk); refusing to rewrite it. NOTHING was installed.
+       The install shims the SDK's platform-tools/adb to gate gradle/AGP absolute-path calls,
+       and an adb that is not the SDK's is the one thing it must not replace. Fix one of these,
+       then re-run:
+         - install Android SDK platform-tools (Android Studio, or: sdkmanager platform-tools)
+         - set ANDROID_HOME or ANDROID_SDK_ROOT to your SDK
+         - pass --adb PATH pointing at your SDK's platform-tools/adb
+         - pass --no-sdk-shim to use /tmp/tmp.tZSNnTXtE1/f4stub/adb as it is (absolute-path adb calls stay ungated)
+ok 153 F4: an adb outside the SDK is refused (non-zero) instead of half-installing
+ok 154 F4: the refusal names the path it will not rewrite
+ok 155 F4: the refusal says that adb is not an SDK's and offers both ways out
+ok 156 F4: the refusal states plainly that nothing was installed
+ok 157 F4: nothing was written — no ~/bin, no ~/.corral, no skill, no gate, no config
+ok 158 F4: the foreign adb is byte-for-byte untouched (never moved aside)
+ok 159 F4: the run never printed the install banner
+skip F4b: /tmp/tmp.tZSNnTXtE1/home-f4b/Android/Sdk/platform-tools is still writable (running as root?); the unwritable-SDK row has no case here
+skip F5: the bundle builder is source-tree only (a deployed bundle ships no make-installer.sh)
+ok 160 win: install exits 0
+ok 161 win: corral.bat installed verbatim
+ok 162 win: adb-wrapper.bat installed verbatim
+ok 163 win: POSIX corral/adb shims are NOT installed (F2)
+ok 164 win: no systemd unit generated
+ok 165 win: systemctl never invoked
+ok 166 win: SDK adb left untouched (no POSIX wrapper on the adb path)
+ok 167 win: output states the platform
+ok 168 win: output says the POSIX shim, systemd unit and UI launcher were NOT done
+ok 169 win: never claims a shim/unit that does not exist
+ok 170 win: gate points at the .bat shim
+ok 171 win: daemon jar installed
+ok 172 win: no jar temp file left behind
+ok 173 bat freeze: no plain cp of a .bat twin in install.sh (the pre-change write)
+ok 174 bat freeze: both twins go through the cmp-guarded bat_install
+ok 175 bat freeze: the skip is a byte comparison against the bundle, not a date or size guess
+ok 176 bat freeze: the unchanged re-install exits 0
+ok 177 bat freeze: the unchanged corral.bat is NOT rewritten (same inode + mtime)
+ok 178 bat freeze: the unchanged adb-wrapper.bat is NOT rewritten (same inode + mtime)
+ok 179 bat freeze: both twins still hold the bundle's bytes
+ok 180 bat freeze: the install line names BOTH twins as Unchanged
+ok 181 bat freeze: the closing summary names BOTH twins as Unchanged
+ok 182 bat freeze: the summary does NOT claim it installed a twin it did not write
+ok 183 bat changed: the next-release corral.bat really differs from the installed one
+ok 184 bat changed: the install exits 0
+ok 185 bat changed: the new corral.bat is installed byte-for-byte
+ok 186 bat changed: it was written by RENAME, not in place (inode changed)
+ok 187 bat changed: it is newer than the run that skipped it (mtime moved)
+ok 188 bat changed: no half-written temp file is left beside it
+ok 189 bat changed: the twin that did NOT change is still untouched (same inode + mtime)
+ok 190 bat changed: the summary names exactly the one that was written
+ok 191 bat changed: the summary names exactly the one that was unchanged
+ok 192 bat changed: the summary says so and names the narrow in-flight window, for that twin only
+ok 193 bat write fails: the install refuses (non-zero)
+ok 194 bat write fails: the message says the file was NOT replaced, naming it
+ok 195 bat write fails: the refusal also names the path it could not install
+ok 196 bat write fails: the installed twin is untouched (byte-identical, no partial file)
+ok 197 bat write fails: no install summary is printed
+ok 198 locked jar: install refuses (non-zero), it does not report success
+ok 199 locked jar: says the jar was NOT replaced
+ok 200 locked jar: says the old daemon is still running the old jar and serving it
+ok 201 locked jar: names the command that unblocks a re-run
+ok 202 locked jar: the previous jar is untouched (same inode, same bytes)
+ok 203 locked jar: the temp file is cleaned up
+ok 204 locked jar: the Windows shims were still installed (F4: the run continued)
+ok 205 locked jar: the gradle gate was still installed (F4)
+ok 206 locked jar: the Scheduled Task definition was refreshed (F4)
+ok 207 locked jar: no second daemon was started (/run not attempted)
+ok 208 locked jar: the summary names the jar as the one thing NOT refreshed (F4)
+ok 209 locked jar: the summary names what WAS refreshed (F4)
+ok 210 locked jar: the task line says refreshed but not started (F4)
+ok 211 locked jar: the run still exits before claiming a completed upgrade
+ok 212 console jar locked: the install exits non-zero
+ok 213 console jar locked: it does not claim to have installed the console jar
+ok 214 console jar locked: says the console jar was NOT replaced, on the console's own terms
+ok 215 console jar locked: the previous console jar is untouched (same inode, same bytes)
+ok 216 console jar locked: no half-written temp file is left beside either jar
+ok 217 console jar locked: the run CONTINUED to the shims, gate and task
+ok 218 console jar locked: no second daemon was started (/run not attempted)
+ok 219 console jar locked: ONE summary names BOTH jars as NOT refreshed
+ok 220 console jar locked: the summary lists both jar paths under NOT refreshed:
+ok 221 console jar locked: the summary names both remedies (stop the daemon, quit the console)
+ok 222 console jar locked: the run does not print a completed-install summary
+ok 223 console jar only: the install exits non-zero
+ok 224 console jar only: the summary names only the console jar
+ok 225 console jar only: only the console jar is listed as not refreshed
+ok 226 console jar only: the daemon jar WAS refreshed and the task started
+ok 227 console jar only: the trust line does not say the task was not started
+skip: POSIX byte-for-byte guard needs the source tree + git history (a deployed bundle has neither)
+skip: POSIX AppData-path guard needs the source tree + git history (a deployed bundle has neither)
+ok 228 87 client: install exits 0 and writes the shims, jar, gate and rules
+ok 229 87 client: the record file is exactly CORRAL_URL and the two-line tcp socket (no //)
+ok 230 87 client: .bashrc exports CORRAL_URL and ADB_SERVER_SOCKET once each after a re-run
+ok 231 87 client: no systemd unit, no console and no daemon.env
+ok 232 87 client: --client without --url and --url without --client both refuse with rc 2
+ok 233 87 client: a scheme-less --url is written with http:// in the record and the rc export
+ok 234 87 client: an unusable --url is refused with rc 2 and writes nothing
+ok 235 87 client: a loopback --url without --adb-socket refuses with rc 2
+ok 236 87 client: a loopback --url with --adb-socket writes that socket to the record and the rc
+ok 237 87 client: beside a host install it proceeds, leaves the unit byte-identical and says so
+ok 238 87 client uninstall beside a host: the honest line names the removed shared pieces and the untouched daemon
+ok 239 87 client uninstall beside a host: the host's unit and daemon.env survive byte-identical
+ok 240 87 client uninstall beside a host: the shared client pieces go but the daemon's jar is kept and named
+ok 241 87 client: a re-run is idempotent (rc 0, one export each, the record still two lines)
+ok 242 87 client re-run: a new URL rewrites both rc exports and the record
+ok 243 87 client re-run: the warning names the rc file, the old value and the new value
+ok 244 87 client: an IPv6 --url and --adb-socket stay bracketed in the record file
+ok 245 87 client uninstall: no systemd unit before the uninstall
+ok 246 87 client uninstall: exits 0 and removes the shims, gate files, record file and CLI jar
+ok 247 87 client uninstall: the CORRAL_URL/ADB_SERVER_SOCKET rc exports are gone (PATH/CORRAL_REAL_ADB stay)
+ok 248 87 client uninstall: the SDK adb shim is restored to the real binary
+ok 249 87 client uninstall: the rules file is still present and named under Left in place
+ok 250 87 client uninstall: the systemd unit is still absent after the uninstall
+ok 251 87 client uninstall (no host): the coexistence Note line is absent
+ok 252 87 client uninstall: a re-run is a clean no-op (rc 0, 'Removed: nothing')
+ok 253 87 client uninstall: an edited rules file survives and is named under Left in place
+ok 254 87 client uninstall (edited rules): the other client artifacts are still removed
+ok 255 87 client win: install exits 0 and installs the .bat twins, not the POSIX shims
+ok 256 87 client win: no Scheduled Task launcher, unit or daemon.env is created
+ok 257 87 client win: no rc lines are written; the record file is the mechanism
+ok 258 87 client win: the gradle gate and rules are installed
+ok 259 87 idempotent: a re-install with the identical jar succeeds though every jar rename is refused
+ok 260 87 idempotent: it does not report the jar as NOT refreshed
+ok 261 87 idempotent: the jar is byte-identical and no temp file is left
+ok 262 87 idempotent: an identical non-exec file still goes through the real replace (fall-through, no chmod assertion)
+--- log ---
+Using adb: /tmp/tmp.tZSNnTXtE1/home-client-busy/Android/Sdk/platform-tools/adb
+==> Installing the corral device host to /tmp/tmp.tZSNnTXtE1/home-client-busy
+mv: cannot move /tmp/tmp.tZSNnTXtE1/home-client-busy/.corral/corral-daemon-all.jar.new.49552: Device or resource busy
+ERROR: cannot rename /tmp/tmp.tZSNnTXtE1/home-client-busy/.corral/corral-daemon-all.jar.new.49552 over /tmp/tmp.tZSNnTXtE1/home-client-busy/.corral/corral-daemon-all.jar; corral-daemon-all.jar was NOT replaced (the file still there is the old one).
+       A running JVM on Windows keeps its jar open. The daemon is still running the OLD jar
+       and still serving the previous version; the jar was NOT replaced. This run CONTINUES:
+       the record file, the Windows shims and the gradle gate will still be installed. Stop
+       the daemon and re-run to finish, or restart the daemon afterwards to pick up a new jar.
+Installed gradle gate (~/.gradle/init.d/corral-gate.gradle.kts); edit ~/.config/corral/gradle-tasks to change gated tasks
+Installed gate rules (~/.config/corral/rules); edit to customize read-only commands and flags
+
+==> Installed the corral device host to /tmp/tmp.tZSNnTXtE1/home-client-busy:
+  CLI + adb wrapper: /tmp/tmp.tZSNnTXtE1/home-client-busy/bin/corral.bat, /tmp/tmp.tZSNnTXtE1/home-client-busy/bin/adb-wrapper.bat
+  daemon jar: /tmp/tmp.tZSNnTXtE1/home-client-busy/.corral/corral-daemon-all.jar (NOT refreshed — the daemon holds it open; see below)
+  gradle gate: ~/.gradle/init.d/corral-gate.gradle.kts
+  gate rules: ~/.config/corral/rules
+  daemon record: ~/.config/corral/url (CORRAL_URL=http://corral-lab:8798, ADB_SERVER_SOCKET=tcp:corral-lab:5037)
+  access token: put the daemon host's CORRAL_RULE_TOKEN in ~/.config/corral/access (0600);
+                the installer never mints a client token — it must match the daemon's file
+Host install detected (systemd unit /tmp/tmp.tZSNnTXtE1/home-client-busy/.config/systemd/user/corral.service) — daemon left untouched.
+No systemd unit, console, daemon.env or screenshot-observer seeding on a device host.
+
+==> Install INCOMPLETE — corral-daemon-all.jar was NOT refreshed
+The running daemon holds the old jar open, so /tmp/tmp.tZSNnTXtE1/home-client-busy/.corral/corral-daemon-all.jar is still
+the previous build; the record file, the shims and the gradle gate above are current.
+To finish: stop the daemon (schtasks /end /tn CorralDaemon, then stop its java.exe), re-run
+this installer, or restart the daemon afterwards to pick up a new jar.
+This run exits non-zero so a caller cannot read it as a completed install.
+ok 263 87 client busy jar: the run exits non-zero like the host path's incomplete case
+ok 264 87 client busy jar: says Install INCOMPLETE naming corral-daemon-all.jar
+ok 265 87 client busy jar: the record file, .bat shims, gate and rules are still installed
+ok 266 87 client busy jar: it keeps the Host-install-detected coexistence line
+ok 267 87 client busy jar: the old jar is untouched and the summary marks it NOT refreshed
+ok 268 87 uninstall busy jar: exits 0 and names it under Left in place with the reason class
+ok 269 87 uninstall busy jar: the jar is NOT claimed under Removed
+ok 270 87 uninstall busy jar: no coexistence Note is printed and the jar is not claimed
+ok 271 87 uninstall busy jar: the jar is still on disk; what it could remove is gone
+ok 272 uninstall provenance: hand-written ~/bin/corral survives
+ok 273 uninstall provenance: user-planted ~/bin/adb survives
+ok 274 uninstall provenance: output says the unrecognised shims were left alone
+ok 275 uninstall provenance: our own files are still removed
+ok 276 uninstall provenance: an untouched shim of ours (~/bin/corral-ui) is still removed
+ok 277 uninstall provenance: the Removed: line never claims the kept shims were removed
+ok 278 44 skill: the edited-skill sandbox got a skill to edit
+ok 279 44 skill: uninstall keeps a skill the agent edited
+ok 280 44 skill: it says the edited skill was left alone
+ok 281 44 skill: the Removed: line does not claim the edited skill
+ok 282 48 skill: a kept skill keeps its recorded hash
+ok 283 48 skill: v1 installed its skill
+ok 284 48 skill: the update's bundle replaced it with v2 and recorded v2's hash
+ok 285 54 skill: an ours-and-unchanged skill is reported as refreshed, not installed
+ok 286 48 skill: uninstall from v1 removes the v2 skill (nobody edited it)
+ok 287 48 skill: and its summary names the skill as removed
+ok 288 54 skill: v1 installed and recorded its hash
+ok 289 54 skill: an equal copy with no sidecar is adopted, not reported as installed
+ok 290 54 skill: the agent's edit survives a later bundle's install
+ok 291 54 skill: the later bundle did NOT overwrite the edit with v2
+ok 292 54 skill: the summary names the edited skill under Left alone
+ok 293 59 skill: the install summary says how an edited copy rejoins updates
+ok 294 54 skill: no sidecar is left claiming the edited file is the bundle's copy
+ok 295 54 skill: uninstall still keeps the edited skill when its sidecar is gone
+ok 296 58 skill (pass47): the fixture is the release's exact SKILL.md
+ok 297 58 skill (pass47): the sandbox starts from an installed skill
+ok 298 58 skill (pass47): a sidecar-less legacy skill is refreshed, not left alone
+ok 299 58 skill (pass47): the refresh writes the current bundle's copy and sidecar
+ok 300 58 skill (pass47): uninstall removes a sidecar-less legacy skill as ours
+ok 301 58 skill (pass47): and names it as removed, not left alone
+ok 302 58 skill (pass48): the fixture is the release's exact SKILL.md
+ok 303 58 skill (pass48): the sandbox starts from an installed skill
+ok 304 58 skill (pass48): a sidecar-less legacy skill is refreshed, not left alone
+ok 305 58 skill (pass48): the refresh writes the current bundle's copy and sidecar
+ok 306 58 skill (pass48): uninstall removes a sidecar-less legacy skill as ours
+ok 307 58 skill (pass48): and names it as removed, not left alone
+ok 308 56 skill: uninstall removes a ~/.claude/skills/corral link into ~/.agents/skills/corral
+ok 309 56 skill: and its summary names the removed link
+ok 310 56 skill: an edited skill keeps both the skill and the ~/.claude/skills/corral link
+ok 311 56 skill: the summary names both the kept skill and kept link under Left alone, not Removed
+ok 312 56 skill: a real ~/.claude/skills/corral directory survives and is named under Left alone
+ok 313 56 skill: a foreign link survives and is named under Left alone
+ok 314 win uninstall: exits 0
+ok 315 win uninstall: the user's ~/bin/adb (POSIX name) survives
+ok 316 win uninstall: the hand-edited corral.bat survives
+ok 317 win uninstall: our adb-wrapper.bat is removed
+ok 318 win uninstall: summary names the removed .bat shim and the kept foreign ~/bin/adb
+ok 319 win uninstall: the Removed: line names only the removed .bat shim
+ok 320 win uninstall: our corral.bat + adb-wrapper.bat are removed
+ok 321 win uninstall: summary names both .bat shims
+ok 322 win appdata: install exits 0
+ok 323 win appdata: adb IS found at $HOME/AppData/Local/Android/Sdk/platform-tools/adb.exe
+ok 324 win appdata: the 'no real adb found' warning is ABSENT
+ok 325 win appdata: the daemon start instruction carries CORRAL_ADB
+ok 326 win appdata: CORRAL_ADB names the adb the installer resolved (same file, executable)
+ok 327 win appdata: the daemon instruction is printed for cmd.exe and PowerShell
+ok 328 win appdata: both printed forms carry the SAME CORRAL_ADB value
+ok 329 win --home: an in-root AppData SDK is used, not the operator's
+ok 330 win --home: the daemon line's CORRAL_ADB is that in-root adb.exe
+ok 331 win --home: refuses to reach the operator's AppData SDK (exit non-zero)
+ok 332 win --home: the refusal is the adb one and it offers --adb
+ok 333 win --home: the outside SDK adb.exe is byte-for-byte untouched
+ok 334 win --home: nothing at all was written into the empty sandbox
+ok 335 win legacy: the pre-change install really left bash adb/corral/corral-ui behind (markers)
+ok 336 win legacy: uninstall exits 0
+ok 337 win legacy: the legacy bash ~/bin/adb carrying our marker IS removed
+ok 338 win legacy: the legacy bash ~/bin/corral carrying our marker IS removed
+ok 339 win legacy: the legacy bash ~/bin/corral-ui carrying our marker IS removed
+ok 340 win legacy: the summary names the legacy shims under Removed:
+ok 341 win legacy: nothing is claimed to be 'never installs here' any more
+ok 342 win foreign: uninstall exits 0
+ok 343 win foreign: the operator's own ~/bin/adb SURVIVES byte-for-byte
+ok 344 win foreign: our legacy ~/bin/corral next to it is still removed
+ok 345 win foreign: the kept file is named under 'Left alone', never under 'Removed:'
+ok 346 markers: ~/bin/adb marker is in scripts/adb-wrapper
+ok 347 markers: ~/bin/corral marker is in scripts/corral
+ok 348 markers: ~/bin/corral-ui marker is in scripts/corral-ui
+ok 349 markers: ~/bin/corral.bat marker is in scripts/corral.bat
+ok 350 upgrade: the pre-change POSIX install left bash adb/corral/corral-ui behind (the hazard)
+ok 351 upgrade: the Windows install exits 0
+ok 352 upgrade: the stale bash ~/bin/adb is GONE after the install (the F2 hazard)
+ok 353 upgrade: the stale bash ~/bin/corral and ~/bin/corral-ui are gone too
+ok 354 upgrade: the install SAYS which legacy shims it removed
+ok 355 upgrade: the .bat shims are installed alongside
+ok 356 upgrade+foreign: the Windows install exits 0
+ok 357 upgrade+foreign: the operator's own ~/bin/adb SURVIVES the install byte-for-byte
+ok 358 upgrade+foreign: our legacy ~/bin/corral next to it is still removed
+ok 359 upgrade+foreign: the install names the kept file AND warns it is still on the PATH
+ok 360 upgrade+foreign: the removed list names our corral shims, never the foreign ~/bin/adb
+ok 361 marker: a hand-written ~/bin/corral naming dev.corral.CorralCli SURVIVES (the FQN-only marker deleted it)
+ok 362 marker: the install reports it under 'Left alone'
+ok 363 escape: install with a space, an & and a ' in the SDK path exits 0
+ok 364 escape: adb is resolved from that path
+ok 365 escape: a cmd.exe line is printed for that path
+ok 366 escape: a PowerShell line is printed for that path
+ok 367 escape: the PowerShell paths are single-quoted, so a $ in a path cannot expand
+skip: the real-cmd.exe round-trip is opt-in (HOST_SHELL_TESTS=1): the suite must never reach the host's shells (F1)
+skip: the real-PowerShell round-trip is opt-in (HOST_SHELL_TESTS=1): the suite must never create a real powershell.exe (F1)
+ok 368 escape: a %NAME% path prints WHY there is no cmd.exe line instead of a broken one
+ok 369 escape: the PowerShell line is still printed for that path
+ok 370 usage documents the Windows SDK location for --adb
+ok 371 task: Windows install exits 0
+ok 372 task: ~/bin/corral-daemon.bat carries CORRAL_ADB (the adb the installer resolved)
+ok 373 task: the launcher runs the daemon jar with the tuned JVM flags
+ok 374 task: /create registers CorralDaemon for onlogon with the .bat as /tr
+ok 375 task: summary reports the task created and auto-starting
+ok 376 task fallback: install exits 0
+ok 377 task fallback: a /sc once create runs when onlogon is access-denied
+ok 378 task fallback: schtasks /run starts the once task now
+ok 379 task fallback: the exact elevated command for auto-start is PRINTED
+ok 380 task fallback: summary says NOT auto-starting
+ok 381 task access-denied: install exits 0 with both creates attempted
+ok 382 task access-denied: the task is READ BACK after both refusals (before and after)
+ok 383 task access-denied: the summary claims existence only from the read, with the real Status
+ok 384 task access-denied: the old unverified 'ALREADY EXISTS' / 'daemon was NOT started' wording is gone
+ok 385 task access-denied: it says what it did not do, and that a daemon may already be running
+ok 386 task access-denied: 'left untouched' is a compared before/after claim
+ok 387 task access-denied: the elevated remove and create commands are PRINTED
+ok 388 task access-denied+unreadable: /query is attempted and the install still exits 0
+ok 389 task access-denied+unreadable: no task IS claimed, and the failed read is named
+ok 390 task access-denied+unreadable: the delete command (which needs a known task) is NOT printed
+ok 391 task changed: the summary WARNS, and never claims the task was left untouched
+ok 392 task changed: the AFTER read's non-Running Status gets the 'not Running' sentence
+ok 393 task unreadable-before: existence is still claimed from the successful AFTER read
+ok 394 task unreadable-before: without a before read it does NOT claim the task was left untouched
+ok 395 task one refusal: a fallback failure that is NOT a denial is not reported as one
+ok 396 task one refusal: the refusal that WAS observed is still named
+ok 397 task non-access failure: install exits 0 with the generic wording
+ok 398 task non-access failure: the access-denied advice (existing task, delete) is NOT printed
+ok 399 task error-line: install exits 0
+ok 400 task error-line: exit 0 + an error line is treated as task creation FAILURE
+ok 401 task error-line: the summary does NOT claim a durable daemon
+ok 402 task path: an 'error' path segment does not turn a successful create into a failure
+ok 403 task path: /create and /run are both attempted for that path
+ok 404 task uninstall: exits 0
+ok 405 task uninstall: /end runs BEFORE /delete (a deleted task cannot be ended)
+ok 406 task uninstall: the Scheduled Task is deleted
+ok 407 task uninstall: ~/bin/corral-daemon.bat (written by the install) is removed
+ok 408 task uninstall: Removed: names the task and the .bat
+ok 409 task uninstall: Removed: names the stopped daemon when the process is verified gone
+ok 410 task uninstall: the daemon java is stopped by PID after /end, and the table is empty
+ok 411 task uninstall: no task present still exits 0 and /delete is attempted
+ok 412 task uninstall: no task present is not claimed as removed
+ok 413 task uninstall: a failed /end still exits 0 and /delete is attempted
+ok 414 task uninstall: a failed /end does not claim the daemon was stopped
+ok 415 task uninstall: a /end error on STDERR with exit 0 still exits 0 and /delete is attempted
+ok 416 task uninstall: a /end error on STDERR with exit 0 is NOT claimed as a stopped daemon
+ok 417 62 task: a sandbox uninstall reads the task action before deciding
+ok 418 62 task: a FOREIGN task is not ended and not deleted
+ok 419 62 task: the uninstall names the foreign task and the path it actually runs
+ok 420 62 task: the uninstall does not claim it removed the foreign task
+ok 421 62 task: a sandbox install (HOME == --home) reads the task action and exits 0
+ok 422 62 task: a FOREIGN task is not repointed, ended or deleted (no /create /f, no /run)
+ok 423 62 task: the install says the box already has a CorralDaemon task for another install
+ok 424 62 task: the install names the foreign path, and does not claim its daemon was started
+ok 425 62 task: the same sandbox's uninstall leaves the foreign task's definition unchanged
+ok 426 62 task: OUR task (this root's launcher) is still created/refreshed on install
+ok 427 62 task: OUR task is still ended and deleted on uninstall
+ok 428 62 task: a genuinely absent task still gets created on install
+ok 429 62 task: a genuinely absent task still gets the tolerated delete attempt on uninstall
+ok 430 62 task: an UNREADABLE action is not created over, and is reported as unverified
+ok 431 62 task: an UNREADABLE action is not ended or deleted, and is named under Left alone
+ok 432 64 task: a NON-ENGLISH missing task is classed absent, so install creates and runs it
+ok 433 64 task: a non-English 'not found' is NOT classed unreadable (no 'NOT started' summary)
+ok 434 64 task: absence is confirmed by the task-name listing, not by the localized message
+ok 435 64 task: a FOREIGN task on a localized box is not repointed, ended or deleted by install
+ok 436 64 task: the localized install names the foreign task, read from the un-translated XML
+ok 437 64 task: a FOREIGN task on a localized box is left alone by uninstall too
+ok 438 66 task: Jürgen (UTF-16LE with BOM) names its OWN task, so install /creates and /runs it
+ok 439 66 task: Jürgen (UTF-16LE with BOM) is not misclassed unreadable or foreign
+ok 440 66 task: Jürgen (UTF-16LE with BOM) is /end and /delete on uninstall, not left behind
+ok 441 66 task: Павел (UTF-16LE with BOM) names its OWN task, so install /creates and /runs it
+ok 442 66 task: Павел (UTF-16LE with BOM) is not misclassed unreadable or foreign
+ok 443 66 task: Павел (UTF-16LE with BOM) is /end and /delete on uninstall, not left behind
+ok 444 66 task: Павел (UTF-8 with BOM) names its OWN task, so install /creates and /runs it
+ok 445 66 task: Павел (UTF-8 with BOM) is not misclassed unreadable or foreign
+ok 446 66 task: Павел (UTF-8 with BOM) is /end and /delete on uninstall, not left behind
+ok 447 66 task: an UNDECODABLE XML is not guessed ours, so install creates nothing
+ok 448 66 task: an UNDECODABLE XML is not ended or deleted, and is reported unverified not foreign
+ok 449 task: a POSIX install creates no task, no daemon .bat, and never calls schtasks
+ok 450 task sandbox: a Windows --home install exits 0 and never calls schtasks
+ok 451 task sandbox: it says no task was created/replaced/deleted and no daemon was started
+ok 452 task sandbox: the elevated schtasks advice is NOT printed (it would name the sandbox launcher)
+ok 453 task launcher: a failed write exits 0 and names the WRITE failure
+ok 454 task launcher: a failed write is not blamed on an unspellable path
+ok 455 task launcher: a failed write still says no task was created and no daemon started
+ok 456 uninstall kill-fail: exits 0
+ok 457 uninstall kill-fail: a stop was ATTEMPTED for the daemon pid
+ok 458 uninstall kill-fail: the summary does NOT claim the daemon stopped
+ok 459 uninstall kill-fail: the summary says the daemon could NOT be stopped, with its PID
+ok 460 uninstall kill-fail: ~/.corral is NOT listed as removed and its loss is reported
+ok 461 uninstall kill-fail: the task itself is still named as removed
+ok 462 uninstall stop-ok: exits 0
+ok 463 uninstall stop-ok: the daemon java is stopped and gone (verified, not assumed)
+ok 464 uninstall stop-ok: the summary claims the daemon stopped AND ~/.corral removed
+ok 465 uninstall stop-ok: ~/.corral really is gone
+ok 466 uninstall rm-fail: exits 0
+ok 467 uninstall rm-fail: ~/.corral is NOT listed as removed
+ok 468 uninstall rm-fail: the summary names what survived and why
+ok 469 uninstall rm-fail: the verified daemon stop is still claimed
+ok 470 uninstall no-daemon: exits 0
+ok 471 uninstall no-daemon: no process is killed and no stop is claimed
+ok 472 uninstall no-daemon: the summary says nothing was running and names the task/.bat removed
+ok 473 uninstall targeted: only our daemon pid is stopped; the IDE and corral-ui javas survive
+ok 474 uninstall targeted: the query matched on the daemon jar name, never by port or all java
+ok 475 uninstall query-fail: exits 0
+ok 476 uninstall query-fail: neither 'daemon stopped' nor 'no daemon process was running' is claimed
+ok 477 uninstall query-fail: the summary says the stop could not be verified
+ok 478 uninstall forward-slash jar path: the daemon is matched and stopped
+ok 479 uninstall forward-slash jar path: the summary never says no daemon process was running
+ok 480 uninstall javaw: a javaw.exe daemon is matched and stopped
+ok 481 uninstall javaw: the summary never says no daemon process was running
+ok 482 uninstall copied jar OUTSIDE the root: the process is NOT stopped (it belongs to another install root)
+ok 483 uninstall copied jar OUTSIDE the root: it says no daemon outside this install root was touched
+ok 484 uninstall copied jar OUTSIDE the root: the summary never claims 'daemon stopped'
+ok 485 uninstall copied jar INSIDE the root: the daemon is matched by name and stopped
+ok 486 uninstall copied jar INSIDE the root: the summary claims the verified stop
+ok 487 daemon guard: a REAL uninstall's stop call passes CORRAL_INSTALL_ROOT (a rootless stop is refused, not performed)
+ok 488 daemon guard: the stop invocation itself carried the install root, not '<unset>'
+ok 489 uninstall jar argument only: a root under a NON-jar token (-Dfoo=<root>/x) does NOT make the daemon ours
+ok 490 uninstall jar argument only: the query asked for the jar-argument decision, not a whole-line substring
+ok 491 uninstall jar argument only: that daemon is named as left running, never claimed stopped
+ok 492 uninstall relative jar: the daemon is left running (its root cannot be established, so it is not killed)
+ok 493 uninstall relative jar: the NOTE says the jar could not be resolved, NOT that it belongs to another root
+ok 494 uninstall in-root + outside together: only the in-root daemon is stopped
+ok 495 uninstall in-root + outside together: the summary line NAMES the daemon left running
+ok 496 uninstall transient query failure: the daemon is still stopped
+ok 497 uninstall transient query failure: a later successful poll reports the daemon stopped, not 'could not verify'
+ok 498 uninstall no-powershell: exits 0
+ok 499 uninstall no-powershell: claims neither 'daemon stopped' nor 'no daemon process was running'
+ok 500 uninstall no-powershell: says the daemon process could not be identified
+ok 501 uninstall no-powershell: does not shell out to win_path/tr for a root it never uses (minor 7)
+ok 502 windows stubs: the audit found the suite's stub dirs (it cannot pass vacuously)
+ok 503 windows stubs: EVERY stub dir carries its own powershell.exe (F1)
+ok 504 windows stubs: PATH resolution in EVERY stub dir lands on the suite's stub, never the host's (F1)
+ok 505 daemon guard: a stop that carries NO install root is refused, not performed
+ok 506 daemon guard: a pid whose jar is OUTSIDE the install root is refused, not killed
+ok 507 daemon guard: the same pid INSIDE the root is still stopped (not a blanket refusal)
+ok 508 daemon guard: no row ever asked to stop a daemon outside its sandbox
+ok 509 docs: the README's cutover doc is a file named exactly as linked
+ok 510 49 docs: the shipped skill has no stale 'about 3 s' SIGKILL hand-over
+ok 511 49 docs: CUTOVER has no stale 'about 3 s' SIGKILL hand-over
+ok 512 48 docs: the skill says the CLI renews the lease while the command runs
+ok 513 48 docs: CUTOVER says the CLI renews the lease while the command runs
+ok 514 90 docs: the skill says install creates the Claude Code link for you
+ok 515 55 docs: CUTOVER names CORRAL_LEASE_TTL_SECONDS, its default and its readers
+ok 516 55 docs: CUTOVER gives the 10 s floor, the 86400 s cap and the stderr warning
+ok 517 55 docs: the shipped skill names the knob, its readers and the floor/cap
+ok 518 59 docs: the shipped skill says an edit opts the copy out of updates
+ok 519 61 docs: the shipped skill says a byte-for-byte restore of the CURRENT bundle rejoins updates
+ok 520 61 docs: the shipped skill still gives delete-and-reinstall as the reliable way back
+ok 521 60 docs: CUTOVER says a blank knob is unset and an oversized value is not a positive integer
+ok 522 60 docs: the shipped skill says a blank value is unset and an oversized value is not a positive integer
+ok 523 63 docs: CUTOVER gives the un-translated ownership rule and the nested-install edge
+ok 524 80 docs: the README says when the SDK shim heals and that reinstall is the fallback
+ok 525 F1 docs: the README's install section prints the one-line PATH export
+ok 526 F1 docs: the README still says the wrapper has to precede the SDK on PATH
+ok 527 F4 docs: the README says an adb outside the SDK is refused before anything is written
+ok 528 F4 docs: CUTOVER names the preflight refusal and the --no-sdk-shim way through it
+ok 529 97 docs: the README install block chains download -> checksum -> unzip -> install with &&
+ok 530 docs: no lowercase cutover.md shipped beside it (exact-name listing, so a case-insensitive host cannot fool it)
+ok 531 docs: the installer's closing hint points at the adoption guide, not a checklist
+ok 532 docs: SECURITY.md ships beside the guide the link is in
+ok 533 docs: the guide's SECURITY.md link resolves
+ok 534 docs: the README links to at least one cutover section
+ok 535 docs: README's CUTOVER.md#demo names a real section
+ok 536 docs: README's CUTOVER.md#windows names a real section
+ok 537 docs: README's CUTOVER.md#windows names a real section
+ok 538 docs: README's CUTOVER.md#windows names a real section
+ok 539 docs: README's CUTOVER.md#known-limits names a real section
+ok 540 docs: README's CUTOVER.md#behaviour-reference names a real section
+ok 541 docs: README's CUTOVER.md#repository-shape-and-build names a real section
+ok 542 docs: README's CUTOVER.md#updates names a real section
+
+542 passed, 1 failed

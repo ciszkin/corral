@@ -1,8 +1,11 @@
 package dev.corral
 
+import java.io.ByteArrayOutputStream
+import java.io.PrintStream
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.io.path.createTempDirectory
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -80,10 +83,76 @@ class MainTest {
         assertTrue(stdioMode(arrayOf("--stdio")))
     }
 
-    /** The shipped default: the HTTP listener is loopback-only, and stays so. */
+    /** The shipped default: with CORRAL_BIND unset the HTTP listener is loopback-only. */
     @Test fun defaultServerBindsLoopbackOnAnEphemeralPort() = runBlocking {
         val env = AppEnv({ emptyList() }, LeaseManager({ emptyList() }, null))
         val server = daemonServer(0, env).start(wait = false)
+        try {
+            val connectors = server.engine.resolvedConnectors()
+            assertEquals(listOf("127.0.0.1"), connectors.map { it.host }.distinct())
+            assertTrue(connectors.all { it.port > 0 })
+        } finally {
+            server.stop(0, 0)
+        }
+    }
+
+    @Test fun listenerPlanKeepsLoopbackForSpecificBindAndIsSingleForLoopbackOrWildcard() {
+        assertEquals(listOf("127.0.0.1"), ListenerPlan(8798).tcpHosts)
+        assertEquals(null, ListenerPlan(8798).extraHost)
+
+        val specific = ListenerPlan(8798, bindHost = "100.64.24.55")
+        assertEquals(listOf("127.0.0.1", "100.64.24.55"), specific.tcpHosts)
+        assertEquals("100.64.24.55", specific.extraHost)
+
+        listOf("0.0.0.0", "::", "localhost", "LOCALHOST", "localhost.", "127.0.0.1").forEach { bind ->
+            val plan = ListenerPlan(8798, bindHost = bind)
+            assertEquals(listOf(bind), plan.tcpHosts, "single connector for canonical/$bind")
+            assertEquals(null, plan.extraHost)
+        }
+        listOf("127.0.0.2", "127.1.2.3", "::1").forEach { bind ->
+            val plan = ListenerPlan(8798, bindHost = bind)
+            assertEquals(listOf("127.0.0.1", bind), plan.tcpHosts,
+                "loopback alias $bind uses the dual-connector rule")
+            assertEquals(bind, plan.extraHost)
+        }
+    }
+
+    /**
+     * Finding 4: an unavailable specific bind does not take the loopback listener down. The extra
+     * connector logs one ASCII retry line (no stack trace) while loopback serves immediately.
+     */
+    @Test fun unavailableExtraBindKeepsLoopbackServingAndLogsRetry() = runBlocking {
+        val err = ByteArrayOutputStream()
+        val original = System.err
+        System.setErr(PrintStream(err, true, Charsets.UTF_8))
+        try {
+            val env = AppEnv({ emptyList() }, LeaseManager({ emptyList() }, null))
+            val server = daemonServer(0, env, ListenerPlan(0, bindHost = "192.0.2.1")).start(wait = false)
+            try {
+                val connectors = server.engine.resolvedConnectors()
+                assertEquals(listOf("127.0.0.1"), connectors.map { it.host }.distinct(),
+                    "loopback is the primary listener and is up immediately")
+                assertTrue(connectors.all { it.port > 0 })
+                val deadline = System.nanoTime() + 15_000_000_000L
+                while (System.nanoTime() < deadline && !err.toString(Charsets.UTF_8).contains("not available yet"))
+                    delay(50)
+                val logs = err.toString(Charsets.UTF_8)
+                assertTrue(logs.contains("corral: CORRAL_BIND 192.0.2.1 not available yet"), "retry line missing: $logs")
+                assertTrue(logs.contains("- retrying; loopback stays up"), logs)
+                assertFalse(logs.contains("\tat "), "no stack trace may reach stderr: $logs")
+                assertTrue(logs.all { it.code < 128 }, "stderr log must be ASCII: $logs")
+            } finally {
+                server.stop(0, 0)
+            }
+        } finally {
+            System.setErr(original)
+        }
+    }
+
+    /** The extra-listener engine path itself starts and stops cleanly on an available address. */
+    @Test fun extraListenerEngineStartsOnAnAvailableAddress() = runBlocking {
+        val env = AppEnv({ emptyList() }, LeaseManager({ emptyList() }, null))
+        val server = extraListener("127.0.0.1", 0, env, HostAllowList.loopbackOnly)
         try {
             val connectors = server.engine.resolvedConnectors()
             assertEquals(listOf("127.0.0.1"), connectors.map { it.host }.distinct())

@@ -62,9 +62,9 @@ class DemoNarrativeTest {
         assertTrue(summary.elapsedMs in 28_000..29_500, "the script is ~28 s at --speed 1, was ${summary.elapsedMs}ms")
         val beats = text.lineSequence().filter { it.startsWith("-- beat ") }.toList()
         assertEquals(9, beats.size, "nine beats were printed: $beats")
-        assertTrue(beats.first().startsWith("-- beat 1 · t=0.0s · devices"), beats.first())
-        assertTrue(beats.last().startsWith("-- beat 9 · t=28.0s · summary"), beats.last())
-        assertContains(text, "3 leases · 1 denial · 2 queue handoffs · 0 real devices touched")
+        assertTrue(beats.first().startsWith("-- beat 1 - t=0.0s - devices"), beats.first())
+        assertTrue(beats.last().startsWith("-- beat 9 - t=28.0s - summary"), beats.last())
+        assertContains(text, "3 leases | 1 denial | 2 queue handoffs | 0 real devices touched")
     }
 
     @Test fun theDenialIsTheDaemonsOwnLinePrintedVerbatim() {
@@ -79,7 +79,7 @@ class DemoNarrativeTest {
 
     @Test fun theBootFlipIsWaitedForAndThenServesTheQueuedEmulatorTicket() {
         val (_, text) = run()
-        assertContains(text, "demo:agent-c queued --type emulator — position 1")
+        assertContains(text, "demo:agent-c queued --type emulator - position 1")
         assertContains(text, "boot flip after 6.0s")
         assertContains(text, "served to demo:agent-c: emulator-5554")
         val flip = text.indexOf("boot flip after")
@@ -94,7 +94,7 @@ class DemoNarrativeTest {
         val (atFour, four) = run(speed = 4.0)
         assertEquals(listOf(atOne.leases, atOne.denials, atOne.handoffs),
             listOf(atFour.leases, atFour.denials, atFour.handoffs), "--speed must not change what happens")
-        assertContains(four, "-- beat 2 · t=0.5s · demo:agent-a claims the USB device")
+        assertContains(four, "-- beat 2 - t=0.5s - demo:agent-a claims the USB device")
         assertContains(four, "boot flip after 6.0s", message = "a boot is a device fact: --speed does not shorten it")
         assertTrue(atFour.elapsedMs < atOne.elapsedMs / 2,
             "speed 4 should take well under half the wall clock (${atFour.elapsedMs}ms vs ${atOne.elapsedMs}ms)")

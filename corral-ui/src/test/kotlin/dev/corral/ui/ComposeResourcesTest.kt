@@ -1,5 +1,7 @@
 package dev.corral.ui
 
+import dev.corral.ui.app.RoleSource
+import dev.corral.ui.app.roleSourceText
 import dev.corral.ui.resources.JetBrainsMono_Regular
 import dev.corral.ui.resources.Res
 import dev.corral.ui.resources.app_name
@@ -42,6 +44,13 @@ class ComposeResourcesTest {
 
     @Test fun versionStringsExistInBothLanguages() {
         listOf("settings_version", "settings_version_unknown", "settings_version_mismatch").forEach { name ->
+            assertTrue(stringValue(enStrings, name).isNotBlank(), "en missing or blank: $name")
+            assertTrue(stringValue(beStrings, name).isNotBlank(), "be missing or blank: $name")
+        }
+    }
+
+    @Test fun updateSwitchStringsExistInBothLanguages() {
+        listOf("settings_update_check_desc", "settings_switch_on", "settings_switch_off").forEach { name ->
             assertTrue(stringValue(enStrings, name).isNotBlank(), "en missing or blank: $name")
             assertTrue(stringValue(beStrings, name).isNotBlank(), "be missing or blank: $name")
         }
@@ -90,6 +99,93 @@ class ComposeResourcesTest {
         be.forEach { (name, quantities) ->
             assertEquals(setOf("one", "few", "many", "other"), quantities, "be plural $name")
         }
+    }
+
+    /**
+     * Row 104's identity copy: the role and its limitation live in the resource bundles, so the
+     * exact phrase and the source labels exist in both languages. The English labels are also
+     * mirrored by the pure helpers the banner builder uses, and this row keeps them from drifting.
+     */
+    @Test fun roleLabelsExistInBothLanguagesAndSayWhatTheyAre() {
+        listOf(
+            "role_monitor_banner", "role_monitor_banner_enforced", "role_source_daemon", "role_source_env", "role_source_default",
+            "role_pill_host", "role_pill_monitor", "role_daemon_refused", "settings_readonly_monitor",
+        ).forEach { name ->
+            assertTrue(stringValue(enStrings, name).isNotBlank(), "en missing or blank: $name")
+            assertTrue(stringValue(beStrings, name).isNotBlank(), "be missing or blank: $name")
+        }
+        assertTrue(
+            stringValue(enStrings, "role_monitor_banner").contains("read-only by convention, not enforced"),
+            stringValue(enStrings, "role_monitor_banner"),
+        )
+        assertTrue(
+            stringValue(enStrings, "role_monitor_banner_enforced").contains("enforced by the daemon"),
+            stringValue(enStrings, "role_monitor_banner_enforced"),
+        )
+        assertTrue(
+            stringValue(beStrings, "role_monitor_banner_enforced").contains("enforced by the daemon"),
+            stringValue(beStrings, "role_monitor_banner_enforced"),
+        )
+        assertTrue(stringValue(enStrings, "role_source_default").contains("no daemon capability"))
+        assertEquals(stringValue(enStrings, "role_source_default"), roleSourceText(RoleSource.DEFAULT_NO_CAPABILITY))
+        assertEquals(stringValue(enStrings, "role_source_daemon"), roleSourceText(RoleSource.DAEMON_CAPABILITY))
+        assertEquals(stringValue(enStrings, "role_source_env"), roleSourceText(RoleSource.ENV_OVERRIDE))
+        assertTrue(stringValue(enStrings, "role_pill_monitor").startsWith("MONITOR"))
+        assertTrue(stringValue(enStrings, "role_pill_host").startsWith("HOST"))
+    }
+
+    @Test fun everySourceHasALabelInBothBundles() {        val labels = mapOf(
+            "link_source_arg" to "--url",
+            "link_source_env" to "CORRAL_URL",
+            "link_source_record" to "record",
+            "link_source_prefs" to "ui.conf",
+            "link_source_default" to "default",
+        )
+        labels.forEach { (name, expected) ->
+            assertEquals(expected, stringValue(enStrings, name))
+            assertTrue(stringValue(beStrings, name).isNotBlank(), "be missing or blank: $name")
+        }
+    }
+
+    /**
+     * Row 106's client-link facts: every key the Doctor rows can show exists in both bundles. The
+     * row labels, authored copy and Next-step sentences all resolve through `client_link_*`.
+     */
+    @Test fun clientLinkStringsExistInBothLanguages() {
+        listOf(
+            "client_link_group_this_machine", "client_link_group_daemon",
+            "client_link_label_record", "client_link_label_socket_source", "client_link_label_socket_reach",
+            "client_link_label_adb_version", "client_link_label_version", "client_link_label_daemon",
+            "client_link_label_link", "client_link_label_hint", "client_link_label_note",
+            "client_link_record_parsed", "client_link_record_unparsed",
+            "client_link_daemon_reachable", "client_link_daemon_reachable_no_version",
+            "client_link_daemon_host_guard", "client_link_daemon_timeout", "client_link_daemon_unreachable",
+            "client_link_unavailable",
+            "client_link_hint_socket_reach", "client_link_hint_no_socket", "client_link_hint_record",
+            "client_link_hint_host_guard", "client_link_hint_unreachable", "client_link_hint_unavailable",
+            "client_link_recheck_running", "rail_needs_attention",
+            "client_link_daemon_screenshot_policy",
+        ).forEach { name ->
+            assertTrue(stringValue(enStrings, name).isNotBlank(), "en missing or blank: $name")
+            assertTrue(stringValue(beStrings, name).isNotBlank(), "be missing or blank: $name")
+        }
+        val policy = stringValue(enStrings, "client_link_daemon_screenshot_policy")
+        assertTrue(policy.contains("CORRAL_MONITOR_SCREENSHOTS"), policy)
+        assertTrue(policy.contains("CORRAL_SCREENSHOT_OBSERVERS"), policy)
+        assertFalse(policy.contains("did not answer"), "a policy 403 is not an unanswered daemon: $policy")
+        assertFalse(policy.contains("enforced by the daemon"), "a denial banner never claims enforcement: $policy")
+        val refused = stringValue(enStrings, "role_daemon_refused")
+        assertTrue(refused.contains("The daemon refused a mutating request"), refused)
+        assertFalse(refused.contains("enforced by the daemon"), refused)
+        assertTrue(
+            stringValue(enStrings, "client_link_daemon_host_guard").contains("403"),
+            stringValue(enStrings, "client_link_daemon_host_guard"),
+        )
+        assertFalse(
+            stringValue(enStrings, "client_link_daemon_timeout").contains("1 s") ||
+                stringValue(enStrings, "client_link_daemon_timeout").contains("1000"),
+            "the working timeout is not a promise; do not print its literal value",
+        )
     }
 
     private fun stringKeys(path: Path): Set<String> =

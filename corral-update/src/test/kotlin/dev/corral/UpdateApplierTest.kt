@@ -19,10 +19,14 @@ class UpdateApplierTest {
 
     private fun newWorkDir() = createTempDirectory("update-test")
 
+    private val linuxZip = "corral-1.2.3-linux.zip"
+    private val windowsZip = "corral-1.2.3-windows.zip"
+
     private fun applier(
         workDir: Path,
         components: InstalledComponents = InstalledComponents(daemon = true, ui = true),
         refusal: String? = null,
+        osName: String = "Linux 6.8",
         download: (URI, Path) -> Unit = { _, _ -> },
         execute: (List<String>) -> Int = { 0 },
     ) = UpdateApplier(
@@ -31,6 +35,7 @@ class UpdateApplierTest {
         workDir = workDir,
         components = components,
         platformRefusal = refusal,
+        osName = osName,
         download = download,
         execute = execute,
     )
@@ -66,11 +71,12 @@ class UpdateApplierTest {
         val applier = UpdateApplier(
             tag = "v1.2.3", repo = "ciszkin/corral", workDir = workDir,
             components = InstalledComponents(daemon = true, ui = true),
+            osName = "Linux 6.8",
         )
 
         assertEquals(
             listOf(
-                listOf("unzip", "-o", workDir.resolve("corral-1.2.3.zip").toString(),
+                listOf("unzip", "-o", workDir.resolve("corral-1.2.3-linux.zip").toString(),
                     "-d", workDir.resolve("bundle").toString()),
                 listOf("bash", workDir.resolve("bundle").resolve("install.sh").toString(), "--ui"),
                 listOf("systemctl", "--user", "restart", "corral"),
@@ -79,12 +85,50 @@ class UpdateApplierTest {
         )
     }
 
+    @Test fun assetSuffixMapsLinuxAndWindowsOnly() {
+        assertEquals("linux", assetSuffix("Linux"))
+        assertEquals("linux", assetSuffix("Linux 6.8.0-45-generic"))
+        assertEquals("windows", assetSuffix("Windows 11"))
+        assertEquals("windows", assetSuffix("Windows Server 2022"))
+        assertNull(assetSuffix("Mac OS X"))
+        assertNull(assetSuffix("Plan 9"))
+    }
+
+    @Test fun releaseZipUrlNamesTheAssetForTheSelectedOs() {
+        assertEquals(
+            URI.create("https://github.com/ciszkin/corral/releases/download/v1.2.3/corral-1.2.3-linux.zip"),
+            releaseZipUrl("ciszkin/corral", "v1.2.3", "linux"),
+        )
+        assertEquals(
+            URI.create("https://github.com/ciszkin/corral/releases/download/v1.2.3/corral-1.2.3-windows.zip"),
+            releaseZipUrl("ciszkin/corral", "v1.2.3", "windows"),
+        )
+    }
+
+    @Test fun unknownOsRefusesBeforeDownloadingAndNamesBothAssets() {
+        val downloads = mutableListOf<URI>()
+        val ran = mutableListOf<List<String>>()
+        val result = applier(
+            newWorkDir(),
+            osName = "Mac OS X",
+            download = { uri, _ -> downloads += uri },
+            execute = { ran += it; 0 },
+        ).run()
+
+        assertTrue(result is ApplyResult.Refused, "an unknown OS must refuse, got $result")
+        val reason = (result as ApplyResult.Refused).reason
+        assertTrue(linuxZip in reason, "the refusal must name the linux asset: $reason")
+        assertTrue(windowsZip in reason, "the refusal must name the windows asset: $reason")
+        assertTrue(downloads.isEmpty(), "a refused host must download nothing: $downloads")
+        assertTrue(ran.isEmpty(), "a refused host must run nothing: $ran")
+    }
+
     @Test fun checksumMismatchAbortsBeforeAnythingIsExtractedOrRun() {
         val workDir = newWorkDir()
-        Files.write(workDir.resolve("corral-1.2.3.zip"), "tampered archive bytes".toByteArray())
+        Files.write(workDir.resolve(linuxZip), "tampered archive bytes".toByteArray())
         // a correct-looking 64-hex sidecar that names a different archive
-        Files.writeString(workDir.resolve("corral-1.2.3.zip.sha256"), "0".repeat(64) + "  corral-1.2.3.zip\n")
-        val actual = sha256Hex(workDir.resolve("corral-1.2.3.zip"))
+        Files.writeString(workDir.resolve("$linuxZip.sha256"), "0".repeat(64) + "  $linuxZip\n")
+        val actual = sha256Hex(workDir.resolve(linuxZip))
         val ran = mutableListOf<List<String>>()
         val downloads = mutableListOf<URI>()
 
@@ -97,13 +141,38 @@ class UpdateApplierTest {
         assertTrue("refusing to install" in message, message)
         // reached both downloads, then stopped at the gate before any command ran
         assertEquals(2, downloads.size, "both the zip and its .sha256 must be fetched")
+        assertEquals(URI.create("https://github.com/ciszkin/corral/releases/download/v1.2.3/$linuxZip"), downloads[0])
+        assertEquals(URI.create("https://github.com/ciszkin/corral/releases/download/v1.2.3/$linuxZip.sha256"), downloads[1])
         assertTrue(ran.isEmpty(), "no step may run after a checksum mismatch: $ran")
+    }
+
+    @Test fun windowsHostFetchesTheWindowsAssetAndStillVerifiesBeforeCommands() {
+        val workDir = newWorkDir()
+        Files.write(workDir.resolve(windowsZip), "tampered archive bytes".toByteArray())
+        Files.writeString(workDir.resolve("$windowsZip.sha256"), "0".repeat(64) + "  $windowsZip\n")
+        val downloads = mutableListOf<URI>()
+        val ran = mutableListOf<List<String>>()
+
+        val result = applier(
+            workDir,
+            osName = "Windows 11",
+            download = { uri, _ -> downloads += uri },
+            execute = { ran += it; 0 },
+        ).run()
+
+        assertTrue(result is ApplyResult.Failed, "a bad checksum must fail on Windows too, got $result")
+        assertEquals(
+            URI.create("https://github.com/ciszkin/corral/releases/download/v1.2.3/$windowsZip"),
+            downloads[0],
+        )
+        assertEquals(URI.create("https://github.com/ciszkin/corral/releases/download/v1.2.3/$windowsZip.sha256"), downloads[1])
+        assertTrue(ran.isEmpty(), "the checksum gate must stop before commands on Windows: $ran")
     }
 
     @Test fun aDownloadFailureIsAnHonestFailedResultAndHttpDownloadRaisesIOException() {
         // a port bound then closed: connecting to it is refused, the most ordinary failure there is
         val closedPort = ServerSocket(0).use { it.localPort }
-        val refused = URI.create("http://127.0.0.1:$closedPort/corral-1.2.3.zip")
+        val refused = URI.create("http://127.0.0.1:$closedPort/$linuxZip")
 
         val direct = runCatching { httpDownload(refused, newWorkDir().resolve("probe.zip")) }.exceptionOrNull()
         assertTrue(direct is java.io.IOException, "httpDownload must raise IOException, was $direct")
@@ -124,7 +193,7 @@ class UpdateApplierTest {
 
     @Test fun missingChecksumFileAbortsTheSameWay() {
         val workDir = newWorkDir()
-        Files.write(workDir.resolve("corral-1.2.3.zip"), "real bytes".toByteArray())
+        Files.write(workDir.resolve(linuxZip), "real bytes".toByteArray())
         val downloads = mutableListOf<URI>()
         val ran = mutableListOf<List<String>>()
 
@@ -219,9 +288,9 @@ class UpdateApplierTest {
 
     @Test fun aVerifiedBundleProceedsThroughExtractAndInstall() {
         val workDir = newWorkDir()
-        val zip = workDir.resolve("corral-1.2.3.zip")
+        val zip = workDir.resolve(linuxZip)
         Files.copy(zipWith("install.sh" to "#!/bin/sh\necho fake-install\n", "corral-daemon-all.jar" to "jar"), zip)
-        Files.writeString(workDir.resolve("corral-1.2.3.zip.sha256"), sha256Hex(zip) + "  corral-1.2.3.zip\n")
+        Files.writeString(workDir.resolve("$linuxZip.sha256"), sha256Hex(zip) + "  $linuxZip\n")
 
         val ran = mutableListOf<List<String>>()
         var installShExistedAtInstall = false

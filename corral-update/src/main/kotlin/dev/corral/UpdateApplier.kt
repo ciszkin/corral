@@ -63,6 +63,11 @@ data class InstalledComponents(val daemon: Boolean, val ui: Boolean) {
  * `.sha256`, or an unreadable one stops before any file is extracted, and the message names both
  * digests. There is no warn-and-continue path.
  *
+ * The release asset is chosen from the running OS ([osName] -> [assetSuffix]): the release tag
+ * carries `corral-<version>-linux.zip` and `corral-<version>-windows.zip`, each with its own
+ * `.sha256`, and the applier downloads the matching pair. An unrecognised OS refuses honestly,
+ * naming both available assets; it never falls back to the other OS's jar.
+ *
  * The console is never relaunched from here: it starts this CLI detached, watches the daemon for
  * the new version, and replaces its own window when the jar on disk is that release.
  */
@@ -74,14 +79,18 @@ class UpdateApplier(
     private val restart: List<String> = listOf("systemctl", "--user", "restart", "corral"),
     /** Non-null on a host that cannot restart the user unit; [run] refuses before anything runs. */
     private val platformRefusal: String? = null,
+    /** The running OS name; injectable so tests never depend on the CI host. */
+    private val osName: String = System.getProperty("os.name"),
     private val download: (URI, Path) -> Unit = ::httpDownload,
     private val execute: (List<String>) -> Int = ::runProcess,
     /** Set when the applier could not even be prepared: [run] reports it instead of running. */
     private val setupError: String? = null,
 ) {
     private val version = tag.trim().removePrefix("v").removePrefix("V")
-    private val zip: Path = workDir.resolve("corral-$version.zip")
-    private val sha: Path = workDir.resolve("corral-$version.zip.sha256")
+    private val assetOs: String? = assetSuffix(osName)
+    private val assetBase: String = "corral-$version-${assetOs ?: "unknown"}"
+    private val zip: Path = workDir.resolve("$assetBase.zip")
+    private val sha: Path = workDir.resolve("$assetBase.zip.sha256")
     private val extractDir: Path = workDir.resolve("bundle")
 
     /** The argv the apply performs, in order. Side-effect free; [run] verifies the checksum first. */
@@ -94,11 +103,13 @@ class UpdateApplier(
     fun run(): ApplyResult {
         // Preparing the applier can fail before run() is ever entered; report that, never throw it.
         setupError?.let { return ApplyResult.Failed(it) }
+        // An unrecognised OS cannot pick an asset honestly; refuse before any network or filesystem act.
+        val suffix = assetOs ?: return ApplyResult.Refused(unsupportedOsRefusal(osName, version))
         // A host that cannot restart the unit must refuse, not half-apply: name the remedy first.
         platformRefusal?.let { return ApplyResult.Refused(it) }
         return try {
             createScratchDir()
-            val zipUri = releaseZipUrl(repo, tag)
+            val zipUri = releaseZipUrl(repo, tag, suffix)
             download(zipUri, zip)
             download(URI.create("$zipUri.sha256"), sha)
             // The gate: nothing below runs until the archive matches its published digest.
@@ -145,7 +156,8 @@ class UpdateApplier(
             home: Path = userHome(),
             repo: String = defaultRepo(),
             workDir: Path = scratchDir(),
-        ): UpdateApplier = build(tag, home, repo, workDir)
+            osName: String = System.getProperty("os.name"),
+        ): UpdateApplier = build(tag, home, repo, workDir, osName)
 
         /**
          * Everything a factory does besides pick the scratch path touches the filesystem (detecting
@@ -153,27 +165,44 @@ class UpdateApplier(
          * exception: a caller that only understands [ApplyResult] must never get a throw before
          * [run]. On failure, hand back an applier whose [run] reports the honest Failed instead.
          */
-        private fun build(tag: String, home: Path, repo: String, workDir: Path): UpdateApplier =
+        private fun build(tag: String, home: Path, repo: String, workDir: Path, osName: String): UpdateApplier =
             runCatching {
                 UpdateApplier(
                     tag = tag, repo = repo, workDir = workDir,
                     components = InstalledComponents.detect(corralHome(home)),
                     platformRefusal = defaultPlatformRefusal(),
+                    osName = osName,
                 )
             }.getOrElse { e ->
                 UpdateApplier(
                     tag = tag, repo = repo, workDir = workDir,
                     components = InstalledComponents(daemon = false, ui = false),
+                    osName = osName,
                     setupError = "could not prepare the update: ${e.message ?: e::class.simpleName ?: "unknown error"}",
                 )
             }
     }
 }
 
-/** `https://github.com/<repo>/releases/download/v<version>/corral-<version>.zip`, tag's `v` restored. */
-internal fun releaseZipUrl(repo: String, tag: String): URI {
+/** Maps `os.name` to the release asset suffix (`linux` or `windows`); null for an unsupported OS. */
+internal fun assetSuffix(osName: String): String? {
+    val name = osName.trim()
+    return when {
+        name.startsWith("Linux", ignoreCase = true) -> "linux"
+        name.startsWith("Windows", ignoreCase = true) -> "windows"
+        else -> null
+    }
+}
+
+/** The honest refusal for an OS with no release asset: names both assets that do exist. */
+internal fun unsupportedOsRefusal(osName: String, version: String): String =
+    "corral update has no release asset for this operating system (${osName.ifBlank { "unknown" }}); " +
+        "available assets: corral-$version-linux.zip and corral-$version-windows.zip"
+
+/** `https://github.com/<repo>/releases/download/v<version>/corral-<version>-<suffix>.zip`, tag's `v` restored. */
+internal fun releaseZipUrl(repo: String, tag: String, suffix: String): URI {
     val version = tag.trim().removePrefix("v").removePrefix("V")
-    return URI.create("https://github.com/$repo/releases/download/v$version/corral-$version.zip")
+    return URI.create("https://github.com/$repo/releases/download/v$version/corral-$version-$suffix.zip")
 }
 
 internal fun defaultRepo(env: (String) -> String? = System::getenv): String =
@@ -197,7 +226,7 @@ internal fun scratchDir(): Path = Path.of(
 internal fun systemdRefusal(osName: String, hasSystemctl: Boolean): String? =
     if (osName.startsWith("Linux", ignoreCase = true) && hasSystemctl) null
     else "corral update needs a systemd user session to restart the daemon " +
-        "(systemctl --user restart corral) — this host has none; unpack the release zip and run ./install.sh by hand"
+        "(systemctl --user restart corral) - this host has none; unpack the release zip and run ./install.sh by hand"
 
 internal fun defaultPlatformRefusal(): String? =
     systemdRefusal(System.getProperty("os.name"), hasCommandOnPath("systemctl"))
@@ -246,11 +275,11 @@ fun currentConsoleArgv(): List<String>? {
  */
 internal fun readExpectedDigest(shaFile: Path): String {
     if (!Files.isRegularFile(shaFile)) {
-        throw ChecksumException("no .sha256 checksum beside the archive (looked for $shaFile) — refusing to install")
+        throw ChecksumException("no .sha256 checksum beside the archive (looked for $shaFile) - refusing to install")
     }
     val token = runCatching { Files.readString(shaFile).trim().split(WHITESPACE).firstOrNull() }.getOrNull()
     if (token.isNullOrEmpty() || !token.matches(SHA256_HEX)) {
-        throw ChecksumException("unreadable .sha256 checksum at $shaFile — refusing to install")
+        throw ChecksumException("unreadable .sha256 checksum at $shaFile - refusing to install")
     }
     return token.lowercase()
 }
@@ -280,7 +309,7 @@ internal fun verifyChecksum(shaFile: Path, zip: Path) {
     val actual = sha256Hex(zip)
     if (!expected.equals(actual, ignoreCase = true)) {
         throw ChecksumException(
-            "checksum mismatch for ${zip.fileName}: expected sha256 $expected but the archive is $actual — refusing to install",
+            "checksum mismatch for ${zip.fileName}: expected sha256 $expected but the archive is $actual - refusing to install",
         )
     }
 }

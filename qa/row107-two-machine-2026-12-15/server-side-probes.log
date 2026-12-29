@@ -1,0 +1,66 @@
+=== whoami rule [GET /api/whoami] -> HTTP 200
+{"role":"rule","capabilities":{"pool:read":true,"lease:write":true,"config:write":true,"emulator:control":true,"screenshot:read":true,"mcp:use":true}}
+=== whoami monitor [GET /api/whoami] -> HTTP 200
+{"role":"monitor","capabilities":{"pool:read":true,"lease:write":false,"config:write":false,"emulator:control":false,"screenshot:read":false,"mcp:use":false}}
+=== whoami tokenless [GET /api/whoami] -> HTTP 401
+corral: access token required (see ~/.config/corral/access)
+=== status tokenless [GET /api/status] -> HTTP 401
+corral: access token required (see ~/.config/corral/access)
+=== mcp tokenless POST [POST /mcp] -> HTTP 401
+corral: access token required (see ~/.config/corral/access)
+=== mcp monitor POST [POST /mcp] -> HTTP 403
+corral: monitor cannot mcp:use
+=== mcp rule POST [POST /mcp] -> HTTP 200
+{"id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"corral","version":"0.1.9-57-g5d24b51"}},"jsonrpc":"2.0"}
+=== devices rule [GET /api/devices] -> HTTP 200
+[{"serial":"0123456789ABCDEF","state":"device","model":"CT07","osVersion":"6.0"}]
+=== devices monitor [GET /api/devices] -> HTTP 200
+[{"serial":"0123456789ABCDEF","state":"device","model":"CT07","osVersion":"6.0"}]
+=== config GET rule [GET /api/config] -> HTTP 200
+{"settings":[{"key":"CORRAL_PORT","value":"8798","default":"8798","restartRequired":true},{"key":"CORRAL_SCREENSHOTS","value":"strict","default":"strict","restartRequired":true},{"key":"CORRAL_SCREENSHOT_OBSERVERS","value":"","default":"","restartRequired":true},{"key":"CORRAL_ADB","value":"C:\\Users\\ciszk\\AppData\\Local\\Android\\Sdk\\platform-tools\\adb.exe","default":"adb","restartRequired":true},{"key":"CORRAL_EMULATOR","value":"","default":"","restartRequired":true},{"key":"CORRAL_EMULATOR_LAUNCHER","value":"","default":"","restartRequired":true},{"key":"CORRAL_DB","value":"C:\\Users\\c
+=== config GET monitor [GET /api/config] -> HTTP 403
+corral: monitor cannot config:read
+=== config PUT rule (empty settings no-op) [PUT /api/config] -> HTTP 200
+{"restartRequired":false,"rulesLive":false,"warnings":[]}
+=== config PUT monitor [PUT /api/config] -> HTTP 403
+corral: monitor cannot config:write
+=== lease claim monitor [POST /api/leases] -> HTTP 403
+corral: monitor cannot lease:write
+=== lease free rule (no-op unleased) [DELETE /api/leases/0123456789ABCDEF] -> HTTP 200
+{"freed":true}
+=== lease free monitor [DELETE /api/leases/0123456789ABCDEF] -> HTTP 403
+corral: monitor cannot lease:write
+=== lease renew monitor [POST /api/leases/0123456789ABCDEF/renew] -> HTTP 403
+corral: monitor cannot lease:write
+=== emulator start monitor [POST /api/emulators/row107-probe/start] -> HTTP 403
+corral: monitor cannot emulator:control
+=== emulator stop monitor [POST /api/emulators/row107-probe/stop] -> HTTP 403
+corral: monitor cannot emulator:control
+=== screenshot monitor (no grant) [GET /api/devices/0123456789ABCDEF/screenshot] -> HTTP 403
+corral: monitor cannot screenshot:read 0123456789ABCDEF — add it to CORRAL_MONITOR_SCREENSHOTS
+=== update GET monitor [GET /api/update] -> HTTP 200
+{"currentVersion":"0.1.9-57-g5d24b51","state":"UPDATE_AVAILABLE","latestVersion":"v0.1.10","updateAvailable":true,"releaseUrl":"https://github.com/ciszkin/corral/releases/tag/v0.1.10","checksEnabled":true,"reason":null,"httpStatus":null}
+=== update GET rule [GET /api/update] -> HTTP 200
+{"currentVersion":"0.1.9-57-g5d24b51","state":"UPDATE_AVAILABLE","latestVersion":"v0.1.10","updateAvailable":true,"releaseUrl":"https://github.com/ciszkin/corral/releases/tag/v0.1.10","checksEnabled":true,"reason":null,"httpStatus":null}
+=== doctor monitor [GET /api/doctor] -> HTTP 200
+{"adb":"C:\\Users\\ciszk\\AppData\\Local\\Android\\Sdk\\platform-tools\\adb.exe","layers":[{"layer":"daemon","status":"ok","detail":"serving 1 device(s)"},{"layer":"sdk-shim","status":"skipped","detail":"unmanaged adb path (C:\\Users\\ciszk\\AppData\\Local\\Android\\Sdk\\platform-tools\\adb.exe)"},{"layer":"rules","status":"ok","detail":"C:\\Users\\ciszk\\.config\\corral\\rules (6 readonly)"}]}
+=== rule claim lease
+{"serial":"0123456789ABCDEF","owner":"row107-probe","expiresAt":1797328789}
+__HTTP__200
+=== rule screenshot (owner=row107-probe)
+HTTP 200 bytes 53029 content_type image/png
+magic:  89 50 4e 47 0d 0a 1a 0a
+=== rule free lease
+{"freed":true}
+__HTTP__200
+=== rule status after free
+{"devices":[{"serial":"0123456789ABCDEF","lease":null}],"adb":"C:\\Users\\ciszk\\AppData\\Local\\Android\\Sdk\\platform-tools\\adb.exe","version":"0.1.9-57-g5d24b51","pid":35696}
+__HTTP__200
+=== non-local Host header with rule token
+corral: local only
+__HTTP__403
+=== local Host header (127.0.0.1:8798) with rule token
+{"role":"rule","capabilities":{"pool:read":true,"lease:write":true,"config:write":true,"emulator:control":true,"screenshot:read":true,"mcp:use":true}}
+__HTTP__200
+=== corral status (CLI, rule token from access file)
+{"devices":[{"serial":"0123456789ABCDEF","lease":null}],"adb":"C:\\Users\\ciszk\\AppData\\Local\\Android\\Sdk\\platform-tools\\adb.exe","version":"0.1.9-57-g5d24b51","pid":35696}

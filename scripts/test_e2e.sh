@@ -1165,6 +1165,44 @@ check_13_precedence() {
     | grep -q '"key":"CORRAL_EMULATOR_LAUNCHER","value":"direct"' || return 1
 }
 
+# --- 87: the CLI's ADB_SERVER_SOCKET glue (the Refuse and derive paths), driven end to end through
+# the real CLI jar against a remote CORRAL_URL. decide() is unit-tested; this proves the two paths a
+# daemon host relies on are wired through the CLI itself. Refusal happens BEFORE any request, so an
+# unreachable remote name is enough: no daemon has to answer, and both rows stay quick and offline.
+ADB_GLUE_REMOTE="http://corral-lab.invalid:8798"
+
+# A remote CORRAL_URL and a foreign ADB_SERVER_SOCKET must fail closed with the pinned refusal (the
+# same line the wrapper prints) and exit 1, never silently driving a stale local adb server.
+# The pinned line carries an em dash. When stderr is a redirected pipe on a Windows console the JVM
+# encodes it in the console codepage (e.g. Cp1252 0x97), not UTF-8, so the dash can arrive as
+# mojibake; assert on the ASCII text either side of it and tolerate whatever dash came out.
+check_87_cli_refuse() {
+  local out rc
+  out=$(env CORRAL_URL="$ADB_GLUE_REMOTE" ADB_SERVER_SOCKET=tcp:other-lab:5037 \
+    corral lease -- true 2>&1); rc=$?
+  [ "$rc" = 1 ] || { echo "# 87 CLI refuse: expected exit 1, got $rc: $out"; return 1; }
+  printf '%s\n' "$out" | grep -qF 'corral: ADB_SERVER_SOCKET (tcp:other-lab:5037) does not point at the daemon host (corral-lab.invalid)' \
+    || { echo "# 87 CLI refuse: $out"; return 1; }
+  printf '%s\n' "$out" | grep -qF 'failing closed. Unset it or set it to tcp:corral-lab.invalid:5037' \
+    || { echo "# 87 CLI refuse remedy: $out"; return 1; }
+  return 0
+}
+
+# With the socket unset the CLI DERIVES tcp:<host>:5037 and hands it to the adb child. The CLI never
+# prints the socket itself, so the observable is the child's environment: a stub real-adb echoes it.
+# The daemon is never contacted (a read-only gate command passes without a check), so the unreachable
+# remote name costs nothing.
+check_87_cli_derive() {
+  local out rc
+  printf '#!/bin/sh\necho "adb-env:$ADB_SERVER_SOCKET"\n' > "$TMP/env-adb"; chmod +x "$TMP/env-adb"
+  out=$(env -u ADB_SERVER_SOCKET CORRAL_URL="$ADB_GLUE_REMOTE" CORRAL_REAL_ADB="$TMP/env-adb" \
+    corral gate devices 2>&1); rc=$?
+  [ "$rc" = 0 ] || { echo "# 87 CLI derive: expected exit 0, got $rc: $out"; return 1; }
+  [ "$out" = "adb-env:tcp:corral-lab.invalid:5037" ] \
+    || { echo "# 87 CLI derive: expected the derived socket in the child, got: $out"; return 1; }
+  return 0
+}
+
 # --- run ---
 start_daemon || exit 1
 check "8.6 daemon binds loopback only" check_8_6
@@ -1203,6 +1241,8 @@ else
 fi
 check "6.19 SDK-dir-first PATH: ~/bin wrapper never intercepts" check_6_19
 check "lease child gets the configured adb dir on PATH (daemon-session PATH scrub)" check_lease_adb_on_path
+check "87 CLI: a remote CORRAL_URL + foreign ADB_SERVER_SOCKET is refused (exit 1, pinned line)" check_87_cli_refuse
+check "87 CLI: with the socket unset the CLI derives tcp:<host>:5037 for the adb child" check_87_cli_derive
 check "11.1/11.2 + CLI screenshot: holder reads PNG, stranger 403, CLI verb" check_11_screenshot
 check "11.9/11.10 ws events: hello frame, then state.changed on claim/free" check_11_events
 

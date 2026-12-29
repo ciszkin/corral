@@ -48,7 +48,9 @@ import kotlinx.serialization.json.decodeFromJsonElement
 
 @Serializable data class ClaimRequest(val selector: Selector = Selector(),
     val owner: String, val pid: Long = 0, val ttlSeconds: Long = 1800, val waitSeconds: Long = 0,
-    val retryAfterMs: Long? = null)
+    val retryAfterMs: Long? = null,
+    /** The claimant's machine; null (a legacy client) keeps the daemon's local PID check. */
+    val hostId: String? = null)
 
 @Serializable data class FreeRequest(val owner: String, val force: Boolean = false)
 
@@ -135,6 +137,12 @@ class AppEnv(
      * `main()`; every refusal below is decided from this value, never from the environment again.
      */
     val demo: Boolean = false,
+    /**
+     * The access-file gate, or null in legacy-local mode (no access file, the demo, and every
+     * in-process test). This is the constructor seam: the daemon's path decision lives in `main()`,
+     * never in the environment.
+     */
+    val access: AccessControl? = null,
 )
 
 /** Any control char (C0 + DEL) smuggled into a value could inject lines or corrupt env/rules files. */
@@ -169,9 +177,9 @@ private fun wedgedAvds(devices: List<Device>, emulators: EmulatorHost?): Map<Str
         val serials = trackedEmulatorSerials(devices, e, avd)
         if (serials.any { s -> devices.firstOrNull { it.serial == s }?.usable() == true }) return@mapNotNull null
         val reason = if (serials.any { s -> devices.firstOrNull { it.serial == s }?.booted == true })
-            "$avd registered with adb, then dropped offline — run: corral avd stop $avd"
+            "$avd registered with adb, then dropped offline - run: corral avd stop $avd"
         else
-            "$avd has been running ${aliveSeconds}s without registering with adb — run: corral avd stop $avd"
+            "$avd has been running ${aliveSeconds}s without registering with adb - run: corral avd stop $avd"
         avd to WedgeReason(serials, reason)
     }.toMap()
 }
@@ -202,17 +210,6 @@ private fun String.badRulesEntry(): Boolean =
 /** Only host-only subcommands may be exempted from the unpinned guard over the API. */
 private val SAFE_READONLY = setOf("devices", "start-server", "kill-server", "track-devices", "version", "help")
 
-/** Every local client (CLI, wrapper, MCP, UI) resolves to one of these loopback hosts. */
-private val LOCAL_HOSTS = setOf("127.0.0.1", "localhost", "::1")
-
-/** Accepts a `Host` header (`127.0.0.1:8798`, `[::1]:8798`) or an `Origin` URL (`http://[::1]:3000`). */
-private fun bareHost(value: String): String {
-    val host = value.substringAfter("//", value)
-    val bare = if (host.startsWith("[")) host.substringAfter("[").substringBefore("]")
-               else host.substringBefore(":")
-    return bare.lowercase()
-}
-
 /** The explicit port in a Host header or Origin URL (null when absent). */
 private fun authorityPort(value: String): String? {
     val authority = value.substringAfter("//", value).substringBefore('/')
@@ -220,16 +217,22 @@ private fun authorityPort(value: String): String? {
     return afterV6.substringAfter(':', "").takeIf { it.isNotEmpty() }
 }
 
-/** An Origin is allowed only when it is loopback AND its port matches the request Host port. */
-private fun originAllowed(origin: String?, host: String?): Boolean {
+/** An Origin is allowed only when its host passes the local Host allow-list and its port matches the request Host port. */
+private fun originAllowed(
+    origin: String?,
+    host: String?,
+    hosts: HostAllowList = HostAllowList.loopbackOnly,
+): Boolean {
     if (origin == null) return true
-    if (bareHost(origin) !in LOCAL_HOSTS) return false
+    if (!hosts.allows(origin)) return false
     return authorityPort(origin) == authorityPort(host ?: "")
 }
 
-/** Refuses, with a 403, a browser Origin that is not loopback on the request's port; true when refused. */
-private suspend fun ApplicationCall.rejectsForeignOrigin(): Boolean {
-    if (originAllowed(request.header(HttpHeaders.Origin), request.header(HttpHeaders.Host))) return false
+/** Refuses, with a 403, a browser Origin that is not local on the request's port; true when refused. */
+private suspend fun ApplicationCall.rejectsForeignOrigin(
+    hosts: HostAllowList = HostAllowList.loopbackOnly,
+): Boolean {
+    if (originAllowed(request.header(HttpHeaders.Origin), request.header(HttpHeaders.Host), hosts)) return false
     respondText("corral: local only", status = HttpStatusCode.Forbidden)
     return true
 }
@@ -253,9 +256,9 @@ private fun ApplicationCall.emulatorAvd(): String {
     return raw?.let { runCatching { URLDecoder.decode(it, StandardCharsets.UTF_8) }.getOrNull() } ?: decoded
 }
 
-/** Browser DNS-rebinding guard: every local client (CLI, wrapper, MCP) uses a localhost Host. */
-fun Application.guardLocalHost() = intercept(ApplicationCallPipeline.Plugins) {
-    if (bareHost(call.request.header(HttpHeaders.Host) ?: "") !in LOCAL_HOSTS)
+/** Browser DNS-rebinding guard: the Host host-part must be loopback, local-interface IP, or our hostname. */
+internal fun Application.guardLocalHost(hosts: HostAllowList = HostAllowList.loopbackOnly) = intercept(ApplicationCallPipeline.Plugins) {
+    if (!hosts.allows(call.request.header(HttpHeaders.Host) ?: ""))
         call.respondText("corral: local only", status = HttpStatusCode.Forbidden)
 }
 
@@ -264,17 +267,20 @@ private val apiJson = Json { ignoreUnknownKeys = true }
 
 /** The first [limit] keys, each cut to [width] chars, plus a "+N more" tail — the 400 echo must not balloon. */
 private fun keyPreview(keys: Collection<String>, limit: Int = 5, width: Int = 40): String {
-    val shown = keys.take(limit).joinToString(", ") { if (it.length > width) it.take(width) + "…" else it }
+    val shown = keys.take(limit).joinToString(", ") { if (it.length > width) it.take(width) + "..." else it }
     val more = keys.size - limit
     return if (more > 0) "$shown, +$more more" else shown
 }
 
-fun Application.corralModule(env: AppEnv) {
+internal fun Application.corralModule(env: AppEnv, hosts: HostAllowList = HostAllowList.loopbackOnly) {
     install(ContentNegotiation) {
         register(ContentType.Application.Json, McpJsonConverter) {}   // MCP first: see McpJsonConverter
         json(apiJson)
     }
     install(WebSockets)
+    // The token gate runs before routing, so every REST route, the /ws/events upgrade and /mcp are
+    // behind it; deny-by-default lives in AccessControl, not in the route bodies.
+    env.access?.let { installAccessControl(it) }
     // The daemon ships no SLF4J provider, so Ktor's own call-failure log is a no-op and a demo
     // daemon's error leaves an empty log tail (that is what CI run 44772818392 looked like). The
     // demo home's log IS the diagnosis when a scripted row fails, so name the failure on stderr
@@ -291,10 +297,11 @@ fun Application.corralModule(env: AppEnv) {
             val ev = env.events
                 ?: run { close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "corral: events not configured")); return@webSocket }
             val origin = call.request.header(HttpHeaders.Origin)
-            if (origin != null && bareHost(origin) !in LOCAL_HOSTS) {
+            if (origin != null && !hosts.allows(origin)) {
                 close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "corral: local only")); return@webSocket
             }
             send(Frame.Text(ev.helloFrame()))
+            env.access?.track(this)
             val pump = launch { ev.flow.collect { send(Frame.Text(it)) } }
             try { for (frame in incoming) { /* client frames are ignored; tolerance is part of the contract */ } }
             finally { pump.cancel() }
@@ -302,6 +309,15 @@ fun Application.corralModule(env: AppEnv) {
         get("/api/devices") {
             val devices = demoLabelled(flagWedged(env.devices(), wedgedAvds(env.devices(), env.emulators)), env.demo)
             call.respond(devices)
+        }
+        get("/api/whoami") {
+            // The gate set the principal; legacy-local mode has none and is the local rule owner.
+            val principal = env.access?.let {
+                call.attributes.getOrNull(PrincipalKey)
+                    ?: it.principalFor(bearerToken(call.request.header(HttpHeaders.Authorization)))
+            }
+            val role = principal?.role ?: DaemonRole.RULE
+            call.respond(WhoamiResponse(roleName(role), capabilitiesFor(role)))
         }
         get("/api/status") {
             call.respond(StatusResponse(
@@ -368,22 +384,23 @@ fun Application.corralModule(env: AppEnv) {
             call.respond(r)
         }
         post("/api/leases") {
-            if (call.rejectsForeignOrigin()) return@post
+            if (call.rejectsForeignOrigin(hosts)) return@post
             val req = call.receive<ClaimRequest>()
             if (req.waitSeconds > 0) {
                 val t = env.leases.enqueue(req.selector, req.owner, req.pid, req.ttlSeconds, req.waitSeconds,
-                    retryAfterMs = req.retryAfterMs ?: DEFAULT_RETRY_AFTER_MS)
+                    retryAfterMs = req.retryAfterMs ?: DEFAULT_RETRY_AFTER_MS, hostId = req.hostId)
                 call.respond(HttpStatusCode.Accepted, TicketResponse(t.id, t.pollCadenceMs))
             } else {
                 try {
-                    call.respond(env.leases.requestClaim(req.selector, req.owner, req.pid, req.ttlSeconds))
+                    call.respond(env.leases.requestClaim(req.selector, req.owner, req.pid, req.ttlSeconds,
+                        hostId = req.hostId))
                 } catch (e: LeaseBusyException) {
                     call.respond(HttpStatusCode.Conflict, BusyResponse(e.busy, e.matching, e.timedOut, e.booting))
                 }
             }
         }
         post("/api/leases/tickets/{ticket}/poll") {
-            if (call.rejectsForeignOrigin()) return@post
+            if (call.rejectsForeignOrigin(hosts)) return@post
             val req = call.receive<TicketPollRequest>()
             when (val p = env.leases.poll(call.parameters["ticket"]!!, req.owner, req.pid)) {
                 is Poll.Offered -> call.respond(p.lease)
@@ -396,7 +413,7 @@ fun Application.corralModule(env: AppEnv) {
             }
         }
         delete("/api/leases/tickets/{ticket}") {
-            if (call.rejectsForeignOrigin()) return@delete
+            if (call.rejectsForeignOrigin(hosts)) return@delete
             val owner = runCatching { call.receive<TicketCancelRequest>().owner }
                 .getOrElse { call.request.queryParameters["owner"] ?: "" }
             if (owner.isBlank()) {
@@ -421,7 +438,7 @@ fun Application.corralModule(env: AppEnv) {
                 demo = env.demo))
         }
         put("/api/config") {
-            if (call.rejectsForeignOrigin()) return@put
+            if (call.rejectsForeignOrigin(hosts)) return@put
             val config = env.config ?: run {
                 call.respondText("corral: config not wired", status = HttpStatusCode.ServiceUnavailable); return@put }
             val req = try {
@@ -430,9 +447,9 @@ fun Application.corralModule(env: AppEnv) {
                 // silent 200. Refuse the shape instead of pretending the write happened.
                 if (body.isNotEmpty() && "settings" !in body && "rules" !in body) {
                     call.respond(HttpStatusCode.BadRequest, ConfigErrors(listOf(
-                        "unrecognised config body — expected {\"settings\":{…}} (and/or {\"rules\":{…}}), " +
+                        "unrecognised config body - expected {\"settings\":{...}} (and/or {\"rules\":{...}}), " +
                             "but received key(s): ${keyPreview(body.keys)}" +
-                            " — e.g. {\"settings\":{\"CORRAL_SCREENSHOTS\":\"open\"}}")))
+                            " - e.g. {\"settings\":{\"CORRAL_SCREENSHOTS\":\"open\"}}")))
                     return@put
                 }
                 apiJson.decodeFromJsonElement<PutConfigRequest>(body)
@@ -462,7 +479,8 @@ fun Application.corralModule(env: AppEnv) {
                 if (demoRefusal != null) errors += demoRefusal
                 else when (k) {
                     "CORRAL_PORT" -> parsePort(raw.trim())?.let { clean[k] = it.toString() }
-                        ?: run { errors += "CORRAL_PORT must be 1024–65535" }
+                        ?: run { errors += "CORRAL_PORT must be 1024 - 65535" }
+                    "CORRAL_BIND" -> errors += "CORRAL_BIND is owner-managed: edit daemon.env and restart the daemon"
                     "CORRAL_SCREENSHOTS" -> raw.trim().lowercase().takeIf { it == "strict" || it == "open" }
                         ?.let { clean[k] = it } ?: run { errors += "CORRAL_SCREENSHOTS must be strict or open" }
                     "CORRAL_EMULATOR_LAUNCHER" -> raw.trim().lowercase()
@@ -487,7 +505,7 @@ fun Application.corralModule(env: AppEnv) {
                                 adbValueUsable(it) -> {
                                     clean["CORRAL_ADB"] = it
                                     if (!it.contains('/') && !it.contains('\\') && !onPath(it))
-                                        warnings += "CORRAL_ADB '$it' is not on PATH — device discovery will fail"
+                                        warnings += "CORRAL_ADB '$it' is not on PATH - device discovery will fail"
                                 }
                                 else -> errors += "CORRAL_ADB must be an existing executable path or a bare command name"
                             }
@@ -501,7 +519,7 @@ fun Application.corralModule(env: AppEnv) {
                             adbValueUsable(v) -> {
                                 clean["CORRAL_EMULATOR"] = v
                                 if (!v.contains('/') && !v.contains('\\') && !onPath(v))
-                                    warnings += "CORRAL_EMULATOR '$v' is not on PATH — emulator start will fail"
+                                    warnings += "CORRAL_EMULATOR '$v' is not on PATH - emulator start will fail"
                             }
                             else -> errors += "CORRAL_EMULATOR must be an existing executable path or a bare command name"
                         }
@@ -525,13 +543,24 @@ fun Application.corralModule(env: AppEnv) {
                         }
                     "CORRAL_UPDATE_CHECK" -> raw.trim().lowercase().takeIf { it == "on" || it == "off" }
                         ?.let { clean[k] = it } ?: run { errors += "CORRAL_UPDATE_CHECK must be on or off" }
+                    "CORRAL_REMOTE_ENABLE" -> raw.trim().lowercase().takeIf { it == "on" || it == "off" }
+                        ?.let { clean[k] = it } ?: run { errors += "CORRAL_REMOTE_ENABLE must be on or off" }
+                    "CORRAL_UDS_PATH" -> raw.trim().let {
+                        when {
+                            it.hasControlChars() -> errors += "$k must not contain control characters"
+                            it.envUnsafe() -> errors += "$k must not end with '\\' or start/end with a quote"
+                            else -> clean[k] = it
+                        }
+                    }
                     else -> {
                         if (k == "CORRAL_REPO")
-                            errors += "CORRAL_REPO is read-only — it is set in the daemon's own environment, " +
+                            errors += "CORRAL_REPO is read-only - it is set in the daemon's own environment, " +
                                 "and it decides where updates come from"
                         else
-                            errors += "unknown setting $k — accepted: " +
-                                DaemonConfig.KEYS.joinToString(", ") { it.key }
+                            errors += "unknown setting $k - accepted: " +
+                                DaemonConfig.KEYS.map { it.key }
+                                    .filterNot { it in DaemonConfig.OWNER_MANAGED_KEYS }
+                                    .joinToString(", ")
                     }
                 }
             }
@@ -560,7 +589,7 @@ fun Application.corralModule(env: AppEnv) {
                 readonly?.let {
                     val nonHostOnly = it - SAFE_READONLY
                     if (nonHostOnly.isNotEmpty())
-                        errors += "readonly must only list host-only commands over the API (${nonHostOnly.sorted().joinToString(", ")}) — edit ${RulesFile.defaultPath()} to exempt a device-touching command deliberately"
+                        errors += "readonly must only list host-only commands over the API (${nonHostOnly.sorted().joinToString(", ")}) - edit ${RulesFile.defaultPath()} to exempt a device-touching command deliberately"
                 }
                 // identity lists: file-only; any real (non-empty, changed) list is refused — an omitted/empty/echoed one is a no-op
                 if (shellSkip.isNotEmpty() && shellSkip != current.shellSkip)
@@ -584,7 +613,12 @@ fun Application.corralModule(env: AppEnv) {
                 ?: run { call.respondText("corral: screenshots not configured", status = HttpStatusCode.ServiceUnavailable); return@get }
             val policy = env.policy ?: env.config?.let(::screenshotPolicy) ?: ScreenshotPolicy()
             val owner = call.request.queryParameters["owner"] ?: ""
-            val denial = policy.denies(serial, env.leases.snapshot[serial], owner)
+            // A monitor's decision is already made (grant ∩ serial) by the interceptor; the
+            // cooperative ?owner= policy is the RULE path's identity and is never consulted for a
+            // monitor — otherwise the installer-seeded observer string would be a bypass.
+            val principal = env.access?.let { call.attributes.getOrNull(PrincipalKey) }
+            val denial = if (principal?.role == DaemonRole.MONITOR) null
+                         else policy.denies(serial, env.leases.snapshot[serial], owner)
             if (denial != null) { call.respondText(denial, status = HttpStatusCode.Forbidden); return@get }
             try {
                 call.respondBytes(shotter.capture(serial), ContentType.Image.PNG)
@@ -601,7 +635,7 @@ fun Application.corralModule(env: AppEnv) {
                 call.respondText("corral: emulators not configured", status = HttpStatusCode.ServiceUnavailable); return@get }
             val list = e.list() ?: run {
                 // a missing binary is not "no AVDs" — the Windows smoke read that lie twice
-                call.respondText("corral: emulator binary not found — set CORRAL_EMULATOR (or place it beside the SDK adb)",
+                call.respondText("corral: emulator binary not found - set CORRAL_EMULATOR (or place it beside the SDK adb)",
                     status = HttpStatusCode.BadGateway); return@get }
             val running = env.devices()
             call.respond(list.map { avd ->
@@ -610,7 +644,7 @@ fun Application.corralModule(env: AppEnv) {
             })
         }
         post("/api/emulators/{avd}/start") {
-            if (call.rejectsForeignOrigin()) return@post
+            if (call.rejectsForeignOrigin(hosts)) return@post
             val e = env.emulators ?: run {
                 call.respondText("corral: emulators not configured", status = HttpStatusCode.ServiceUnavailable); return@post }
             val avd = call.emulatorAvd()
@@ -619,9 +653,9 @@ fun Application.corralModule(env: AppEnv) {
             when {
                 running.isNotEmpty() || e.isRunning(avd) -> call.respond(Started(alreadyRunning = true))
                 avds == null ->
-                    call.respondText("corral: emulator binary not usable — set CORRAL_EMULATOR", status = HttpStatusCode.BadGateway)
+                    call.respondText("corral: emulator binary not usable - set CORRAL_EMULATOR", status = HttpStatusCode.BadGateway)
                 avd !in avds ->
-                    call.respondText("corral: unknown avd $avd — known: ${avds.joinToString(", ")}", status = HttpStatusCode.NotFound)
+                    call.respondText("corral: unknown avd $avd - known: ${avds.joinToString(", ")}", status = HttpStatusCode.NotFound)
                 else -> try {
                     if (e.start(avd)) call.respond(HttpStatusCode.Accepted, Started())
                     else call.respond(Started(alreadyRunning = true))
@@ -631,7 +665,7 @@ fun Application.corralModule(env: AppEnv) {
             }
         }
         post("/api/emulators/{avd}/stop") {
-            if (call.rejectsForeignOrigin()) return@post
+            if (call.rejectsForeignOrigin(hosts)) return@post
             val e = env.emulators ?: run {
                 call.respondText("corral: emulators not configured", status = HttpStatusCode.ServiceUnavailable); return@post }
             val avd = call.emulatorAvd()
@@ -639,7 +673,7 @@ fun Application.corralModule(env: AppEnv) {
             val serials = trackedEmulatorSerials(env.devices(), e, avd)
             val held = serials.firstNotNullOfOrNull { env.leases.snapshot[it]?.owner }
             if (held != null && !force) {
-                call.respondText("corral: $avd is leased by $held — free it first, or POST {\"force\":true}",
+                call.respondText("corral: $avd is leased by $held - free it first, or POST {\"force\":true}",
                     status = HttpStatusCode.Conflict); return@post
             }
             val failures = mutableListOf<String>()
@@ -658,13 +692,13 @@ fun Application.corralModule(env: AppEnv) {
             call.respond(Stopped(serials, e.stopAvd(avd)))
         }
         delete("/api/leases/{serial}") {
-            if (call.rejectsForeignOrigin()) return@delete
+            if (call.rejectsForeignOrigin(hosts)) return@delete
             val req = call.receive<FreeRequest>()
             try { env.leases.free(call.parameters["serial"]!!, req.owner, req.force); call.respond(mapOf("freed" to true)) }
             catch (e: IllegalStateException) { call.respond(HttpStatusCode.Conflict, mapOf("error" to e.message)) }
         }
         post("/api/leases/{serial}/renew") {
-            if (call.rejectsForeignOrigin()) return@post
+            if (call.rejectsForeignOrigin(hosts)) return@post
             val req = call.receive<RenewRequest>()
             try { call.respond(env.leases.renew(call.parameters["serial"]!!, req.owner, req.ttlSeconds, req.pids)) }
             catch (e: IllegalStateException) { call.respond(HttpStatusCode.Conflict, mapOf("error" to e.message)) }

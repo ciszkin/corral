@@ -19,8 +19,19 @@ data class AvdStatus(val avd: String, val runningSerials: List<String>, val erro
 /** The daemon's last error line, or null when absent or blank. */
 val AvdStatus.lastError: String? get() = error?.takeIf { it.isNotBlank() }
 
-/** What the UI may do — v1 is the single-operator world; the future swaps the provider for /api/whoami. */
-data class Capabilities(val canForceFree: Boolean)
+/**
+ * What the UI may do — v1 is the single-operator world; the future swaps the provider for /api/whoami.
+ * Every mutating flag defaults to [canForceFree] so the original one-argument construction keeps its
+ * meaning; `daemonHost` is the daemon's own statement of authority and stays `null` until a daemon
+ * advertises one, which the role resolver reads as MONITOR (fail-closed).
+ */
+data class Capabilities(
+    val canForceFree: Boolean,
+    val canSaveConfig: Boolean = canForceFree,
+    val canControlEmulators: Boolean = canForceFree,
+    val canInstallUpdate: Boolean = canForceFree,
+    val daemonHost: Boolean? = null,
+)
 
 /**
  * The daemon's 403 on screenshots: this owner is not in CORRAL_SCREENSHOT_OBSERVERS. Everything else is
@@ -32,6 +43,14 @@ class ScreenshotDeniedException(val reason: String? = null, cause: Throwable? = 
 /** The daemon's 400 on a config PUT, carrying the per-key validation messages. */
 class ConfigApiException(val errors: List<String>, cause: Throwable? = null) :
     Exception(errors.joinToString("; "), cause)
+
+/**
+ * The daemon's 401/403 on a mutating route: the request was refused and nothing was written. This is
+ * a role signal, not a connectivity failure — the session must not be demoted because of it, and the
+ * screenshot policy denial keeps its own [ScreenshotDeniedException] type.
+ */
+class DaemonRefusedException(val status: Int, val reason: String?, cause: Throwable? = null) :
+    Exception("daemon refused the mutating request (HTTP $status)", cause)
 
 /** The daemon surface the UI consumes. Fake it in tests; `CorralClient` is the only real impl. */
 interface CorralApi {
@@ -52,5 +71,10 @@ interface CorralApi {
     /** One connection's frames; completes/throws on disconnect — reconnection is the store's job. */
     fun events(): Flow<String>
     fun capabilities(): Capabilities
+    /**
+     * Refresh the cached capability set from the daemon (`GET /api/whoami`). Default no-op so fakes
+     * that only care about capabilities() stay valid; the real client fails closed on any failure.
+     */
+    suspend fun refreshCapabilities() {}
     fun close() {}
 }

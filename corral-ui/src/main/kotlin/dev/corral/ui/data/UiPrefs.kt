@@ -11,6 +11,7 @@ import kotlinx.serialization.json.Json
 data class Prefs(
     val url: String = "http://127.0.0.1:8798",
     val owner: String = "corral-ui",
+    val adbSocket: String = "",
     val scrcpyPath: String = "",
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val windowX: Int = -1,
@@ -19,16 +20,16 @@ data class Prefs(
     val windowH: Int = 700,
 )
 
-class UiPrefs(
+open class UiPrefs(
     private val path: Path = Path.of(System.getProperty("user.home"), ".config", "corral", "ui.conf"),
 ) {
     private val json = Json { ignoreUnknownKeys = true; prettyPrint = true }
 
-    fun load(): Prefs = runCatching {
+    open fun load(): Prefs = runCatching {
         json.decodeFromString(Prefs.serializer(), Files.readString(path))
     }.getOrDefault(Prefs())
 
-    fun save(p: Prefs) {
+    open fun save(p: Prefs) {
         val dir = path.parent ?: Path.of(".")
         Files.createDirectories(dir)
         val tmp = Files.createTempFile(dir, "ui.conf", ".tmp")

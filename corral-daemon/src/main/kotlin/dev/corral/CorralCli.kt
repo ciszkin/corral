@@ -13,6 +13,8 @@ import java.io.File
 import java.io.IOException
 import java.lang.ProcessHandle
 import java.net.ConnectException
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.net.URI
 import java.net.URLEncoder
 import java.net.http.HttpClient
@@ -89,6 +91,59 @@ internal fun <T> retryWhileConnecting(
 internal fun unreachableDetail(e: IOException): String =
     e.message ?: if (isConnectionRefused(e)) "connection refused" else e.javaClass.simpleName
 
+/** A host/port pair parsed from `ADB_SERVER_SOCKET`. */
+internal data class AdbServerTarget(val host: String, val port: Int)
+
+/**
+ * Parse the socket a device host's adb talks to: `tcp:host:port`, with a bracketed IPv6 host kept
+ * intact (`tcp:[::1]:15037`), or a bare `host:port`. Null for anything that cannot name a server,
+ * so doctor can report the value rather than guess.
+ */
+internal fun parseAdbServerSocket(socket: String?): AdbServerTarget? {
+    val raw = socket?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val rest = raw.removePrefix("tcp:")
+    val rawHost = rest.substringBeforeLast(':', missingDelimiterValue = "")
+    val portText = rest.substringAfterLast(':', missingDelimiterValue = "")
+    val host = rawHost.removeSurrounding("[", "]").takeIf { it.isNotEmpty() } ?: return null
+    val port = portText.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+    return AdbServerTarget(host, port)
+}
+
+/**
+ * Ask an adb server for its version over the raw `host:version` request: the ADB wire protocol is a
+ * 4-hex-digit length, the request, then a status and a length-prefixed hex reply. This is a read-only
+ * request; unlike `adb kill-server` it never disturbs the tunnel or another client's connection.
+ */
+internal fun adbServerVersion(target: AdbServerTarget, timeoutMs: Int = 2_000): Int {
+    Socket().use { socket ->
+        socket.connect(InetSocketAddress(target.host, target.port), timeoutMs)
+        socket.soTimeout = timeoutMs
+        val request = "host:version"
+        val out = socket.getOutputStream()
+        out.write("%04x".format(request.length).toByteArray(StandardCharsets.US_ASCII))
+        out.write(request.toByteArray(StandardCharsets.US_ASCII))
+        out.flush()
+        val input = socket.getInputStream()
+        val status = input.readNBytes(4).decodeToString()
+        if (status != "OKAY") throw IOException("adb server answered '$status'")
+        val lengthText = input.readNBytes(4).decodeToString()
+        val length = lengthText.toIntOrNull(16) ?: throw IOException("unreadable length '$lengthText'")
+        val payload = input.readNBytes(length).decodeToString()
+        return payload.toIntOrNull(16) ?: throw IOException("unreadable version '$payload'")
+    }
+}
+
+/** The client version from `adb version` ("Android Debug Bridge version 1.0.41" -> 41), or null. */
+internal fun localAdbClientVersion(adbPath: String?): Int? {
+    if (adbPath == null) return null
+    return runCatching {
+        val p = ProcessBuilder(adbPath, "version").redirectErrorStream(true).start()
+        val out = p.inputStream.bufferedReader().readText()
+        p.waitFor()
+        Regex("""\b1\.0\.(\d+)""").find(out)?.groupValues?.get(1)?.toIntOrNull()
+    }.getOrNull()
+}
+
 /** `--repo` is an `owner/name` pair: exactly one slash, no whitespace. */
 internal fun validRepo(repo: String): Boolean {
     val parts = repo.split('/')
@@ -137,13 +192,23 @@ internal fun emptyPoolHint(devices: List<Device>?): String? =
     EMPTY_POOL_HINT.takeIf { devices != null && devices.isEmpty() }
 
 /**
- * The doctor's unreachable-daemon hint. POSIX hosts run the user unit; Windows has no systemd and
- * runs the per-user `CorralDaemon` Scheduled Task — a `systemctl` suggestion there is a dead end.
- * [windows] is injectable so both branches are testable on either host.
+ * The doctor's unreachable-daemon hint. A device host (a record file) has no daemon of its own to
+ * start: its daemon runs on the device host behind the tunnel. POSIX hosts run the user unit;
+ * Windows has no systemd and runs the per-user `CorralDaemon` Scheduled Task — a `systemctl`
+ * suggestion there is a dead end. [windows] and [deviceHost] are injectable so every branch is
+ * testable on any host.
  */
-internal fun daemonDownHint(windows: Boolean = isWindows): String =
-    if (windows) "is the CorralDaemon Scheduled Task running? schtasks /query /tn CorralDaemon"
-    else "is it running? systemctl --user status corral"
+internal fun daemonDownHint(
+    windows: Boolean = isWindows,
+    deviceHost: Boolean = false,
+    home: Path = Path.of(System.getProperty("user.home")),
+): String =
+    when {
+        deviceHost -> "the daemon runs on the daemon host, not this device host - check the tunnel/transport to it"
+        windows -> "is the CorralDaemon Scheduled Task running? schtasks /query /tn CorralDaemon; " +
+            "startup errors are in ${home.resolve(".corral").resolve("daemon.log")}"
+        else -> "is it running? systemctl --user status corral"
+    }
 
 /**
  * The one CLI line that says the pool is a simulation (I7). Printed on stderr for an inspection
@@ -154,6 +219,63 @@ internal fun demoCliLine(): String =
 
 /** `corral update` inside a demo: there is nothing to check and nothing to install (I5). */
 internal fun demoUpdateRefusal(): String = "demo mode: updates are not applicable"
+
+/**
+ * The device host's doctor line when no local SDK shim exists. It must not tell the operator to
+ * "fix CORRAL_ADB": that variable configures a daemon, and there is no daemon on this machine. The
+ * adb binary here reaches the devices through the recorded tunnel socket instead.
+ */
+internal fun deviceHostShimMissingLine(socket: String?): String {
+    val via = socket?.takeIf { it.isNotBlank() }?.let { " via ADB_SERVER_SOCKET=$it" }.orEmpty()
+    return "sdk adb shim: skipped - no local SDK platform-tools/adb; this device host reaches devices$via"
+}
+
+/**
+ * The device host's fatal doctor line when neither the environment nor the record names an adb
+ * server. The CLI and wrapper refuse adb in exactly this state, so doctor must FAIL in step.
+ */
+internal fun deviceHostSocketMissingLine(recordPath: String): String =
+    "adb server: FAIL - no ADB_SERVER_SOCKET (set it, or add ADB_SERVER_SOCKET=tcp:<host>:<port> to $recordPath)"
+
+/**
+ * Doctor's adb-server verdict for a device host. It is derived from the SAME [decide] the gate uses,
+ * so doctor FAILS exactly where the gate would refuse and never where the gate would derive, use or
+ * pass through (review 55: doctor used to fail a remote record with no socket, which the gate
+ * derives). [line] is printed when non-null, [fail] counts as a problem, and [probe] is the socket
+ * whose version the caller should ask for (null when there is nothing to probe).
+ */
+internal data class DoctorAdbVerdict(val line: String?, val fail: Boolean, val probe: String?)
+
+/**
+ * The one warning for a socket the gate cannot parse but still passes to adb verbatim. Both the
+ * client-mode `Use` branch and the probe fallback print this same sentence, so operator output does
+ * not depend on which path noticed it.
+ */
+internal fun unparseableSocketWarning(socket: String): String =
+    "adb server: warning - ADB_SERVER_SOCKET ($socket) is not a tcp:host:port socket; adb will try it verbatim"
+
+internal fun doctorAdbVerdict(
+    decision: AdbServerDecision,
+    socket: String?,
+    recordPath: String,
+): DoctorAdbVerdict = when (decision) {
+    is AdbServerDecision.Refuse -> DoctorAdbVerdict(
+        if (socket.isNullOrBlank()) deviceHostSocketMissingLine(recordPath)
+        else "adb server: FAIL - ${decision.message.removePrefix("corral: ")}",
+        fail = true, probe = null)
+    // The gate derives tcp:<host>:5037 and lets adb use it; doctor probes that same socket.
+    is AdbServerDecision.Derive ->
+        DoctorAdbVerdict("adb server: derived ${decision.target} from the record's CORRAL_URL",
+            fail = false, probe = decision.target)
+    // The gate passes the socket to adb verbatim (the tunnel case), so an unparseable one is a
+    // warning, never a FAIL: doctor may not be stricter than the gate.
+    is AdbServerDecision.Use ->
+        if (parseAdbServerSocket(decision.socket) == null)
+            DoctorAdbVerdict(unparseableSocketWarning(decision.socket), fail = false, probe = null)
+        else DoctorAdbVerdict(null, fail = false, probe = decision.socket)
+    AdbServerDecision.Passthrough ->
+        DoctorAdbVerdict(null, fail = false, probe = socket?.takeIf { it.isNotBlank() })
+}
 
 /** The doctor's one update line. Switches on the explicit state — never says "current" when unknown. */
 internal fun updateLine(info: UpdateInfo?): String = when (info?.state) {
@@ -296,9 +418,9 @@ private fun launchDetail(e: Throwable): String =
  * refused it, `null` = the resolver never ran (non-Windows), so we name neither.
  */
 internal fun launchFailure(program: String?, resolved: Boolean?, detail: String): String = when (resolved) {
-    false -> "corral: cannot find ${program} on PATH — is %USERPROFILE%\\bin on it? corral's shims live there"
+    false -> "corral: cannot find ${program} on PATH - is %USERPROFILE%\\bin on it? corral's shims live there"
     true -> "corral: found ${program} but could not start it ($detail)"
-    null -> "corral: could not start ${program} ($detail) — check it is installed and on PATH"
+    null -> "corral: could not start ${program} ($detail) - check it is installed and on PATH"
 }
 
 /**
@@ -339,6 +461,35 @@ internal fun stopChildTree(proc: Process, graceMillis: Long = 2000): Boolean {
 internal const val DEFAULT_LEASE_TTL_SECONDS = 1800L
 internal const val MIN_LEASE_TTL_SECONDS = 10L
 internal const val MAX_LEASE_TTL_SECONDS = 86_400L
+
+/**
+ * A `lease` child on a device host holds a short, renewable TTL: the CLI cannot free a lease when
+ * it is SIGKILLed, so the daemon's foreign-host rule (no PID visibility) would otherwise keep the
+ * device for the full 30-minute default. A 300 s hold renewed every minute bounds that to ~5 min
+ * while a live CLI never lets the lease lapse. Local host installs keep the requested TTL and their
+ * PID-liveness reclaim.
+ */
+internal const val REMOTE_HOLDING_TTL_SECONDS = 300L
+internal const val REMOTE_HOLDING_HEARTBEAT_MILLIS = 60_000L
+
+/** The TTL a `lease` child requests: shortened only for a device-host view of the daemon. */
+internal fun holdingTtlSeconds(configured: Long, deviceHost: Boolean): Long =
+    if (deviceHost) configured.coerceAtMost(REMOTE_HOLDING_TTL_SECONDS) else configured
+
+/** The child-holding beat: a minute on a device host, otherwise the TTL/3 rule. */
+internal fun holdingHeartbeatMillis(ttlSeconds: Long, deviceHost: Boolean): Long =
+    if (deviceHost) minOf(heartbeatMillis(ttlSeconds), REMOTE_HOLDING_HEARTBEAT_MILLIS)
+    else heartbeatMillis(ttlSeconds)
+
+/**
+ * The one-line notice when a device host shortens the requested child-hold TTL. Behaviour is
+ * unchanged — the hold is bounded so a SIGKILLed remote CLI frees its device in ~5 minutes — but the
+ * clamp is SAID once instead of being silent (review 55, minor 4).
+ */
+internal fun holdingTtlNotice(requested: Long, held: Long, beatMillis: Long): String? =
+    if (held < requested)
+        "corral: device-host hold clamped to ${held}s; renewed every ${beatMillis / 1000}s while the command runs"
+    else null
 
 private val warnedLeaseTtl = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 private fun warnLeaseTtl(message: String) {
@@ -381,12 +532,16 @@ internal fun heartbeatMillis(ttlSeconds: Long): Long = (ttlSeconds / 3).coerceAt
  * and clear its own flag (the CLI's HTTP renew swallows that), so the loop checks [stopped] and the
  * join is bounded. That keeps a daemon-outage beat from hanging the release or the shutdown hook.
  */
-internal class LeaseHeartbeat(ttlSeconds: Long, private val renew: () -> Unit) {
+internal class LeaseHeartbeat(
+    ttlSeconds: Long,
+    intervalMillis: Long = heartbeatMillis(ttlSeconds),
+    private val renew: () -> Unit,
+) {
     @Volatile private var stopped = false
 
     private val thread = Thread({
         while (!stopped) {
-            try { Thread.sleep(heartbeatMillis(ttlSeconds)) }
+            try { Thread.sleep(intervalMillis) }
             catch (_: InterruptedException) { return@Thread }
             if (stopped) return@Thread
             runCatching { renew() }
@@ -491,7 +646,7 @@ internal fun parseLeaseArgs(args: List<String>): LeaseCliArgs? {
  */
 internal fun busyLine(selector: Selector, body: String): String {
     val obj = runCatching { Json.parseToJsonElement(body).jsonObject }.getOrNull()
-        ?: return "corral: no free device matches $selector — corral status for holders"
+        ?: return "corral: no free device matches $selector - corral status for holders"
     val matching = runCatching { obj["matching"]!!.jsonPrimitive.content.toInt() }.getOrNull()
     val booting = runCatching { obj["booting"]!!.jsonPrimitive.content.toInt() }.getOrNull() ?: 0
     val holders = runCatching {
@@ -503,14 +658,127 @@ internal fun busyLine(selector: Selector, body: String): String {
     }.getOrNull().orEmpty()
     return when {
         matching == 0 -> "corral: no connected device matches $selector"
-        booting > 0 -> "corral: no free device matches $selector ($booting emulator(s) booting) — " +
+        booting > 0 -> "corral: no free device matches $selector ($booting emulator(s) booting) - " +
             "corral lease --timeout S --type emulator -- <cmd> queues until boot"
         else -> {
             val who = if (holders.isEmpty()) "" else ": $holders"
-            "corral: no free device matches $selector (${matching ?: "some"} connected, all leased$who) — " +
+            "corral: no free device matches $selector (${matching ?: "some"} connected, all leased$who) - " +
                 "corral lease --timeout S -- <cmd> queues and holds, corral status for holders"
         }
     }
+}
+
+/** The rule token the CLI presents, or null when this machine has no access file (legacy-local). */
+internal fun accessRuleToken(path: Path = AccessFile.defaultPath()): String? =
+    runCatching { AccessFile.load(path)?.ruleToken }.getOrNull()
+
+internal const val MISSING_ACCESS_TOKEN_MESSAGE =
+    "corral: no or wrong access token (~/.config/corral/access; copy the daemon host's CORRAL_RULE_TOKEN)"
+internal const val ROLE_FORBIDDEN_MESSAGE = "corral: this token's role may not do that"
+
+/**
+ * The CLI's one line for a daemon HTTP failure that is neither a success nor one of the review-59
+ * auth answers (401/403): name the status the daemon actually answered and its body. A 5xx means
+ * the daemon WAS reached — it must never read as "unreachable" or be turned into "no free device"
+ * (review 60).
+ */
+internal fun daemonHttpFailureLine(status: Int, body: String = ""): String =
+    "daemon answered HTTP $status: ${body.trim()}"
+
+/**
+ * A claim/lease non-200 answer: 409 is the pool's own busy/no-free-device answer, every other
+ * status is an HTTP failure (after the 401/403 mapping has had its chance).
+ */
+internal fun claimFailureLine(selector: Selector, status: Int, body: String): String =
+    if (status == 409) busyLine(selector, body) else daemonHttpFailureLine(status, body)
+
+/**
+ * The CLI's one mapping from an auth status to its explanation: 401 names the missing/wrong token
+ * and the access file to fix; 403 says the presented role may not do that. [passForbiddenBody]
+ * keeps the daemon's own 403 text for claim/lease/free, which name the denied capability. Null
+ * for every other status so ordinary endpoint errors keep their own handling.
+ */
+internal fun daemonAuthMessage(status: Int, body: String = "", passForbiddenBody: Boolean = false): String? =
+    when (status) {
+        401 -> MISSING_ACCESS_TOKEN_MESSAGE
+        403 -> if (passForbiddenBody) body.trim().ifEmpty { ROLE_FORBIDDEN_MESSAGE } else ROLE_FORBIDDEN_MESSAGE
+        else -> null
+    }
+
+/**
+ * Doctor's daemon line when the daemon answered 401/403: name the auth cause, never "unreachable",
+ * and keep the access-file hint — on a device host the file must hold the daemon host's rule token.
+ */
+internal fun doctorAuthFailureLine(status: Int, url: String, deviceHost: Boolean): String {
+    val cause = when (status) {
+        401 -> "no or wrong access token"
+        else -> "this token's role may not do that"
+    }
+    val hint = if (deviceHost) {
+        "~/.config/corral/access must contain the daemon host's CORRAL_RULE_TOKEN"
+    } else {
+        "check ~/.config/corral/access"
+    }
+    return "daemon: FAIL - $url answered HTTP $status ($cause; $hint)"
+}
+
+/** `Authorization` header spelling; null when there is no token to send. */
+internal fun bearerAuthorization(token: String?): String? = token?.let { "Bearer $it" }
+
+/**
+ * `corral access token mint [--role monitor|rule]`: create the access file when absent (both tokens,
+ * 0600) and fill only missing lines on an existing one; return the requested role's token. Minting
+ * over an existing credential never replaces it — that is [rotateAccess]'s job.
+ */
+internal fun mintAccess(
+    path: Path,
+    role: DaemonRole,
+    generate: () -> String = AccessFile::generate,
+): String {
+    if (AccessFile.load(path)?.ruleToken == null) AccessFile.upsert(path, DaemonRole.RULE, generate())
+    if (AccessFile.load(path)?.monitorToken == null) AccessFile.upsert(path, DaemonRole.MONITOR, generate())
+    val table = AccessFile.load(path)!!
+    return when (role) {
+        DaemonRole.RULE -> table.ruleToken!!
+        DaemonRole.MONITOR -> table.monitorToken!!
+    }
+}
+
+/**
+ * `corral access token rotate [--role monitor|rule]`: replace exactly one line with a fresh token
+ * and return it. The other role and every comment stay byte-for-byte; the daemon reloads on the
+ * next request and revokes everything bound to the old generation.
+ */
+internal fun rotateAccess(
+    path: Path,
+    role: DaemonRole,
+    generate: () -> String = AccessFile::generate,
+): String {
+    mintAccess(path, role, generate)
+    val value = generate()
+    AccessFile.upsert(path, role, value)
+    return value
+}
+
+/** `--role monitor|rule`, defaulting to the monitor token: the one a remote console needs. */
+internal fun accessRole(args: List<String>): DaemonRole? {
+    var role = DaemonRole.MONITOR
+    var i = 0
+    while (i < args.size) {
+        val arg = args[i]
+        val raw = when {
+            arg == "--role" -> args.getOrNull(i + 1) ?: return null
+            arg.startsWith("--role=") -> arg.substringAfter('=')
+            else -> return null
+        }
+        role = when (raw) {
+            "monitor" -> DaemonRole.MONITOR
+            "rule" -> DaemonRole.RULE
+            else -> return null
+        }
+        i += if (arg == "--role") 2 else 1
+    }
+    return role
 }
 
 /**
@@ -518,9 +786,29 @@ internal fun busyLine(selector: Selector, body: String): String {
  * claim: JVM exits right after printing -> no pid recorded -> TTL-bound lease (MVP `adb-lease claim` semantics).
  * lease: JVM outlives the child -> pid recorded -> instant crash recovery (MVP `withdev` semantics).
  */
-object CorralCli {
-    private val url = System.getenv("CORRAL_URL")?.takeIf { it.isNotBlank() }
-        ?: "http://127.0.0.1:8798"
+object CorralCli {    // A record file means this is a device host (client mode), not the host running the daemon.
+    private val homeDir = Path.of(System.getProperty("user.home"))
+    private val recordPath = homeDir.resolve(".config/corral/url")
+    private val recordPresent = runCatching { Files.isRegularFile(recordPath) }.getOrDefault(false)
+    // env > install record > local default (see resolveCorralTarget); the record is what a
+    // device-host install writes so a plain `corral` reaches the right daemon without the caller
+    // setting anything. Its ADB_SERVER_SOCKET line is honoured when the URL came from it, or when
+    // the environment names the same URL (the headless tunnel case).
+    private val target = resolveCorralTarget(System.getenv(), recordPath)
+    private val url = target.url
+    private val clientMode = target.clientMode
+    // A device host (a record file, or a directly remote URL) reaches a daemon whose PID table
+    // cannot see this machine; only a plain host install has a local daemon and full-TTL leases.
+    private val deviceHost = recordPresent || !isLoopbackHost(urlHost(url))
+
+    /** The environment's socket when set, else the record's line (when the record applies to the URL). */
+    private fun effectiveAdbSocket(): String? =
+        System.getenv("ADB_SERVER_SOCKET")?.takeIf { it.isNotBlank() } ?: target.recordSocket
+
+    private fun adbDecision(): AdbServerDecision =
+        decide(url, effectiveAdbSocket(), clientMode = clientMode,
+            recordPath = recordPath.toString(), recordUrl = target.recordUrl)
+
     // Resolved once per process so claim/free in one invocation use the same owner.
     private val owner: String by lazy { resolveOwner() }
     private val rules: GateRules by lazy { RulesFile.load() }
@@ -581,11 +869,13 @@ object CorralCli {
         env[key] = env[key]?.takeIf { it.isNotBlank() }?.let { "$dir${File.pathSeparator}$it" } ?: dir
     }
 
-    private fun execRealAdb(argv: List<String>): Nothing {
+    private fun execRealAdb(argv: List<String>, adbServer: AdbServerDecision): Nothing {
         val adb = findRealAdb() ?: run {
             System.err.println("corral: real adb not found; set CORRAL_ADB or CORRAL_REAL_ADB"); exitProcess(127) }
+        val pb = ProcessBuilder(commandArgv(listOf(adb) + argv))
+        applyTo(pb.environment(), adbServer)
         val code = try {
-            ProcessBuilder(commandArgv(listOf(adb) + argv)).inheritIO().start().waitFor()
+            pb.inheritIO().start().waitFor()
         } catch (e: IOException) {
             System.err.println("corral: failed to exec $adb (${e.message})"); exitProcess(127)
         }
@@ -631,6 +921,13 @@ object CorralCli {
 
     private val http = HttpClient.newHttpClient()
 
+    /** The rule token every daemon call presents; null in legacy-local mode (no access file). */
+    private val token: String? by lazy { accessRuleToken() }
+
+    /** Attach the bearer from the access file to one outgoing call (never to a non-daemon URL). */
+    private fun HttpRequest.Builder.corralAuth(): HttpRequest.Builder =
+        apply { bearerAuthorization(token)?.let { header("Authorization", it) } }
+
     /** The startup grace is spent on this process's first daemon call; later failures are real. */
     @Volatile private var startupGraceSpent = false
 
@@ -642,7 +939,7 @@ object CorralCli {
     private val demoDaemon: Boolean by lazy {
         runCatching {
             val r = http.send(HttpRequest.newBuilder(URI.create("$url/api/status"))
-                .timeout(Duration.ofSeconds(DAEMON_CALL_TIMEOUT_SECONDS)).GET().build(),
+                .corralAuth().timeout(Duration.ofSeconds(DAEMON_CALL_TIMEOUT_SECONDS)).GET().build(),
                 HttpResponse.BodyHandlers.ofString())
             if (r.statusCode() == 200) corralJson.decodeFromString<StatusResponse>(r.body()).demo else false
         }.getOrDefault(false)
@@ -666,7 +963,7 @@ object CorralCli {
      */
     private fun sendGet(path: String, timeoutSeconds: Long = DAEMON_CALL_TIMEOUT_SECONDS): HttpResponse<String> {
         val request = HttpRequest.newBuilder(URI.create("$url$path"))
-            .timeout(Duration.ofSeconds(timeoutSeconds)).GET().build()
+            .corralAuth().timeout(Duration.ofSeconds(timeoutSeconds)).GET().build()
         val send = { http.send(request, HttpResponse.BodyHandlers.ofString()) }
         if (startupGraceSpent) return send()
         startupGraceSpent = true
@@ -684,11 +981,18 @@ object CorralCli {
         val resp = http.send(
             HttpRequest.newBuilder(URI.create("$url/api/devices/${URLEncoder.encode(serial, StandardCharsets.UTF_8)}/screenshot" +
                 "?owner=${URLEncoder.encode(owner, StandardCharsets.UTF_8)}"))
-                .timeout(Duration.ofSeconds(SCREENSHOT_TIMEOUT_SECONDS)).GET().build(),
+                .corralAuth().timeout(Duration.ofSeconds(SCREENSHOT_TIMEOUT_SECONDS)).GET().build(),
             HttpResponse.BodyHandlers.ofByteArray())
         if (resp.statusCode() != 200) {
-            System.err.println(String(resp.body(), StandardCharsets.UTF_8)
-                .ifBlank { "corral: screenshot failed (HTTP ${resp.statusCode()})" })
+            val body = String(resp.body(), StandardCharsets.UTF_8)
+            // Review 59/60/61: the same mapping as every other CLI verb — 401 names the missing or
+            // wrong token, 403 keeps the daemon's denial text (the monitor screenshot policy), and
+            // any other HTTP failure says `daemon answered HTTP <code>: <body>`, never a bare
+            // "screenshot failed" that hides the status.
+            System.err.println(
+                daemonAuthMessage(resp.statusCode(), body, passForbiddenBody = true)
+                    ?: daemonHttpFailureLine(resp.statusCode(), body),
+            )
             exitProcess(1)
         }
         try {
@@ -706,13 +1010,14 @@ object CorralCli {
      * that is the whole point (row 52).
      */
     private fun send(method: String, path: String, body: String,
-                     timeoutSeconds: Long = DAEMON_CALL_TIMEOUT_SECONDS) = http.send(
+                     timeoutSeconds: Long = DAEMON_CALL_TIMEOUT_SECONDS,
+                     passForbiddenBody: Boolean = false) = http.send(
         HttpRequest.newBuilder(URI.create("$url$path"))
             .method(method, HttpRequest.BodyPublishers.ofString(body))
             .header("Content-Type", "application/json")
-            .timeout(Duration.ofSeconds(timeoutSeconds))
+            .corralAuth().timeout(Duration.ofSeconds(timeoutSeconds))
             .build(),
-        HttpResponse.BodyHandlers.ofString()).let(::ok).body()
+        HttpResponse.BodyHandlers.ofString()).let { ok(it, passForbiddenBody) }.body()
 
     /** The same call without the `>= 400` abort: the caller reads the status itself. */
     private fun trySend(method: String, path: String, body: String,
@@ -720,12 +1025,19 @@ object CorralCli {
         HttpRequest.newBuilder(URI.create("$url$path"))
             .method(method, HttpRequest.BodyPublishers.ofString(body))
             .header("Content-Type", "application/json")
-            .timeout(Duration.ofSeconds(timeoutSeconds))
+            .corralAuth().timeout(Duration.ofSeconds(timeoutSeconds))
             .build(),
         HttpResponse.BodyHandlers.ofString())
 
-    private fun ok(r: HttpResponse<String>) = r.also {
-        if (it.statusCode() >= 400) { System.err.println(it.body()); exitProcess(1) }
+    private fun ok(r: HttpResponse<String>, passForbiddenBody: Boolean = false) = r.also {
+        daemonAuthMessage(it.statusCode(), it.body(), passForbiddenBody)?.let { msg ->
+            System.err.println(msg)
+            exitProcess(1)
+        }
+        if (it.statusCode() >= 400) {
+            System.err.println(daemonHttpFailureLine(it.statusCode(), it.body()))
+            exitProcess(1)
+        }
     }
 
     /**
@@ -739,8 +1051,12 @@ object CorralCli {
             val r = http.send(HttpRequest.newBuilder(URI.create("$url/api/leases/$serial"))
                 .timeout(Duration.ofSeconds(EXIT_PATH_TIMEOUT_SECONDS))
                 .method("DELETE", HttpRequest.BodyPublishers.ofString(Json.encodeToString(FreeRequest(owner = owner))))
-                .header("Content-Type", "application/json").build(), HttpResponse.BodyHandlers.ofString())
-            if (r.statusCode() >= 400) System.err.println(r.body())
+                .header("Content-Type", "application/json").corralAuth().build(), HttpResponse.BodyHandlers.ofString())
+            if (r.statusCode() >= 400) {
+                val line = daemonAuthMessage(r.statusCode(), r.body(), passForbiddenBody = true)
+                    ?: daemonHttpFailureLine(r.statusCode(), r.body())
+                System.err.println(line)
+            }
         }
     }
 
@@ -752,36 +1068,48 @@ object CorralCli {
      * runs out (review 48 §3). Owner-scoped by the renew, bounded, and best-effort: an unreachable
      * daemon leaves the old pid/TTL machinery in charge and never changes what the command returns.
      */
-    private fun renewLease(serial: String, pids: List<Long>) {
+    private fun renewLease(serial: String, pids: List<Long>, ttlSeconds: Long = leaseTtlSeconds()) {
         runCatching {
             http.send(HttpRequest.newBuilder(URI.create("$url/api/leases/$serial/renew"))
                 .timeout(Duration.ofSeconds(EXIT_PATH_TIMEOUT_SECONDS))
                 .method("POST", HttpRequest.BodyPublishers.ofString(
-                    Json.encodeToString(RenewRequest(owner = owner, ttlSeconds = leaseTtlSeconds(), pids = pids))))
-                .header("Content-Type", "application/json").build(), HttpResponse.BodyHandlers.ofString())
+                    Json.encodeToString(RenewRequest(owner = owner, ttlSeconds = ttlSeconds, pids = pids))))
+                .header("Content-Type", "application/json").corralAuth().build(), HttpResponse.BodyHandlers.ofString())
         }
     }
 
     /** Claim one free device; retries on a raced busy (409 {"busy":...}), null when none free. */
-    private fun claimFree(owner: String, pid: Long, selector: Selector = Selector()): String? {
+    private fun claimFree(owner: String, pid: Long, selector: Selector = Selector(),
+                          ttlSeconds: Long = leaseTtlSeconds()): String? {
         repeat(5) {
             val r = trySend("POST", "/api/leases",
-                Json.encodeToString(ClaimRequest(selector = selector, owner = owner, pid = pid, ttlSeconds = leaseTtlSeconds())))
+                Json.encodeToString(ClaimRequest(selector = selector, owner = owner, pid = pid,
+                    ttlSeconds = ttlSeconds, hostId = HostIdentity.id)))
             if (r.statusCode() == 200)
                 return Json.parseToJsonElement(r.body()).jsonObject["serial"]!!.jsonPrimitive.content
+            daemonAuthMessage(r.statusCode(), r.body(), passForbiddenBody = true)?.let {
+                System.err.println(it); exitProcess(1)
+            }
+            if (r.statusCode() != 409) {
+                System.err.println(daemonHttpFailureLine(r.statusCode(), r.body())); exitProcess(1)
+            }
             if (r.body().contains("\"busy\"")) return@repeat // raced; try again
-            return null // 409 no-free-device (or other) -> stop
+            return null // 409 no-free-device -> stop
         }
         return null
     }
 
     /** Claim one device now; on 409 print a plain message (not the raw busy JSON) and exit 1. */
-    private fun claimOne(selector: Selector, pid: Long): String {
+    private fun claimOne(selector: Selector, pid: Long, ttlSeconds: Long = leaseTtlSeconds()): String {
         val r = trySend("POST", "/api/leases",
-            Json.encodeToString(ClaimRequest(selector = selector, owner = owner, pid = pid, ttlSeconds = leaseTtlSeconds())))
+            Json.encodeToString(ClaimRequest(selector = selector, owner = owner, pid = pid,
+                ttlSeconds = ttlSeconds, hostId = HostIdentity.id)))
         if (r.statusCode() == 200)
             return Json.parseToJsonElement(r.body()).jsonObject["serial"]!!.jsonPrimitive.content
-        System.err.println(busyLine(selector, r.body()))
+        daemonAuthMessage(r.statusCode(), r.body(), passForbiddenBody = true)?.let {
+            System.err.println(it); exitProcess(1)
+        }
+        System.err.println(claimFailureLine(selector, r.statusCode(), r.body()))
         exitProcess(1)
     }
 
@@ -811,11 +1139,12 @@ object CorralCli {
      * [runHolding]'s finally, and a killed CLI is covered by the pid/TTL machinery like a plain claim.
      */
     private fun awaitServed(sel: Selector, waitSeconds: Long, holderPid: Long,
-                            releaseOnExit: Boolean): String {
+                            releaseOnExit: Boolean, ttlSeconds: Long = leaseTtlSeconds()): String {
         // Own pid: killing this CLI frees the ticket at once (the daemon skips dead pids).
         val ticket = send("POST", "/api/leases",
             Json.encodeToString(ClaimRequest(selector = sel, owner = owner,
-                pid = ProcessHandle.current().pid(), ttlSeconds = leaseTtlSeconds(), waitSeconds = waitSeconds))).str("ticket")
+                pid = ProcessHandle.current().pid(), ttlSeconds = ttlSeconds, waitSeconds = waitSeconds,
+                hostId = HostIdentity.id)), passForbiddenBody = true).str("ticket")
         val served = AtomicReference<String?>(null)
         Runtime.getRuntime().addShutdownHook(Thread {
             runCatching {
@@ -826,6 +1155,7 @@ object CorralCli {
                     .method("DELETE", HttpRequest.BodyPublishers.ofString(
                         Json.encodeToString(TicketCancelRequest(owner = owner))))
                     .header("Content-Type", "application/json")
+                    .corralAuth()
                     .build(), HttpResponse.BodyHandlers.ofString())
             }
         })
@@ -835,32 +1165,45 @@ object CorralCli {
             when (r.statusCode()) {
                 200 -> { val serial = r.body().str("serial"); served.set(serial); return serial }
                 202 -> Thread.sleep(runCatching { r.body().str("retryAfterMs").toLong() }.getOrDefault(1000L))
-                else -> waitTimedOut(sel, waitSeconds)
+                else -> {
+                    daemonAuthMessage(r.statusCode(), r.body(), passForbiddenBody = true)?.let {
+                        System.err.println(it); exitProcess(1)
+                    }
+                    if (r.statusCode() == 410) waitTimedOut(sel, waitSeconds)
+                    System.err.println(daemonHttpFailureLine(r.statusCode(), r.body()))
+                    exitProcess(1)
+                }
             }
         }
     }
 
     /**
-     * Run [cmd] holding [serial]: `ANDROID_SERIAL` and `CORRAL_OWNER` exported, the configured adb's
-     * directory on PATH, and the lease returned however the command ends. This CLI process outlives
+     * Run [cmd] holding [serial]: `ANDROID_SERIAL` and `CORRAL_OWNER` exported, the derived adb server
+     * socket applied, the configured adb's directory on PATH, and the lease returned however the
+     * command ends. This CLI process outlives
      * the child, so the pid recorded on the lease keeps it held for exactly the command's lifetime —
      * and for a CLI that is SIGKILLed instead of signalled, the child's own pid is registered with
      * the daemon as soon as it starts (review 46 §2). A heartbeat renews the lease while the command
      * runs, so the TTL bounds only a CLI that stopped renewing (review 48 §3).
      */
-    private fun runHolding(serial: String, cmd: List<String>): Int {
+    private fun runHolding(serial: String, cmd: List<String>, adbServer: AdbServerDecision,
+                           ttlSeconds: Long = leaseTtlSeconds()): Int {
         var resolved: Boolean? = null
         val launchArgv = commandArgv(cmd, onResolved = { resolved = it })
         val pids = AtomicReference(listOf(ProcessHandle.current().pid()))
-        val heartbeat = LeaseHeartbeat(leaseTtlSeconds()) { renewLease(serial, pids.get()) }
+        val heartbeat = LeaseHeartbeat(ttlSeconds,
+            intervalMillis = holdingHeartbeatMillis(ttlSeconds, deviceHost)) {
+            renewLease(serial, pids.get(), ttlSeconds)
+        }
         return runLeased(cmd, resolved, {
             ProcessBuilder(launchArgv).apply {
                 environment()["ANDROID_SERIAL"] = serial
                 environment()["CORRAL_OWNER"] = owner
+                applyTo(environment(), adbServer)
             }.withAdbOnPath()
         }, onStart = { child ->
             pids.set(listOf(ProcessHandle.current().pid(), child.pid()))
-            renewLease(serial, pids.get())
+            renewLease(serial, pids.get(), ttlSeconds)
         }, heartbeat = heartbeat) {
             release(serial)
         }
@@ -868,6 +1211,10 @@ object CorralCli {
 
     @JvmStatic
     fun main(args: Array<String>) {
+        unusableEnvCorralUrl(System.getenv())?.let {
+            System.err.println("corral: CORRAL_URL ($it) is not a usable URL - fix the env or the record file")
+            exitProcess(1)
+        }
         try {
             run(args)
         } catch (e: IOException) {
@@ -910,9 +1257,10 @@ object CorralCli {
                 while (true) {
                     val closed = CountDownLatch(1)
                     try {
-                        http.newWebSocketBuilder()
+                        val ws = http.newWebSocketBuilder()
                             .connectTimeout(Duration.ofSeconds(EVENTS_CONNECT_TIMEOUT_SECONDS))
-                            .buildAsync(target, object : WebSocket.Listener {
+                        bearerAuthorization(token)?.let { ws.header("Authorization", it) }
+                        ws.buildAsync(target, object : WebSocket.Listener {
                             override fun onText(webSocket: WebSocket, data: CharSequence, last: Boolean) =
                                 CompletableFuture.completedFuture(webSocket).also { webSocket.request(1); println(data) }
                             override fun onError(webSocket: WebSocket, error: Throwable) { closed.countDown() }
@@ -929,18 +1277,35 @@ object CorralCli {
             "doctor" -> {
                 var problems = 0
                 labelIfDemo()
+                var poolStatus: Int? = null
+                var poolBody = ""
                 val pool: List<Device>? = try {
                     val r = sendGet("/api/devices")
+                    poolStatus = r.statusCode()
+                    poolBody = r.body()
                     if (r.statusCode() == 200) decodeDeviceList(r.body()) else null
                 } catch (_: Exception) { null }
+                val daemonLineStatus = poolStatus
                 if (pool != null) println("daemon: ok ($url, ${pool.size} device(s))")
-                else { println("daemon: FAIL - unreachable at $url (${daemonDownHint()})"); problems++ }
+                else if (daemonLineStatus == 401 || daemonLineStatus == 403) {
+                    println(doctorAuthFailureLine(daemonLineStatus!!, url, deviceHost = recordPresent))
+                    problems++
+                } else if (daemonLineStatus != null && daemonLineStatus != 200) {
+                    println("daemon: FAIL - $url: ${daemonHttpFailureLine(daemonLineStatus, poolBody)}")
+                    problems++
+                } else {
+                    println("daemon: FAIL - unreachable at $url (${daemonDownHint(deviceHost = recordPresent, home = homeDir)})")
+                    problems++
+                }
                 // an empty pool is not a failure, but silence reads as "nothing is plugged in"
                 emptyPoolHint(pool)?.let { println("devices: hint - $it") }
                 // a wedged emulator is stuck, not booting: name it and its remedy (Windows smoke H2).
                 // Read the daemon's own doctor layer, not the pool: a wedge before adb lists the AVD
                 // has no pool serial to flag, so /api/doctor is the only place that knows about it.
-                val doctor = runCatching { decodeDoctorResponse(get("/api/doctor")) }.getOrNull()
+                val doctor = runCatching {
+                    val r = sendGet("/api/doctor")
+                    if (r.statusCode() == 200) decodeDoctorResponse(r.body()) else null
+                }.getOrNull()
                 emulatorProblems(doctor).forEach {
                     println("emulators: FAIL - $it"); problems++
                 }
@@ -956,20 +1321,41 @@ object CorralCli {
                     return
                 }
 
+                // Inbound-firewall posture: local daemon host only, read-only and advisory (never a
+                // doctor failure). The local config record supplies CORRAL_BIND and CORRAL_PORT.
+                // A device host cannot inspect the daemon host's firewall from here.
+                if (deviceHost) {
+                    println("firewall: skipped - not the daemon host; $FIREWALL_LOCAL_ONLY")
+                } else {
+                    val postureConfig = runCatching { localFirewallConfig() }.getOrNull()
+                    if (postureConfig == null) {
+                        println("firewall: could not inspect - local daemon config unavailable; $FIREWALL_LOCAL_ONLY")
+                    } else {
+                        firewallPostureLines(postureConfig.bindHost, postureConfig.port).forEach(::println)
+                    }
+                }
+
                 // prefer the daemon's own configured adb (its unit env may differ from this shell's);
                 // the unit points CORRAL_ADB at the real binary (adb.real), shimPathOf maps it to the
                 // shim. No fallback chain here: a stale/moved SDK must FAIL, not silently pass this
                 // shell's tree — the daemon wouldn't be using that one.
-                val daemonAdb = runCatching {
-                    Json.parseToJsonElement(get("/api/status")).jsonObject["adb"]
+                // A device host (record file present) is the opposite case: the shim THIS shell sees
+                // is the one gradle/AGP will run, so doctor checks the local tree and the adb server
+                // at ADB_SERVER_SOCKET instead of the daemon host's configured binary.
+                val daemonAdb = if (recordPresent) null else runCatching {
+                    val r = sendGet("/api/status")
+                    if (r.statusCode() != 200) return@runCatching null
+                    Json.parseToJsonElement(r.body()).jsonObject["adb"]
                         ?.jsonPrimitive?.content?.takeIf { it.isNotBlank() && ('/' in it || '\\' in it) }
                 }.getOrNull()
                 val shellAdb = findSdkAdb()
-                val sdkAdb = daemonAdb?.let(::shimPathOf) ?: shellAdb
-                if (daemonAdb != null && sdkAdb != shellAdb)
+                val sdkAdb = if (recordPresent) shellAdb else daemonAdb?.let(::shimPathOf) ?: shellAdb
+                if (!recordPresent && daemonAdb != null && sdkAdb != shellAdb)
                     println("sdk adb shim: checking the daemon's adb ($sdkAdb), not this shell's")
-                val whose = if (daemonAdb != null) " (the daemon's configured adb)" else ""
+                val whose = if (!recordPresent && daemonAdb != null) " (the daemon's configured adb)" else ""
                 when {
+                    sdkAdb == null && recordPresent ->
+                        println(deviceHostShimMissingLine(effectiveAdbSocket()))
                     sdkAdb == null -> println("sdk adb shim: skipped (no SDK platform-tools/adb found; set ANDROID_HOME)")
                     else -> {
                         // one vocabulary with /api/doctor: the probe classifies unmanaged paths as
@@ -977,6 +1363,33 @@ object CorralCli {
                         val (status, detail) = SdkShim.probe(Path.of(sdkAdb))
                         println("sdk adb shim: $status - $detail$whose")
                         if (status == "fail") problems++
+                    }
+                }
+                if (recordPresent) {
+                    // Mirror the gate's own decision, not a separate rule: FAIL exactly where
+                    // decide() refuses, and probe whatever socket it would derive, use or pass
+                    // through. A remote record with no socket derives (the gate allows it), so it
+                    // is no longer a FAIL here.
+                    val socket = effectiveAdbSocket()
+                    val verdict = doctorAdbVerdict(adbDecision(), socket, recordPath.toString())
+                    verdict.line?.let(::println)
+                    if (verdict.fail) problems++
+                    val probe = verdict.probe
+                    val target = probe?.let(::parseAdbServerSocket)
+                    if (probe != null && target == null) {
+                        println(unparseableSocketWarning(probe))
+                    } else if (probe != null && target != null) {
+                        runCatching { adbServerVersion(target) }.fold(
+                            onSuccess = { version ->
+                                println("adb server: ok (${probe.removePrefix("tcp:")}, version $version)")
+                                val local = localAdbClientVersion(findRealAdb())
+                                if (local != null && local != version)
+                                    println("adb server: warning - server version $version differs from the local adb client $local; a mismatched client can kill the server")
+                            },
+                            onFailure = {
+                                println("adb server: FAIL - unreachable at $probe (${it.message ?: it.javaClass.simpleName})")
+                                problems++
+                            })
                     }
                 }
                 val rulesPath = RulesFile.defaultPath()
@@ -990,7 +1403,7 @@ object CorralCli {
                 // informational: an available update is not a failure, and an unknown must not read as current
                 val info = runCatching {
                     val r = http.send(HttpRequest.newBuilder(URI.create("$url/api/update"))
-                        .timeout(Duration.ofSeconds(UPDATE_CHECK_TIMEOUT_SECONDS)).GET().build(), HttpResponse.BodyHandlers.ofString())
+                        .corralAuth().timeout(Duration.ofSeconds(UPDATE_CHECK_TIMEOUT_SECONDS)).GET().build(), HttpResponse.BodyHandlers.ofString())
                     if (r.statusCode() == 200) corralJson.decodeFromString<UpdateInfo>(r.body()) else null
                 }.getOrNull()
                 println(updateLine(info))
@@ -1017,7 +1430,7 @@ object CorralCli {
                 if (!apply) { exitProcess(0) }
                 val tag = info?.latestVersion
                 if (info?.state != UpdateState.UPDATE_AVAILABLE || tag.isNullOrBlank()) {
-                    System.err.println("corral: no update available to install — refusing to download or change anything")
+                    System.err.println("corral: no update available to install - refusing to download or change anything")
                     exitProcess(1)
                 }
                 val applier = if (repo != null) UpdateApplier.forCli(tag, repo = repo) else UpdateApplier.forCli(tag)
@@ -1090,13 +1503,13 @@ object CorralCli {
                         // The release's own endpoint and body, so it gets the release's bound.
                         owned.forEach {
                             send("DELETE", "/api/leases/$it", Json.encodeToString(FreeRequest(owner = owner)),
-                                timeoutSeconds = EXIT_PATH_TIMEOUT_SECONDS)
+                                timeoutSeconds = EXIT_PATH_TIMEOUT_SECONDS, passForbiddenBody = true)
                         }
                         println("freed: ${owned.joinToString(", ")}")
                     }
                 } else {
                     send("DELETE", "/api/leases/$target", Json.encodeToString(FreeRequest(owner = owner)),
-                        timeoutSeconds = EXIT_PATH_TIMEOUT_SECONDS)
+                        timeoutSeconds = EXIT_PATH_TIMEOUT_SECONDS, passForbiddenBody = true)
                     println("freed $target")
                 }
             }
@@ -1118,11 +1531,25 @@ object CorralCli {
                 if (requested != null && requested > MAX_WAIT_S)
                     System.err.println("corral: --timeout $requested clamped to ${MAX_WAIT_S}s (max $MAX_WAIT_S)")
                 val queueSeconds = requested?.takeIf { it > 0 }?.coerceAtMost(MAX_WAIT_S)
+                // A child-holding lease uses the shorter renewable TTL on a device host (see
+                // holdingTtlSeconds); `claim`/`wait` without a child keep the configured TTL. The
+                // clamp is announced once, so a longer CORRAL_LEASE_TTL_SECONDS is not silently cut —
+                // but only after the gate decision, so a refusal stays the final, clean line.
+                val configuredTtl = leaseTtlSeconds()
+                val holdTtl = holdingTtlSeconds(configuredTtl, deviceHost)
+                val ttlNotice = holdingTtlNotice(configuredTtl, holdTtl,
+                    holdingHeartbeatMillis(holdTtl, deviceHost))
+                val adbServer = adbDecision()
+                if (adbServer is AdbServerDecision.Refuse) {
+                    System.err.println(adbServer.message)
+                    exitProcess(1)
+                }
+                ttlNotice?.let(::warnLeaseTtl)
                 when {
                     leaseArgs.all -> {
                         val claimed = mutableListOf<String>()
                         while (true) {
-                            val s = claimFree(owner, pid, selector = sel) ?: break
+                            val s = claimFree(owner, pid, selector = sel, ttlSeconds = holdTtl) ?: break
                             claimed += s
                         }
                         if (claimed.isEmpty()) { System.err.println("corral: no free device"); exitProcess(1) }
@@ -1134,31 +1561,40 @@ object CorralCli {
                         val rc = runLeased(argv, resolved, {
                             ProcessBuilder(launchArgv).apply {
                                 environment()["CORRAL_OWNER"] = owner
+                                applyTo(environment(), adbServer)
                             }.withAdbOnPath()
                         }, onStart = { child ->
                             pids.set(listOf(pid, child.pid()))
-                            claimed.forEach { renewLease(it, pids.get()) }
-                        }, heartbeat = LeaseHeartbeat(leaseTtlSeconds()) {
-                            claimed.forEach { renewLease(it, pids.get()) }
-                        }) { claimed.forEach { release(it) } }
+                            claimed.forEach { renewLease(it, pids.get(), holdTtl) }
+                        }, heartbeat = LeaseHeartbeat(holdTtl,
+                            intervalMillis = holdingHeartbeatMillis(holdTtl, deviceHost)) {
+                            claimed.forEach { renewLease(it, pids.get(), holdTtl) }
+                        }) {
+                            claimed.forEach { release(it) }
+                        }
                         exitProcess(rc)
                     }
                     // Row 35: wait in the FIFO queue, then run HOLDING the served device. The lease is
                     // accepted under this CLI's live pid and released only when the command exits, so
                     // the next ticket cannot take it while the command runs (the `wait` inversion).
                     queueSeconds != null -> {
-                        val serial = awaitServed(sel, queueSeconds, pid, releaseOnExit = false)
-                        exitProcess(runHolding(serial, cmd))
+                        val serial = awaitServed(sel, queueSeconds, pid, releaseOnExit = false,
+                            ttlSeconds = holdTtl)
+                        exitProcess(runHolding(serial, cmd, adbServer, ttlSeconds = holdTtl))
                     }
                     else -> {
                         val r = trySend("POST", "/api/leases",
-                            Json.encodeToString(ClaimRequest(selector = sel, owner = owner, pid = pid, ttlSeconds = leaseTtlSeconds())))
+                            Json.encodeToString(ClaimRequest(selector = sel, owner = owner, pid = pid,
+                                ttlSeconds = holdTtl, hostId = HostIdentity.id)))
                         if (r.statusCode() != 200) {
-                            System.err.println(busyLine(sel, r.body()))
+                            daemonAuthMessage(r.statusCode(), r.body(), passForbiddenBody = true)?.let {
+                                System.err.println(it); exitProcess(1)
+                            }
+                            System.err.println(claimFailureLine(sel, r.statusCode(), r.body()))
                             exitProcess(1)
                         }
                         val serial = Json.parseToJsonElement(r.body()).jsonObject["serial"]!!.jsonPrimitive.content
-                        exitProcess(runHolding(serial, cmd))
+                        exitProcess(runHolding(serial, cmd, adbServer, ttlSeconds = holdTtl))
                     }
                 }
             }
@@ -1181,7 +1617,12 @@ object CorralCli {
             }
             "gate" -> {
                 if (rules.readonly.isEmpty() || rules.valueFlags.isEmpty()) {
-                    System.err.println("corral: gate rules missing or incomplete at ${RulesFile.defaultPath()} — failing closed. Re-run install.sh or start the daemon to self-heal.")
+                    System.err.println("corral: gate rules missing or incomplete at ${RulesFile.defaultPath()} - failing closed. Re-run install.sh or start the daemon to self-heal.")
+                    exitProcess(1)
+                }
+                val adbServer = adbDecision()
+                if (adbServer is AdbServerDecision.Refuse) {
+                    System.err.println(adbServer.message)
                     exitProcess(1)
                 }
                 var gateOwner = owner
@@ -1201,7 +1642,7 @@ object CorralCli {
                         }
                     }
                 }
-                execRealAdb(rest)
+                execRealAdb(rest, adbServer)
             }
             "queue" -> { labelIfDemo(); println(get("/api/queue")) }
             "avd" -> {
@@ -1232,6 +1673,19 @@ object CorralCli {
                     else -> usage(2)
                 }
             }
+            "access" -> {
+                if (args.getOrNull(1) != "token") usage(2)
+                val op = args.getOrNull(2) ?: usage(2)
+                val role = accessRole(args.drop(3)) ?: usage(2)
+                val path = AccessFile.defaultPath()
+                val value = when (op) {
+                    "mint" -> mintAccess(path, role)
+                    "rotate" -> rotateAccess(path, role)
+                    else -> usage(2)
+                }
+                println(value)
+            }
+            "install" -> exitProcess(runInstallCommand(args.drop(1)))
             "help" -> usage(0)
             else -> usage(2)
         }
@@ -1263,8 +1717,13 @@ object CorralCli {
             "|gate [--owner o] -- <adb args>" +
             "|screenshot <serial> [--out F]|events" +
             "|avd [list|start A|stop A [--force]]" +
+            "|access token mint|rotate [--role monitor|rule]" +
+            "|install [--home DIR] (interactive: profile agent|monitor|both)" +
             "|demo [--port P] [--speed X] [--loop] [--no-script] [--keep] [--plain] [--home DIR] | --clean" +
-            "\n  selector: --serial S --model M --os V(min) --type usb|wifi|emulator --avd A")
+            "\n  selector: --serial S --model M --os V(min) --type usb|wifi|emulator --avd A" +
+            "\n  note: a device host's `lease` child holds a ${REMOTE_HOLDING_TTL_SECONDS}s TTL renewed" +
+            " every ${REMOTE_HOLDING_HEARTBEAT_MILLIS / 1000}s; a SIGKILLed remote CLI lets it run to that TTL." +
+            " A host install keeps CORRAL_LEASE_TTL_SECONDS (default 1800s).")
         exitProcess(code)
     }
 }

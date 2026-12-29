@@ -15,39 +15,6 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class EmulatorsTest {
-    private fun executable(p: Path): Path =
-        p.also { Files.writeString(it, "#!/usr/bin/env bash\nexit 0\n") }.also { it.toFile().setExecutable(true) }
-
-    private fun fakeEmulator(dir: Path, marker: Path): Path =
-        dir.resolve("emulator").also {
-            Files.writeString(it, """
-                #!/usr/bin/env bash
-                case "${'$'}1" in
-                  -list-avds) printf 'Pixel6AVD\nSmallAVD\n' ;;
-                  -avd) echo "${'$'}${'$'}" > '$marker'; exec sleep 300 ;;
-                  *) exit 0 ;;
-                esac
-            """.trimIndent())
-            it.toFile().setExecutable(true)
-        }
-
-    private fun scriptEmulator(dir: Path, body: String): Path =
-        dir.resolve("emulator").also {
-            Files.writeString(it, "#!/usr/bin/env bash\n$body\n")
-            it.toFile().setExecutable(true)
-        }
-
-    private fun fakeAdb(dir: Path, log: Path): Path =
-        dir.resolve("fake-adb").also {
-            Files.writeString(it, """
-                #!/usr/bin/env bash
-                echo "${'$'}*" >> '$log'
-                [ "${'$'}2" = badserial ] && { echo 'no emu' >&2; exit 3; }
-                exit 0
-            """.trimIndent())
-            it.toFile().setExecutable(true)
-        }
-
     private class FakeLauncher : EmulatorLauncher {
         val starts = mutableListOf<String>()
         val stopped = mutableListOf<String>()
@@ -77,14 +44,96 @@ class EmulatorsTest {
     }
 
     private fun pidFrom(file: Path): Long {
-        assertTrue(waitUntil(2_000) { Files.exists(file) && Files.readString(file).trim().toLongOrNull() != null },
+        assertTrue(waitUntil(10_000) { Files.exists(file) && Files.readString(file).trim().toLongOrNull() != null },
             "fake emulator never recorded its pid")
         return Files.readString(file).trim().toLong()
     }
 
+    private fun noopEmulator(): String =
+        TestBinaries.emulator(avd = TestBinaries.AvdBehavior.EXIT_NOW_0).toString()
+
+    @Test fun `win emulators stop routes the logical argv through the seam and wraps a bat via cmd`() {
+        var logical: List<String>? = null
+        var wrapped: List<String>? = null
+        val adb = "C:\\bin\\fake-adb.bat"
+        val seam: (List<String>) -> List<String> = { argv ->
+            logical = argv
+            wrapped = commandArgv(argv, windows = true, resolve = { "C:\\Users\\me\\bin\\fake-adb.bat" })
+            listOf("corral-row113-no-such-adb")
+        }
+        assertFailsWith<EmulatorException> {
+            Emulators(adb, { null }, argvFor = seam).stop("emulator-5554")
+        }
+        assertEquals(listOf(adb, "-s", "emulator-5554", "emu", "kill"), logical)
+        assertEquals(
+            listOf("cmd.exe", "/c", "\"\"C:\\Users\\me\\bin\\fake-adb.bat\" -s emulator-5554 emu kill\""),
+            wrapped)
+    }
+
+    @Test fun `win emulators list routes the logical argv through the seam and wraps a bat via cmd`() {
+        var logical: List<String>? = null
+        var wrapped: List<String>? = null
+        val emu = "C:\\sdk\\emulator\\emulator.bat"
+        val seam: (List<String>) -> List<String> = { argv ->
+            logical = argv
+            wrapped = commandArgv(argv, windows = true, resolve = { "C:\\sdk\\emulator\\emulator.bat" })
+            listOf("corral-row113-no-such-emulator")
+        }
+        assertNull(Emulators("adb", { emu }, argvFor = seam).list())
+        assertEquals(listOf(emu, "-list-avds"), logical)
+        assertEquals(
+            listOf("cmd.exe", "/c", "\"\"C:\\sdk\\emulator\\emulator.bat\" -list-avds\""),
+            wrapped)
+    }
+
+    @Test fun `win default launcher routes emulator argv through the seam and wraps a bat via cmd`() {
+        val dir = createTempDirectory("emu")
+        var logical: List<String>? = null
+        var wrapped: List<String>? = null
+        val emu = "C:\\sdk\\emulator\\emulator.bat"
+        val realAdb = "C:\\sdk\\platform-tools\\adb.exe"
+        val seam: (List<String>) -> List<String> = { argv ->
+            logical = argv
+            wrapped = commandArgv(argv, windows = true, resolve = { "C:\\Program Files\\sdk\\emulator\\emulator.bat" })
+            listOf("corral-row113-no-such-emulator")
+        }
+        assertFailsWith<EmulatorException> {
+            DefaultLauncher(realAdb, seam).start(emu, "Pixel6AVD", dir.resolve("out.log"))
+        }
+        assertEquals(listOf(emu, "-avd", "Pixel6AVD", "-adb-path", realAdb), logical)
+        assertEquals(
+            listOf("cmd.exe", "/c",
+                "\"\"C:\\Program Files\\sdk\\emulator\\emulator.bat\" -avd Pixel6AVD -adb-path C:\\sdk\\platform-tools\\adb.exe\""),
+            wrapped)
+    }
+
+    @Test fun `win emulators start forwards its argvFor seam into the implicit default launcher`() {
+        val dir = createTempDirectory("emu")
+        val home = createTempDirectory("home")
+        var logical: List<String>? = null
+        var wrapped: List<String>? = null
+        val emu = "C:\\sdk\\emulator\\emulator.bat"
+        val realAdb = "C:\\sdk\\platform-tools\\adb.exe"
+        val seam: (List<String>) -> List<String> = { argv ->
+            logical = argv
+            wrapped = commandArgv(argv, windows = true, resolve = { "C:\\sdk\\emulator\\emulator.bat" })
+            listOf("corral-row113-no-such-emulator")
+        }
+        withUserHome(home) {
+            assertFailsWith<EmulatorException> {
+                Emulators(realAdb, { emu }, argvFor = seam).start("Pixel6AVD")
+            }
+        }
+        assertEquals(listOf(emu, "-avd", "Pixel6AVD", "-adb-path", realAdb), logical)
+        assertEquals(
+            listOf("cmd.exe", "/c",
+                "\"\"C:\\sdk\\emulator\\emulator.bat\" -avd Pixel6AVD -adb-path C:\\sdk\\platform-tools\\adb.exe\""),
+            wrapped)
+    }
+
     @Test fun listsAvds() {
         val dir = createTempDirectory("emu")
-        val emu = fakeEmulator(dir, dir.resolve("started"))
+        val emu = TestBinaries.emulator(dir)
         assertEquals(listOf("Pixel6AVD", "SmallAVD"), Emulators("adb", { emu.toString() }).list())
     }
 
@@ -94,36 +143,36 @@ class EmulatorsTest {
 
     @Test fun listsEmptyWhenTheBinaryRunsAndHasNoAvds() {
         val dir = createTempDirectory("emu")
-        val emu = scriptEmulator(dir, "exit 0")
+        val emu = TestBinaries.emulator(dir, listAvds = "")
         assertEquals(emptyList(), Emulators("adb", { emu.toString() }).list())
     }
 
     @Test fun listIsNullWhenTheBinaryFails() {
         val dir = createTempDirectory("emu")
-        val emu = scriptEmulator(dir, "exit 3")
+        val emu = TestBinaries.emulator(dir, listExit = 3)
         assertNull(Emulators("adb", { emu.toString() }).list())
     }
 
     @Test fun listIsNullWhenTheBinaryTimesOut() {
         val dir = createTempDirectory("emu")
-        val emu = scriptEmulator(dir, "sleep 3")
+        val emu = TestBinaries.emulator(dir, listPause = true)
         assertNull(Emulators("adb", { emu.toString() }).list())
     }
 
     @Test fun startSpawnsAndLogs() {
         val dir = createTempDirectory("emu")
         val marker = dir.resolve("started")
-        val emu = fakeEmulator(dir, marker)
+        val emu = TestBinaries.emulator(dir, avd = TestBinaries.AvdBehavior.STAY_ALIVE, marker = marker)
         val home = createTempDirectory("home")
-        val emulators = Emulators("adb", { emu.toString() }, DefaultLauncher())
+        val launcher = DefaultLauncher()
+        val emulators = Emulators("adb", { emu.toString() }, launcher)
         withUserHome(home) { emulators.start("Pixel6AVD") }
         try {
             assertTrue(waitUntil(2_000) { Files.exists(marker) }, "fake emulator never started")
             assertTrue(emulators.isRunning("Pixel6AVD"))
             assertTrue(Files.exists(home.resolve(".corral/emulator-Pixel6AVD.log")))
         } finally {
-            if (Files.exists(marker)) Files.readString(marker).trim().toLongOrNull()
-                ?.let { pid -> ProcessHandle.of(pid).ifPresent { it.destroyForcibly() } }
+            launcher.destroyAll()
         }
     }
 
@@ -151,7 +200,7 @@ class EmulatorsTest {
 
     @Test fun startThrowsWithTheLogTailWhenTheEmulatorDiesImmediately() {
         val dir = createTempDirectory("emu")
-        val emu = scriptEmulator(dir, "echo 'x86_64 emulation requires hardware acceleration' >&2; exit 1")
+        val emu = TestBinaries.emulator(dir, avd = TestBinaries.AvdBehavior.DIE_IMMEDIATELY_1)
         val e = assertFailsWith<EmulatorException> {
             withUserHome(createTempDirectory("home")) {
                 Emulators("adb", { emu.toString() }, DefaultLauncher()).start("Pixel6AVD")
@@ -163,7 +212,7 @@ class EmulatorsTest {
 
     @Test fun defaultLauncherReapsAnExitedProcess() {
         val dir = createTempDirectory("emu")
-        val emu = scriptEmulator(dir, "exec sleep 1")
+        val emu = TestBinaries.emulator(dir, avd = TestBinaries.AvdBehavior.EXIT_AFTER_1S)
         val launcher = DefaultLauncher()
         launcher.start(emu.toString(), "Pixel6AVD", dir.resolve("out.log"))
         assertTrue(launcher.isRunning("Pixel6AVD"))
@@ -172,7 +221,7 @@ class EmulatorsTest {
 
     @Test fun isRunningDelegatesToTheInjectedLauncher() {
         val fake = FakeLauncher()
-        val emulators = Emulators("adb", { "/bin/true" }, fake)
+        val emulators = Emulators("adb", { noopEmulator() }, fake)
         assertFalse(emulators.isRunning("Pixel6AVD"))
         withUserHome(createTempDirectory("home")) { emulators.start("Pixel6AVD") }
         assertEquals(listOf("Pixel6AVD"), fake.starts)
@@ -190,7 +239,7 @@ class EmulatorsTest {
             override fun lastExit(avd: String): Int? = null
         }
         withUserHome(createTempDirectory("home")) {
-            val emulators = Emulators("adb", { "/bin/true" }, launcher, { t })
+            val emulators = Emulators("adb", { noopEmulator() }, launcher, { t })
             emulators.start("Pixel6AVD")
             t += MAX_WAIT_S * 1000
             assertEquals(mapOf("Pixel6AVD" to MAX_WAIT_S), emulators.launchedPastBootDeadline())
@@ -216,7 +265,7 @@ class EmulatorsTest {
             override fun stop(avd: String): String? = null
             override fun lastExit(avd: String): Int? = null
         }
-        val emulators = Emulators("adb", { "/bin/true" }, launcher)
+        val emulators = Emulators("adb", { noopEmulator() }, launcher)
         val spawned = AtomicInteger()
         withUserHome(createTempDirectory("home")) {
             val barrier = CyclicBarrier(8)
@@ -235,7 +284,7 @@ class EmulatorsTest {
             override fun lastExit(avd: String): Int? = null
         }
         assertFalse(withUserHome(createTempDirectory("home")) {
-            Emulators("adb", { "/bin/true" }, launcher).start("Pixel6AVD")
+            Emulators("adb", { noopEmulator() }, launcher).start("Pixel6AVD")
         })
     }
 
@@ -305,7 +354,7 @@ class EmulatorsTest {
     @Test fun startTruncatesAPreviousLogAndExitSidecar() {
         val dir = createTempDirectory("emu")
         val marker = dir.resolve("started")
-        val emu = fakeEmulator(dir, marker)
+        val emu = TestBinaries.emulator(dir, avd = TestBinaries.AvdBehavior.STAY_ALIVE, marker = marker)
         val home = createTempDirectory("home")
         val log = home.resolve(".corral/emulator-Pixel6AVD.log")
         Files.createDirectories(log.parent)
@@ -314,7 +363,8 @@ class EmulatorsTest {
         Files.writeString(rotated, "older failure line\n")
         val exit = home.resolve(".corral/emulator-Pixel6AVD.log.exit")
         Files.writeString(exit, "7\n")
-        val emulators = Emulators("adb", { emu.toString() }, DefaultLauncher())
+        val launcher = DefaultLauncher()
+        val emulators = Emulators("adb", { emu.toString() }, launcher)
         withUserHome(home) { emulators.start("Pixel6AVD") }
         try {
             assertTrue(waitUntil(2_000) { Files.exists(marker) }, "fake emulator never started")
@@ -322,8 +372,7 @@ class EmulatorsTest {
             assertFalse(Files.exists(rotated))
             assertFalse(Files.exists(exit))
         } finally {
-            if (Files.exists(marker)) Files.readString(marker).trim().toLongOrNull()
-                ?.let { pid -> ProcessHandle.of(pid).ifPresent { it.destroyForcibly() } }
+            launcher.destroyAll()
         }
     }
 
@@ -343,7 +392,7 @@ class EmulatorsTest {
             override fun lastExit(avd: String): Int? = null
         }
         withUserHome(home) {
-            assertTrue(Emulators("adb", { "/bin/true" }, launcher).start("Pixel6AVD"))
+            assertTrue(Emulators("adb", { noopEmulator() }, launcher).start("Pixel6AVD"))
         }
         assertNull(contentAtStart)
     }
@@ -368,7 +417,7 @@ class EmulatorsTest {
             override fun clearExit(avd: String) { cleared = true }
         }
         withUserHome(home) {
-            assertTrue(Emulators("adb", { "/bin/true" }, launcher).start("Pixel6AVD"))
+            assertTrue(Emulators("adb", { noopEmulator() }, launcher).start("Pixel6AVD"))
         }
         assertFalse(sawLog)
         assertFalse(sawRotated)
@@ -377,7 +426,7 @@ class EmulatorsTest {
 
     @Test fun defaultLauncherRecordsACleanExitInTheSidecar() {
         val dir = createTempDirectory("emu")
-        val emu = scriptEmulator(dir, "exit 0")
+        val emu = TestBinaries.emulator(dir, avd = TestBinaries.AvdBehavior.EXIT_NOW_0)
         val log = dir.resolve("out.log")
         val launcher = DefaultLauncher()
         runCatching { launcher.start(emu.toString(), "Pixel6AVD", log) }
@@ -398,14 +447,16 @@ class EmulatorsTest {
     }
 
     @Test fun systemdRunForwardsOnlyAndroidEnvironment() {
-        val cmd = systemdRunCommand("/sdk/emulator", "Pixel6AVD", Path.of("/tmp/emu.log"),
+        val log = Path.of("/tmp/emu.log")
+        val cmd = systemdRunCommand("/sdk/emulator", "Pixel6AVD", log,
             mapOf("ANDROID_AVD_HOME" to "/x", "ANDROID_SDK_ROOT" to "/s", "OTHER" to "1", "PATH" to "/p"))
         assertTrue("--setenv=ANDROID_AVD_HOME=/x" in cmd, cmd.toString())
         assertTrue("--setenv=ANDROID_SDK_ROOT=/s" in cmd, cmd.toString())
         assertFalse(cmd.any { it.contains("OTHER") }, cmd.toString())
         assertFalse(cmd.any { it.contains("PATH") }, cmd.toString())
-        assertTrue(cmd.any { it == "--property=StandardOutput=file:/tmp/emu.log" }, cmd.toString())
-        assertTrue(cmd.any { it == "--property=StandardError=file:/tmp/emu.log" }, cmd.toString())
+        val rendered = log.toString()
+        assertTrue(cmd.any { it == "--property=StandardOutput=file:$rendered" }, cmd.toString())
+        assertTrue(cmd.any { it == "--property=StandardError=file:$rendered" }, cmd.toString())
         assertFalse(cmd.any { it == "--collect" }, cmd.toString())
         assertFalse(cmd.any { it.contains("ExecStopPost") }, cmd.toString())
         assertEquals(listOf("/sdk/emulator", "-avd", "Pixel6AVD"), cmd.takeLast(3))
@@ -420,7 +471,7 @@ class EmulatorsTest {
     @Test fun defaultLauncherTellsTheEmulatorWhichAdbToUse() {
         val dir = createTempDirectory("emu")
         val argvFile = dir.resolve("argv")
-        val emu = scriptEmulator(dir, "printf '%s\\n' \"${'$'}@\" > '$argvFile'\nexec sleep 300")
+        val emu = TestBinaries.emulator(dir, avd = TestBinaries.AvdBehavior.STAY_ALIVE, argvFile = argvFile)
         val realAdb = "/home/u/Android/Sdk/platform-tools/adb.real"
         val launcher = DefaultLauncher(realAdb)
         try {
@@ -437,7 +488,7 @@ class EmulatorsTest {
     @Test fun daemonStartForwardsTheResolvedAdbNotTheWrapper() {
         val dir = createTempDirectory("emu")
         val argvFile = dir.resolve("argv")
-        val emu = scriptEmulator(dir, "printf '%s\\n' \"${'$'}@\" > '$argvFile'\nexec sleep 300")
+        val emu = TestBinaries.emulator(dir, avd = TestBinaries.AvdBehavior.STAY_ALIVE, argvFile = argvFile)
         val home = createTempDirectory("home")
         val realAdb = "/home/u/Android/Sdk/platform-tools/adb.real"
         val wrapper = "/home/u/bin/adb"
@@ -592,7 +643,7 @@ class EmulatorsTest {
     @Test fun defaultLauncherDestroyAllEndsATrackedChild() {
         val dir = createTempDirectory("emu")
         val pidFile = dir.resolve("pid")
-        val emu = scriptEmulator(dir, "echo \$\$ > '$pidFile'; exec sleep 300")
+        val emu = TestBinaries.emulator(dir, avd = TestBinaries.AvdBehavior.STAY_ALIVE, pidFile = pidFile)
         val launcher = DefaultLauncher()
         launcher.start(emu.toString(), "Pixel6AVD", dir.resolve("out.log"))
         assertTrue(launcher.isRunning("Pixel6AVD"))
@@ -649,7 +700,7 @@ class EmulatorsTest {
 
     @Test fun defaultLauncherStopEndsTheTrackedProcess() {
         val dir = createTempDirectory("emu")
-        val emu = scriptEmulator(dir, "exec sleep 300")
+        val emu = TestBinaries.emulator(dir, avd = TestBinaries.AvdBehavior.STAY_ALIVE)
         val launcher = DefaultLauncher()
         launcher.start(emu.toString(), "Pixel6AVD", dir.resolve("out.log"))
         assertTrue(launcher.isRunning("Pixel6AVD"))
@@ -659,13 +710,13 @@ class EmulatorsTest {
 
     @Test fun stopAvdDelegatesToTheLauncher() {
         val fake = FakeLauncher()
-        assertEquals("unit Pixel6AVD", Emulators("adb", { "/bin/true" }, fake).stopAvd("Pixel6AVD"))
+        assertEquals("unit Pixel6AVD", Emulators("adb", { noopEmulator() }, fake).stopAvd("Pixel6AVD"))
         assertEquals(listOf("Pixel6AVD"), fake.stopped)
     }
 
     @Test fun defaultLauncherStopReportsThePidItDestroyed() {
         val dir = createTempDirectory("emu")
-        val emu = scriptEmulator(dir, "exec sleep 300")
+        val emu = TestBinaries.emulator(dir, avd = TestBinaries.AvdBehavior.STAY_ALIVE)
         val launcher = DefaultLauncher()
         launcher.start(emu.toString(), "Pixel6AVD", dir.resolve("out.log"))
         val terminated = launcher.stop("Pixel6AVD")
@@ -685,7 +736,7 @@ class EmulatorsTest {
     @Test fun stopRunsEmuKill() {
         val dir = createTempDirectory("emu")
         val log = dir.resolve("invocations")
-        Emulators(fakeAdb(dir, log).toString(), { null }).stop("emulator-5554")
+        Emulators(TestBinaries.loggingAdb(dir, log).toString(), { null }).stop("emulator-5554")
         assertEquals(listOf("-s emulator-5554 emu kill"), Files.readAllLines(log))
     }
 
@@ -698,7 +749,7 @@ class EmulatorsTest {
 
     @Test fun stopFailureCarriesStderr() {
         val dir = createTempDirectory("emu")
-        val adb = fakeAdb(dir, dir.resolve("invocations"))
+        val adb = TestBinaries.loggingAdb(dir, dir.resolve("invocations"), failSerial = "badserial")
         val e = assertFailsWith<EmulatorException> { Emulators(adb.toString(), { null }).stop("badserial") }
         assertTrue("no emu" in (e.message ?: ""))
     }
@@ -709,14 +760,16 @@ class EmulatorsTest {
         val dev = Device("emulator-5554", "device", avd = "Pixel6AVD", booted = true)
 
         // adb drops it: the suppression is forgotten, so a later re-listing is a fresh device
-        val dropped = Emulators(fakeAdb(dir, dir.resolve("invocations")).toString(), { null }, DefaultLauncher(), { t })
+        val dropped = Emulators(
+            TestBinaries.loggingAdb(dir, dir.resolve("invocations")).toString(), { null }, DefaultLauncher(), { t })
         dropped.stop("emulator-5554")
         assertEquals(emptyList(), dropped.liveDevices(listOf(dev)))
         assertEquals(emptyList(), dropped.liveDevices(emptyList()))
         assertEquals(listOf(dev), dropped.liveDevices(listOf(dev)))
 
         // adb never drops it: the TTL backstop still ages the suppression out
-        val stuck = Emulators(fakeAdb(dir, dir.resolve("invocations2")).toString(), { null }, DefaultLauncher(), { t })
+        val stuck = Emulators(
+            TestBinaries.loggingAdb(dir, dir.resolve("invocations2")).toString(), { null }, DefaultLauncher(), { t })
         stuck.stop("emulator-5554")
         assertEquals(emptyList(), stuck.liveDevices(listOf(dev)))
         t += 200_000
@@ -725,15 +778,15 @@ class EmulatorsTest {
 
     @Test fun resolutionOrderEnvSdkPath() {
         val sdk = createTempDirectory("sdk")
-        val adb = executable(Files.createDirectories(sdk.resolve("platform-tools")).resolve("adb"))
-        val sibling = executable(Files.createDirectories(sdk.resolve("emulator")).resolve("emulator"))
-        val fromEnv = executable(Files.createTempFile("emulator", ""))
+        val adb = TestBinaries.executable(Files.createDirectories(sdk.resolve("platform-tools")).resolve("adb"))
+        val sibling = TestBinaries.executable(Files.createDirectories(sdk.resolve("emulator")).resolve("emulator"))
+        val fromEnv = TestBinaries.executable(Files.createTempFile("emulator", ""))
         assertEquals(fromEnv.toString(),
             Emulators.resolveEmulatorPath(mapOf("CORRAL_EMULATOR" to fromEnv.toString(), "PATH" to ""), adb.toString()))
         assertEquals(sibling.toString(),
             Emulators.resolveEmulatorPath(mapOf("PATH" to ""), adb.toString()))
         val pathDir = createTempDirectory("path")
-        val onPath = executable(pathDir.resolve("emulator"))
+        val onPath = TestBinaries.executable(pathDir.resolve("emulator"))
         assertEquals(onPath.toString(),
             Emulators.resolveEmulatorPath(mapOf("PATH" to pathDir.toString()), null))
     }

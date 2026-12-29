@@ -103,8 +103,9 @@ fun RulesSection(state: ConfigState, onIntent: (ConfigIntent) -> Unit, expanded:
                     color = LocalExtendedColors.current.onSurfaceVariant)
             } else {
                 val rules = state.editing ?: loaded.rules
-                ReadonlyCard(rules, loaded, onIntent, editState)
-                ValueFlagsCard(rules, onIntent, editState)
+                val editable = state.capabilities.canSaveConfig
+                ReadonlyCard(rules, loaded, onIntent, editState, editable)
+                ValueFlagsCard(rules, onIntent, editState, editable)
                 IdentityCard(stringResource(Res.string.rules_shell_skip), "shell_skip", rules.shell_skip,
                     loaded.rulesPath, null, editState)
                 IdentityCard(stringResource(Res.string.rules_init_floor), "init_floor", rules.init_floor,
@@ -114,17 +115,26 @@ fun RulesSection(state: ConfigState, onIntent: (ConfigIntent) -> Unit, expanded:
                 if (state.clearBlocked) ConfigError(stringResource(Res.string.rules_cannot_clear))
             }
         }
-        if (loaded != null) RulesFooter(state, loaded.rulesPath, onIntent)
+        // The footer exists only to mutate: Discard/Reset are no-ops without Save, so a MONITOR
+        // loses the whole bar (and the daemon answers the same intents with a refusal if invoked).
+        if (loaded != null && state.capabilities.canSaveConfig) RulesFooter(state, loaded.rulesPath, onIntent)
     }
 }
 
 @Composable
-private fun ReadonlyCard(rules: ConfigRules, loaded: ConfigResponse, onIntent: (ConfigIntent) -> Unit, editState: RulesEditState) {
+private fun ReadonlyCard(
+    rules: ConfigRules,
+    loaded: ConfigResponse,
+    onIntent: (ConfigIntent) -> Unit,
+    editState: RulesEditState,
+    editable: Boolean,
+) {
     RuleCard(stringResource(Res.string.rules_readonly), "readonly", rules.readonly.size, editState, initiallyOpen = true) {
         GroupLabel(stringResource(Res.string.rules_safe_defaults))
         ChipFlow(SafeReadonly) { cmd ->
             ToggleChip(cmd, selected = cmd in rules.readonly,
-                enabled = !(cmd in rules.readonly && rules.readonly.size == 1)) {
+                enabled = !(cmd in rules.readonly && rules.readonly.size == 1),
+                interactive = editable) {
                 onIntent(ConfigIntent.EditRules(rules.withReadonly(cmd, cmd !in rules.readonly)))
             }
         }
@@ -139,13 +149,19 @@ private fun ReadonlyCard(rules: ConfigRules, loaded: ConfigResponse, onIntent: (
 }
 
 @Composable
-private fun ValueFlagsCard(rules: ConfigRules, onIntent: (ConfigIntent) -> Unit, editState: RulesEditState) {
+private fun ValueFlagsCard(
+    rules: ConfigRules,
+    onIntent: (ConfigIntent) -> Unit,
+    editState: RulesEditState,
+    editable: Boolean,
+) {
     val colors = LocalExtendedColors.current
     RuleCard(stringResource(Res.string.rules_valueflags), "valueflags", rules.valueflags.size, editState) {
         GroupLabel(stringResource(Res.string.rules_valueflags))
         ChipFlow((KnownValueFlags + rules.valueflags).distinct()) { flag ->
             ToggleChip(flag, selected = flag in rules.valueflags,
-                enabled = !(flag in rules.valueflags && rules.valueflags.size == 1)) {
+                enabled = !(flag in rules.valueflags && rules.valueflags.size == 1),
+                interactive = editable) {
                 if (flag !in rules.valueflags && flag.startsWith("-s")) {
                     editState.valueFlagError = Res.string.rules_pin_guard
                 } else {
@@ -155,37 +171,41 @@ private fun ValueFlagsCard(rules: ConfigRules, onIntent: (ConfigIntent) -> Unit,
         }
         Text(stringResource(Res.string.rules_valueflags_hint), style = MaterialTheme.typography.caption,
             color = colors.onSurfaceVariant)
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            OutlinedTextField(
-                value = editState.valueFlagDraft,
-                onValueChange = { editState.valueFlagDraft = it; editState.valueFlagError = null },
-                label = { Text(stringResource(Res.string.rules_add_flag)) },
-                singleLine = true,
-                modifier = Modifier.width(Dimens.valueFlagFieldWidth),
-            )
-            Spacer(Modifier.width(Dimens.space8))
-            TextButton(onClick = {
-                val flag = editState.valueFlagDraft.trim()
-                editState.valueFlagError = when {
-                    flag.startsWith("-s") -> Res.string.rules_pin_guard
-                    flag.isBlank() -> null
-                    !flag.startsWith("-") || flag.any { it.isWhitespace() || it in ",#=" } ->
-                        Res.string.rules_valueflag_invalid
-                    else -> {
-                        onIntent(ConfigIntent.EditRules(rules.withValueFlag(flag, true)))
-                        editState.valueFlagDraft = ""
-                        null
-                    }
-                }
-            }) { Text(stringResource(Res.string.rules_add)) }
-        }
-        editState.valueFlagError?.let { error ->
+        // The add row writes a rules draft; without Save it is a dead affordance, so it leaves
+        // with the footer.
+        if (editable) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                AppIcon(Icons.XCircle, contentDescription = null, modifier = Modifier.size(Dimens.iconXs),
-                    tint = MaterialTheme.colors.error)
-                Spacer(Modifier.width(Dimens.space6))
-                Text(stringResource(error), style = MaterialTheme.typography.caption,
-                    color = MaterialTheme.colors.error)
+                OutlinedTextField(
+                    value = editState.valueFlagDraft,
+                    onValueChange = { editState.valueFlagDraft = it; editState.valueFlagError = null },
+                    label = { Text(stringResource(Res.string.rules_add_flag)) },
+                    singleLine = true,
+                    modifier = Modifier.width(Dimens.valueFlagFieldWidth),
+                )
+                Spacer(Modifier.width(Dimens.space8))
+                TextButton(onClick = {
+                    val flag = editState.valueFlagDraft.trim()
+                    editState.valueFlagError = when {
+                        flag.startsWith("-s") -> Res.string.rules_pin_guard
+                        flag.isBlank() -> null
+                        !flag.startsWith("-") || flag.any { it.isWhitespace() || it in ",#=" } ->
+                            Res.string.rules_valueflag_invalid
+                        else -> {
+                            onIntent(ConfigIntent.EditRules(rules.withValueFlag(flag, true)))
+                            editState.valueFlagDraft = ""
+                            null
+                        }
+                    }
+                }) { Text(stringResource(Res.string.rules_add)) }
+            }
+            editState.valueFlagError?.let { error ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    AppIcon(Icons.XCircle, contentDescription = null, modifier = Modifier.size(Dimens.iconXs),
+                        tint = MaterialTheme.colors.error)
+                    Spacer(Modifier.width(Dimens.space6))
+                    Text(stringResource(error), style = MaterialTheme.typography.caption,
+                        color = MaterialTheme.colors.error)
+                }
             }
         }
     }
@@ -312,7 +332,13 @@ private fun ChipFlow(entries: List<String>, chip: @Composable (String) -> Unit) 
 }
 
 @Composable
-private fun ToggleChip(text: String, selected: Boolean, enabled: Boolean = true, onClick: () -> Unit) {
+private fun ToggleChip(
+    text: String,
+    selected: Boolean,
+    enabled: Boolean = true,
+    interactive: Boolean = true,
+    onClick: () -> Unit,
+) {
     val colors = LocalExtendedColors.current
     val container = if (selected) colors.secondaryContainer else colors.containerHigh
     val content = when {
@@ -324,7 +350,7 @@ private fun ToggleChip(text: String, selected: Boolean, enabled: Boolean = true,
         Modifier.clip(RoundedCornerShape(Dimens.radiusPill))
             .background(container)
             .border(Dimens.border, if (selected) Color.Transparent else colors.outlineVariant, RoundedCornerShape(Dimens.radiusPill))
-            .clickable(enabled = enabled, onClick = onClick)
+            .clickable(enabled = enabled && interactive, onClick = onClick)
             .padding(horizontal = Dimens.space12, vertical = Dimens.space6),
         verticalAlignment = Alignment.CenterVertically,
     ) {

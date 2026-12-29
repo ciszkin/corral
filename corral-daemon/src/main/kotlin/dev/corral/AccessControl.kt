@@ -1,0 +1,226 @@
+package dev.corral
+
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
+import io.ktor.http.decodeURLPart
+import io.ktor.server.application.Application
+import io.ktor.server.application.ApplicationCallPipeline
+import io.ktor.server.application.call
+import io.ktor.server.request.header
+import io.ktor.server.request.httpMethod
+import io.ktor.server.request.path
+import io.ktor.server.response.respondText
+import io.ktor.server.websocket.DefaultWebSocketServerSession
+import io.ktor.util.AttributeKey
+
+import java.nio.file.Path
+import kotlinx.coroutines.cancel
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+
+/** What the gate decided for one call: run it, challenge it (401), or refuse it (403). */
+sealed interface AccessDecision {
+    data object Allow : AccessDecision
+    data object Unauthorized : AccessDecision
+    data class Forbidden(val reason: String) : AccessDecision
+}
+
+/**
+ * Corral's one server-side authorisation module (OWASP API5:2023): authenticate the bearer first
+ * (401), then look the method+route up in the plan's matrix and deny anything unlisted (403), then
+ * check the principal's capability (403). Installed in the application pipeline, so REST routes, the
+ * `/ws/events` upgrade and every `/mcp` call pass through it.
+ *
+ * Token mode is latched once, at construction (daemon start), from the 0600 access file: a present
+ * usable file switches the gate on, while its absence leaves [current] null and the gate inert
+ * (legacy-local mode). Once on, every REST route, `/ws/events` upgrade and `/mcp` call is
+ * authenticated first (401) and then denied by default unless the method+route is enumerated and
+ * the principal's capability allows it (403), keeping 401 and 403 distinguishable. A runtime file
+ * deletion cannot flip the gate open — the last loaded table stays in force — and enabling or
+ * leaving token mode takes a restart.
+ *
+ * The table is cached and re-stat'ed per request; when its fingerprint changes the old fingerprint
+ * is revoked — open WS connections are cancelled and registered MCP hooks close their sessions, so
+ * rotation is revocation.
+ */
+class AccessControl(private val path: Path) {
+    @Volatile private var table: AccessTable? = AccessFile.load(path)
+    @Volatile private var stamp: Long = AccessFile.fingerprintOf(path)
+
+    /** The latched mode: decided at start, never changed by a later file appearing or vanishing. */
+    val tokenMode: Boolean = table != null
+
+    private val webSockets = ConcurrentHashMap<DefaultWebSocketServerSession, Long>()
+    private val revokedHooks = CopyOnWriteArrayList<(Long) -> Unit>()
+
+    /** The current table (null = legacy-local), reloading and revoking when the file changed. */
+    fun current(): AccessTable? {
+        if (!tokenMode) return null
+        val now = AccessFile.fingerprintOf(path)
+        val cached = table
+        if (now == stamp) return cached
+        synchronized(this) {
+            if (now == stamp) return table
+            val previous = table
+            val fresh = AccessFile.load(path)
+            if (fresh == null) {
+                // The file vanished after the latch. Token mode stays on and the last loaded table
+                // keeps enforcing: deleting the file must never open the gate (fail-open). Leaving
+                // token mode needs a daemon restart.
+                stamp = now
+                return table
+            }
+            table = fresh
+            stamp = now
+            if (previous != null && fresh.fingerprint() != previous.fingerprint()) revoke(previous.fingerprint())
+            return table
+        }
+    }
+
+    fun currentFingerprint(): Long = current()?.fingerprint() ?: 0L
+
+    fun principalFor(bearer: String?): Principal? = current()?.principalFor(bearer)
+
+    /** The whole decision for one call; 401 and 403 stay distinguishable. */
+    fun decide(method: String, path: String, bearer: String?): AccessDecision {
+        val current = current() ?: return AccessDecision.Allow
+        val principal = current.principalFor(bearer) ?: return AccessDecision.Unauthorized
+        return authorize(current, principal, method, path) ?: AccessDecision.Allow
+    }
+
+    /**
+     * The matrix. Authentication already happened: a rule principal reaches every enumerated route;
+     * a monitor reaches the read surface, a screenshot only with an object-level grant, and nothing
+     * else. An unlisted method+route is refused for every principal.
+     */
+    fun authorize(table: AccessTable, principal: Principal, method: String, path: String): AccessDecision.Forbidden? {
+        val rule = classify(method, path)
+            ?: return AccessDecision.Forbidden("corral: unknown route $method $path - denied by default")
+        if (principal.role == DaemonRole.RULE) return null
+        return when (rule.capability) {
+            Capability.POOL_READ, Capability.PRINCIPAL -> null
+            Capability.SCREENSHOT -> {
+                val serial = rule.serial.orEmpty()
+                if (table.grantFor(principal, serial)) null
+                else AccessDecision.Forbidden(
+                    "corral: monitor cannot screenshot:read $serial - add it to ${AccessFile.SCREENSHOTS_KEY}")
+            }
+            else -> AccessDecision.Forbidden("corral: monitor cannot ${rule.capability.wire}")
+        }
+    }
+
+    /** Register an open WS connection against the table generation it authenticated with. */
+    fun track(session: DefaultWebSocketServerSession) {
+        webSockets[session] = currentFingerprint()
+    }
+
+    /** A hook run when a table generation is revoked (MCP uses it to drop its sessions). */
+    fun onRevoked(hook: (Long) -> Unit) {
+        revokedHooks += hook
+    }
+
+    /** Close everything bound to [fingerprint]; the next request with the vanished token is 401. */
+    fun revoke(fingerprint: Long) {
+        webSockets.entries.removeIf { (session, stamp) ->
+            if (stamp == fingerprint) {
+                runCatching { session.cancel() }
+                true
+            } else false
+        }
+        revokedHooks.forEach { hook -> runCatching { hook(fingerprint) } }
+    }
+
+    private enum class Capability(val wire: String) {
+        POOL_READ("pool:read"),
+        PRINCIPAL("principal"),
+        CONFIG_READ("config:read"),
+        CONFIG_WRITE("config:write"),
+        SCREENSHOT("screenshot:read"),
+        LEASE_WRITE("lease:write"),
+        EMULATOR_CONTROL("emulator:control"),
+        MCP("mcp:use"),
+    }
+
+    private data class RouteRule(val capability: Capability, val serial: String? = null)
+
+    /** The plan's route×method matrix, one enumeration for every gate. */
+    private fun classify(method: String, path: String): RouteRule? {
+        val segments = path.split('/').drop(1)
+        fun at(vararg expected: String): Boolean =
+            segments.size == expected.size && expected.indices.all { segments[it] == expected[it] }
+        return when (method) {
+            "GET" -> when {
+                path == "/ws/events" -> RouteRule(Capability.POOL_READ)
+                path == "/api/whoami" -> RouteRule(Capability.PRINCIPAL)
+                path == "/api/config" -> RouteRule(Capability.CONFIG_READ)
+                path == "/api/devices" || path == "/api/status" || path == "/api/doctor" ||
+                    path == "/api/queue" || path == "/api/check" || path == "/api/emulators" ||
+                    path == "/api/update" -> RouteRule(Capability.POOL_READ)
+                path == "/mcp" -> RouteRule(Capability.MCP)
+                segments.size == 4 && segments[0] == "api" && segments[1] == "devices" &&
+                    segments[3] == "screenshot" ->
+                    RouteRule(Capability.SCREENSHOT, decoded(segments[2]))
+                else -> null
+            }
+            "POST" -> when {
+                path == "/mcp" -> RouteRule(Capability.MCP)
+                path == "/api/leases" -> RouteRule(Capability.LEASE_WRITE)
+                segments.size == 5 && segments[0] == "api" && segments[1] == "leases" &&
+                    segments[2] == "tickets" && segments[4] == "poll" -> RouteRule(Capability.LEASE_WRITE)
+                segments.size == 4 && segments[0] == "api" && segments[1] == "leases" &&
+                    segments[3] == "renew" -> RouteRule(Capability.LEASE_WRITE)
+                segments.size == 4 && segments[0] == "api" && segments[1] == "emulators" &&
+                    (segments[3] == "start" || segments[3] == "stop") -> RouteRule(Capability.EMULATOR_CONTROL)
+                else -> null
+            }
+            "PUT" -> when {
+                path == "/api/config" -> RouteRule(Capability.CONFIG_WRITE)
+                else -> null
+            }
+            "DELETE" -> when {
+                path == "/mcp" -> RouteRule(Capability.MCP)
+                segments.size == 4 && segments[0] == "api" && segments[1] == "leases" &&
+                    segments[2] == "tickets" -> RouteRule(Capability.LEASE_WRITE)
+                segments.size == 3 && segments[0] == "api" && segments[1] == "leases" ->
+                    RouteRule(Capability.LEASE_WRITE)
+                else -> null
+            }
+            else -> null
+        }
+    }
+
+    private fun decoded(segment: String): String = runCatching { segment.decodeURLPart() }.getOrDefault(segment)
+}
+
+/** The authenticated principal of the current call, set by the gate before routing. */
+val PrincipalKey = AttributeKey<Principal>("corral.principal")
+
+const val MISSING_TOKEN_BODY = "corral: access token required (see ~/.config/corral/access)"
+
+/** `Authorization: Bearer <token>` → token; any other scheme is unauthenticated, never guessed. */
+fun bearerToken(header: String?): String? {
+    val value = header?.trim() ?: return null
+    if (!value.startsWith("Bearer ", ignoreCase = true)) return null
+    return value.substring("Bearer ".length).trim().takeIf { it.isNotEmpty() }
+}
+
+/**
+ * The one application-pipeline gate. Runs before `routing`, so a route body can never be reached
+ * by an unauthenticated or unauthorised caller — including `/mcp` and the WS upgrade.
+ */
+fun Application.installAccessControl(access: AccessControl) = intercept(ApplicationCallPipeline.Plugins) {
+    if (!access.tokenMode) return@intercept   // legacy-local, latched at start: no gate
+    val current = access.current() ?: return@intercept
+    val principal = current.principalFor(bearerToken(call.request.header(HttpHeaders.Authorization)))
+    if (principal == null) {
+        call.respondText(MISSING_TOKEN_BODY, status = HttpStatusCode.Unauthorized)
+        finish()
+        return@intercept
+    }
+    call.attributes.put(PrincipalKey, principal)
+    val denial = access.authorize(current, principal, call.request.httpMethod.value, call.request.path())
+    if (denial != null) {
+        call.respondText(denial.reason, status = HttpStatusCode.Forbidden)
+        finish()
+    }
+}

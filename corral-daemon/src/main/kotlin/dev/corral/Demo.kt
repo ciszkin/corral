@@ -83,7 +83,7 @@ internal data class DemoMarker(
     val createdAt: Long,
 ) {
     fun render(version: String): String = buildString {
-        appendLine("# corral demo home — a simulation. Remove it with: corral demo --clean")
+        appendLine("# corral demo home - a simulation. Remove it with: corral demo --clean")
         appendLine("marker=corral-demo")
         appendLine("version=$version")
         appendLine("supervisor=$supervisor")
@@ -214,7 +214,7 @@ private fun prepareHome(home: Path) {
         if (body != null) runCatching { Files.write(rules, body) }
     }
     Files.writeString(home.resolve("daemon.env"),
-        "# corral demo — this file belongs to a demo home; `corral demo --clean` removes it\n" +
+        "# corral demo - this file belongs to a demo home; `corral demo --clean` removes it\n" +
             "CORRAL_UPDATE_CHECK=off\n")
 }
 
@@ -410,7 +410,7 @@ internal fun runDemo(args: List<String>, out: PrintStream = System.out): Int {
                     i++; v
                 } else a.substringAfter('=')
                 requested = parsePort(raw) ?: run {
-                    System.err.println("corral: --port must be 1024–65535 (got '$raw')")
+                    System.err.println("corral: --port must be 1024 - 65535 (got '$raw')")
                     return DEMO_EXIT_USAGE
                 }
             }

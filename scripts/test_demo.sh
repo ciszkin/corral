@@ -331,7 +331,7 @@ d1_cold_start_runs_the_script() {
   beats=$(grep -c '^-- beat ' "$log" 2>/dev/null || true); beats=${beats:-0}
   [ "$SCRIPT_RC" = 0 ] || { note "corral demo exited $SCRIPT_RC:"; tail -8 "$log" | sed 's/^/    /'; return 1; }
   [ "$beats" = 9 ] || { note "the script ran $beats beat(s), expected 9:"; grep '^-- beat ' "$log" | sed 's/^/    /'; return 1; }
-  grep -q '^3 leases · 1 denial · 2 queue handoffs · 0 real devices touched$' "$log" || {
+  grep -q '^3 leases | 1 denial | 2 queue handoffs | 0 real devices touched$' "$log" || {
     note "the summary line is missing or wrong:"; grep 'leases' "$log" | sed 's/^/    /'; return 1; }
   grep -q 'served to demo:agent-b' "$log" || { note "the claim released by demo:agent-a never served demo:agent-b's ticket"; return 1; }
   grep -q 'boot flip' "$log" || { note "the emulator never flipped to booted inside the script"; return 1; }
@@ -821,7 +821,7 @@ d12_speed_and_no_script() {
 
   demo_script_run "$TMP/d12.log" --speed 2 --port 8903 || return 1
   [ "$SCRIPT_RC" = 0 ] || { note "the --speed 2 script exited $SCRIPT_RC:"; tail -8 "$TMP/d12.log" | sed 's/^/    /'; return 1; }
-  grep -q '^3 leases · 1 denial · 2 queue handoffs · 0 real devices touched$' "$TMP/d12.log" || {
+  grep -q '^3 leases | 1 denial | 2 queue handoffs | 0 real devices touched$' "$TMP/d12.log" || {
     note "--speed 2 changed what happened:"; grep -E 'leases|denied|served' "$TMP/d12.log" | sed 's/^/    /'; return 1; }
   [ "$SCRIPT_TOTAL_MS" -le 25000 ] || { note "--speed 2 took ${SCRIPT_TOTAL_MS}ms"; return 1; }
   local d1=""; [ -f "$TMP/d1.total_ms" ] && d1=$(cat "$TMP/d1.total_ms")

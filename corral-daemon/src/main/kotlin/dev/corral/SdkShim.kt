@@ -90,7 +90,7 @@ object SdkShim {
             // unmanaged path: legitimate when it exists (a bare PATH adb); a configured absolute
             // path that does not exist means discovery is broken — doctor must say so on every surface
             return if (adb.isAbsolute && !Files.exists(adb))
-                "fail" to "$adb does not exist — the daemon's device discovery is broken (fix CORRAL_ADB)"
+                "fail" to "$adb does not exist - the daemon's device discovery is broken (fix CORRAL_ADB)"
             else "skipped" to "unmanaged adb path (${shimPathOf(adb.toString())})"
         }
         val shim = shimOf(realAdb)

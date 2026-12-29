@@ -56,6 +56,11 @@ class UpdateCheckTest {
         assertEquals(true, updateVerdict("0.1.0-rc1", "v0.1.0"))    // release beats its own rc
         assertEquals(false, updateVerdict("0.1.0", "v0.1.0-rc1"))   // rc is not newer than the release
         assertEquals(true, updateVerdict("0.1.0-rc1", "v0.1.0-rc2"))
+        // A git-describe dev build must not be offered a "downgrade" to the tag it was built from;
+        // a dev build of an OLDER tag is still behind the newer release.
+        assertEquals(false, updateVerdict("v0.1.9-5-g8f3c002", "v0.1.9"))
+        assertEquals(false, updateVerdict("0.1.9-12-gdeadbeef", "0.1.9"))
+        assertEquals(true, updateVerdict("0.1.8-5-g8f3c002", "v0.1.9"))
     }
 
     @Test fun feedReturnsNullMeansUnknownNotCurrent() {

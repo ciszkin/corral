@@ -29,7 +29,7 @@ class ScreenshotPolicyTest {
 
     @Test fun holderBranchAdviceIsUnchanged() {
         assertEquals(
-            "corral: strict screenshots: dev1 is held by agent-a — corral claim dev1, " +
+            "corral: strict screenshots: dev1 is held by agent-a - corral claim dev1, " +
                 "or ask the holder; set CORRAL_SCREENSHOTS=open to disable this policy",
             ScreenshotPolicy("strict").denies("dev1", lease, "agent-b"),
         )

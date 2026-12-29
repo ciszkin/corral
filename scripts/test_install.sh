@@ -10,6 +10,15 @@ if [ -f "$SELF/corral-daemon-all.jar" ] && [ -f "$SELF/install.sh" ]; then
 else
   SRC="$SELF"; ROOT=$(cd "$SELF/.." && pwd); JAR="$ROOT/corral-daemon/build/libs/corral-daemon-all.jar"; UI_JAR="$ROOT/corral-ui/build/libs/corral-ui-all.jar"; BUILD=1
 fi
+# The real host OS for per-OS packaging rows. Resolve it BEFORE the STUB's POSIX `uname` shadows the
+# command below: make-installer's default leg and Gradle's default leg both follow the actual host.
+case "$(uname -s 2>/dev/null)" in
+  Linux*) HOST_OS=linux;;
+  MINGW*|MSYS*|CYGWIN*) HOST_OS=windows;;
+  *) HOST_OS="";;
+esac
+OTHER_OS=""
+case "$HOST_OS" in linux) OTHER_OS=windows;; windows) OTHER_OS=linux;; esac
 
 pass=0; fail=0
 check() { # check <name> <cmd...>
@@ -24,6 +33,24 @@ if [ "$BUILD" = 1 ]; then
 fi
 [ -f "$JAR" ] || { echo "jar not found: $JAR (build it or run beside corral-daemon-all.jar)"; exit 1; }
 [ -f "$UI_JAR" ] || { echo "ui jar not found: $UI_JAR (build it or run beside corral-ui-all.jar)"; exit 1; }
+
+# Row 111: the per-OS bundle driver exports the leg it extracted. Verify the bundle carries the
+# stable jar names and that the UI jar has only that OS's Skiko native and no foreign OS native.
+# Without the env var this is the unchanged host path.
+if [ -n "${CORRAL_PER_OS_LEG:-}" ]; then
+  case "$CORRAL_PER_OS_LEG" in
+    linux) expected_native=libskiko-linux-x64.so;;
+    windows) expected_native=skiko-windows-x64.dll;;
+    bridge) expected_native=$(printf '%s\n' libskiko-linux-x64.so skiko-windows-x64.dll);;
+    *) echo "ERROR: unknown CORRAL_PER_OS_LEG=$CORRAL_PER_OS_LEG" >&2; exit 2;;
+  esac
+  check "111 leg $CORRAL_PER_OS_LEG: stable jar names present" \
+    bash -c "[ -f '$JAR' ] && [ -f '$UI_JAR' ]"
+  bundle_natives=$(unzip -Z1 "$UI_JAR" 2>/dev/null | sed 's|.*/||' | grep -E '\.(so|dll|dylib)$' | LC_ALL=C sort || true)
+  check "111 leg $CORRAL_PER_OS_LEG: corral-ui-all.jar carries only $expected_native" test "$bundle_natives" = "$expected_native"
+  check "111 leg $CORRAL_PER_OS_LEG: daemon jar carries no Skiko native" \
+    test -z "$(unzip -Z1 "$JAR" 2>/dev/null | sed 's|.*/||' | grep -iE 'skiko.*\.(so|dll|dylib)$' || true)"
+fi
 
 REAL_HOME="${HOME:-}"
 TMP=$(mktemp -d)
@@ -50,6 +77,21 @@ printf '%s\n' '#!/bin/sh' "echo \"systemctl \$*\" >> \"$TMP/systemctl.log\"" 'ex
 # Pin the platform to POSIX for the whole suite so a run on a Windows host still exercises the
 # Linux path; the Windows section below overrides this with its own MINGW `uname` first on PATH.
 printf '%s\n' '#!/bin/sh' 'echo "Linux"' > "$STUB/uname"
+# Row 110: answers-file mode checks need a POSIX `stat -c %a` even on a Windows host where chmod is
+# a no-op and every file reads 644. The stub delegates to the real stat unless a row explicitly asks
+# for a simulated mode (CORRAL_TEST_ANSWERS_MODE); no production code reads that variable.
+REAL_STAT=$(command -v stat 2>/dev/null || true)
+if [ -n "$REAL_STAT" ]; then
+  cat > "$STUB/stat" <<EOF
+#!/bin/sh
+if [ "\$1" = "-c" ] && [ "\$2" = "%a" ] && [ -n "\${CORRAL_TEST_ANSWERS_MODE:-}" ]; then
+  printf '%s\n' "\$CORRAL_TEST_ANSWERS_MODE"
+  exit 0
+fi
+exec "$REAL_STAT" "\$@"
+EOF
+  chmod +x "$STUB/stat"
+fi
 chmod +x "$FAKE_ADB" "$FAKE_JAVA" "$STUB/systemctl" "$STUB/uname"
 : > "$TMPHOME/.bashrc"
 
@@ -59,6 +101,10 @@ chmod +x "$FAKE_ADB" "$FAKE_JAVA" "$STUB/systemctl" "$STUB/uname"
 # HOST_SHELL_TESTS=1: by default this suite never creates a real powershell.exe (F1).
 REAL_POWERSHELL=$(command -v powershell.exe 2>/dev/null || true)
 REAL_CMD=$(command -v cmd.exe 2>/dev/null || true)
+# Row 109: the interactive CLI tests need a real JVM, not the fake `java` the STUB puts on PATH.
+REAL_JAVA=""
+if [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/java" ]; then REAL_JAVA="$JAVA_HOME/bin/java"; fi
+if [ -z "$REAL_JAVA" ]; then REAL_JAVA=$(command -v java 2>/dev/null || true); fi
 export HOME="$TMPHOME"
 unset ANDROID_HOME ANDROID_SDK_ROOT JAVA_HOME
 # A CORRAL_REAL_ADB in the caller's environment would make the installed wrapper exec the host's real
@@ -76,6 +122,7 @@ dump_on_fail() { [ "$1" -eq 0 ] || { echo "--- log ---"; sed -n '1,80p' "$2"; };
 UNIT="$TMPHOME/.config/systemd/user/corral.service"
 RULES="$TMPHOME/.config/corral/rules"
 DAEMON_ENV="$TMPHOME/.config/corral/daemon.env"
+ACCESS="$TMPHOME/.config/corral/access"
 GATE="$TMPHOME/.gradle/init.d/corral-gate.gradle.kts"
 # The shipped skill: beside install.sh in a bundle, at the repo root in a source checkout.
 SKILL_SRC="$SRC/skills/corral/SKILL.md"; [ -f "$SKILL_SRC" ] || SKILL_SRC="$ROOT/skills/corral/SKILL.md"
@@ -114,6 +161,18 @@ bundle_skill() { # bundle_skill <bundle-dir>
 install_run >"$TMP/install1.log" 2>&1; rc=$?
 dump_on_fail "$rc" "$TMP/install1.log"
 check "9.0 install exits 0" test "$rc" -eq 0
+
+# Row 86: the one credential channel. Both tokens, 43-char base64url, never in daemon.env/the unit.
+check "row86: access file created by the installer" test -f "$ACCESS"
+check "row86: access file carries both 43-char base64url tokens" bash -c \
+  "sed -n 's/^CORRAL_RULE_TOKEN=//p' '$ACCESS' | head -1 | grep -Eq '^[A-Za-z0-9_-]{43}\$' && sed -n 's/^CORRAL_MONITOR_TOKEN=//p' '$ACCESS' | head -1 | grep -Eq '^[A-Za-z0-9_-]{43}\$'"
+check "row86: the installer guards the access file's 0600 mode (umask + chmod)" bash -c \
+  "grep -q 'umask 077' '$SRC/install.sh' && grep -q 'chmod 600 \"\$ACCESS_FILE\"' '$SRC/install.sh'"
+check "row86: access tokens never reach daemon.env or the unit" bash -c \
+  "! grep -q 'CORRAL_RULE_TOKEN\\|CORRAL_MONITOR_TOKEN' '$DAEMON_ENV' 2>/dev/null && ! grep -q 'CORRAL_RULE_TOKEN\\|CORRAL_MONITOR_TOKEN' '$UNIT' 2>/dev/null"
+check "row86: the summary names the access file" grep -q '^Access file: ~/.config/corral/access' "$TMP/install1.log"
+rule_token_before=$(sed -n 's/^CORRAL_RULE_TOKEN=//p' "$ACCESS" | head -1)
+monitor_token_before=$(sed -n 's/^CORRAL_MONITOR_TOKEN=//p' "$ACCESS" | head -1)
 
 # 9.1 unit file
 check "9.1 unit file installed" test -f "$UNIT"
@@ -188,16 +247,29 @@ check "jars: all three jar install sites go through replace_file" test "$replace
 # ===== 9.3 idempotence: second install =====
 # 90: the first run already placed the skill, so this re-run takes the sidecar branch — it must
 # REFRESH a copy of ours that nobody edited, never report it as freshly installed — and the rows
-# below still pin both the bytes and the atomic mechanism.
+# below still pin both the bytes and the atomic mechanism. Battle D1a: identical bytes are never
+# renamed (a rename onto the jar a daemon holds open fails on Windows), so a same-jar re-run is a
+# true no-op with the SAME inode; a genuinely changed jar must still land by rename, never an
+# in-place cp (review 42 §1), and that is pinned immediately after with a stale jar.
 jar_inode_before=$(ls -i "$TMPHOME/.corral/corral-daemon-all.jar" | cut -d' ' -f1)
 install_run >"$TMP/install2.log" 2>&1; rc2=$?
 dump_on_fail "$rc2" "$TMP/install2.log"
 check "9.3 re-run install exits 0" test "$rc2" -eq 0
-check "9.3 re-run replaces the jar by rename (new inode, review 42 §1)" test \
-  "$jar_inode_before" != "$(ls -i "$TMPHOME/.corral/corral-daemon-all.jar" | cut -d' ' -f1)"
-check "9.3 the replaced jar is the source jar" cmp -s "$JAR" "$TMPHOME/.corral/corral-daemon-all.jar"
+check "9.3 a re-run with the same jar is a true no-op: not renamed (same inode)" test \
+  "$jar_inode_before" = "$(ls -i "$TMPHOME/.corral/corral-daemon-all.jar" | cut -d' ' -f1)"
+check "9.3 the installed jar is the source jar" cmp -s "$JAR" "$TMPHOME/.corral/corral-daemon-all.jar"
 check "9.3 no replacement temp file is left behind" bash -c \
   "! ls '$TMPHOME/.corral' | grep -q '\.new\.'"
+# A different jar still goes through the temp-file rename (review 42 §1: an in-place cp of a new
+# payload leaves a live daemon serving dead offsets), so this corrupts the installed copy and
+# requires a new inode plus the bundle's bytes back.
+printf '\nstale-jar-bytes\n' >> "$TMPHOME/.corral/corral-daemon-all.jar"
+stale_inode=$(ls -i "$TMPHOME/.corral/corral-daemon-all.jar" | cut -d' ' -f1)
+install_run >"$TMP/install2b.log" 2>&1; rc2b=$?
+dump_on_fail "$rc2b" "$TMP/install2b.log"
+check "9.3 a changed jar is still replaced by rename (new inode)" test \
+  "$stale_inode" != "$(ls -i "$TMPHOME/.corral/corral-daemon-all.jar" | cut -d' ' -f1)"
+check "9.3 ... and holds the bundle's bytes again" cmp -s "$JAR" "$TMPHOME/.corral/corral-daemon-all.jar"
 check "44 skill: lands at ~/.agents/skills/corral/SKILL.md" test -f "$SKILL_DST"
 check "44 skill: byte-identical to the shipped copy" cmp -s "$SKILL_SRC" "$SKILL_DST"
 check "48 skill: install records the shipped copy's hash beside the skill" bash -c \
@@ -212,6 +284,45 @@ check "9.6 user rules edit survives re-run" grep -q 'sandbox sentinel edit' "$RU
 check "9.9 daemon.env edit survives re-run" grep -q 'sandbox daemon.env sentinel edit' "$DAEMON_ENV"
 check "9.3 artifacts intact after re-run" bash -c \
   "[ -f '$UNIT' ] && [ -x '$TMPHOME/bin/adb' ] && grep -q 'corral adb wrapper' '$TMPHOME/bin/adb' && [ -f '$SDK/adb.real' ]"
+# Row 86 migration: re-running the installer must never clobber a rotated token; a missing line is
+# the only thing it may fill.
+check "row86: a re-install preserves both existing tokens" bash -c \
+  "[ \"\$(sed -n 's/^CORRAL_RULE_TOKEN=//p' '$ACCESS' | head -1)\" = '$rule_token_before' ] && [ \"\$(sed -n 's/^CORRAL_MONITOR_TOKEN=//p' '$ACCESS' | head -1)\" = '$monitor_token_before' ]"
+grep -v '^CORRAL_MONITOR_TOKEN=' "$ACCESS" > "$ACCESS.tmp" && mv "$ACCESS.tmp" "$ACCESS"
+install_run >"$TMP/install2c.log" 2>&1; rc2c=$?
+dump_on_fail "$rc2c" "$TMP/install2c.log"
+check "row86: a missing token line is filled on the next install" bash -c \
+  "sed -n 's/^CORRAL_MONITOR_TOKEN=//p' '$ACCESS' | head -1 | grep -Eq '^[A-Za-z0-9_-]{43}\$'"
+check "row86: ... while the surviving rule token stays byte-identical" bash -c \
+  "[ \"\$(sed -n 's/^CORRAL_RULE_TOKEN=//p' '$ACCESS' | head -1)\" = '$rule_token_before' ]"
+
+# row59 F3: an upgrade whose previous install had no access file creates it and says token mode is
+# now on — device hosts and remote consoles need the daemon host's rule token copied over.
+check "row59: a fresh install does not print the token-mode upgrade notice" bash -c \
+  "! grep -qF '==> NOTICE: this upgrade created' '$TMP/install1.log' && ! grep -qF 'Device hosts need the rule token (CORRAL_RULE_TOKEN)' '$TMP/install1.log'"
+check "row59: a re-run with an existing access file does not repeat the token-mode upgrade notice" bash -c \
+  "! grep -qF '==> NOTICE: this upgrade created' '$TMP/install2c.log' && ! grep -qF 'Device hosts need the rule token (CORRAL_RULE_TOKEN)' '$TMP/install2c.log'"
+rm -f "$ACCESS"
+install_run >"$TMP/install2d.log" 2>&1; rc2d=$?
+dump_on_fail "$rc2d" "$TMP/install2d.log"
+check "row59: an upgrade that creates the access file exits 0" test "$rc2d" -eq 0
+check "row59: ... prints the token-mode upgrade notice with the unambiguous role-token wording" bash -c \
+  "grep -qF '==> NOTICE: this upgrade created ~/.config/corral/access' '$TMP/install2d.log' && grep -qF 'Device hosts need the rule token (CORRAL_RULE_TOKEN); remote consoles need the monitor token (CORRAL_MONITOR_TOKEN).' '$TMP/install2d.log'"
+check "row59: the upgrade-created access file carries both tokens again" bash -c \
+  "test -f '$ACCESS' && sed -n 's/^CORRAL_RULE_TOKEN=//p' '$ACCESS' | head -1 | grep -Eq '^[A-Za-z0-9_-]{43}\$' && sed -n 's/^CORRAL_MONITOR_TOKEN=//p' '$ACCESS' | head -1 | grep -Eq '^[A-Za-z0-9_-]{43}\$'"
+
+# row59 F4: a blank CORRAL_MONITOR_TOKEN line is replaced in place, not left beside a second line.
+rule_token_up=$(sed -n 's/^CORRAL_RULE_TOKEN=//p' "$ACCESS" | head -1)
+sed 's/^CORRAL_MONITOR_TOKEN=.*/CORRAL_MONITOR_TOKEN=/' "$ACCESS" > "$ACCESS.tmp"
+cat "$ACCESS.tmp" > "$ACCESS"; rm -f "$ACCESS.tmp"
+before_lines=$(wc -l < "$ACCESS" | tr -d ' ')
+install_run >"$TMP/install2e.log" 2>&1; rc2e=$?
+dump_on_fail "$rc2e" "$TMP/install2e.log"
+check "row59: re-install exits 0" test "$rc2e" -eq 0
+check "row59: a blank CORRAL_MONITOR_TOKEN line is filled in place (exactly one line)" bash -c \
+  "[ \"\$(grep -c '^CORRAL_MONITOR_TOKEN=' '$ACCESS')\" -eq 1 ] && [ \"\$(wc -l < '$ACCESS' | tr -d ' ')\" -eq '$before_lines' ]"
+check "row59: the refilled monitor token is valid and the rule token is untouched" bash -c \
+  "sed -n 's/^CORRAL_MONITOR_TOKEN=//p' '$ACCESS' | head -1 | grep -Eq '^[A-Za-z0-9_-]{43}\$' && [ \"\$(sed -n 's/^CORRAL_RULE_TOKEN=//p' '$ACCESS' | head -1)\" = '$rule_token_up' ]"
 
 # ===== review 43 §2: the shims are replaced by rename, never rewritten under a running call =====
 # bash reads a script as it runs and resumes at the SAME byte offset after each top-level command, so
@@ -256,6 +367,7 @@ cat > "$FL_STUB/curl" <<EOF
 : > "$TMP/inflight-parked"
 while [ ! -e "$TMP/inflight-allow" ]; do sleep 0.05; done
 printf '{"allowed":true}\n'
+printf '\n200'
 EOF
 chmod +x "$FL_STUB/curl"
 
@@ -819,6 +931,8 @@ F3_UNIT="$F3_HOME/.config/systemd/user/corral.service"
 check "F3: the sandbox installs against a SDKMAN! version dir" test "$rcf3" -eq 0
 check "F3: ExecStart runs java through the unit's PATH, not one absolute JDK path" bash -c \
   "grep -qE '^ExecStart=([^ ]*/)?env java -Xms24m' '$F3_UNIT' && ! sed -n 's/^ExecStart=//p' '$F3_UNIT' | grep -qF '$F3_OLD/bin/java'"
+check "F3: Linux corral.service passes --enable-native-access=ALL-UNNAMED" \
+  grep -qF -- '--enable-native-access=ALL-UNNAMED' "$F3_UNIT"
 check "F3: the unit's PATH starts with the JDK this install verified" grep -qF \
   "Environment=PATH=$F3_OLD/bin:$F3_HOME/.sdkman/candidates/java/current/bin:" "$F3_UNIT"
 check "F3: that PATH carries SDKMAN!'s stable current link (a default change is followed)" \
@@ -827,7 +941,7 @@ unit_java "$F3_UNIT" >"$TMP/f3-before.log" 2>&1
 check "F3: the unit's java resolves now — the verified JDK answers" grep -q 'a8-f3-java-old' "$TMP/f3-before.log"
 # `sdk upgrade`: the default moves to the new version and the old version dir is deleted — the dry
 # run's exact F3 (the unit kept naming the deleted dir, so the service would not start).
-if ln -sfn "$F3_NEW" "$F3_JAVA/current" 2>/dev/null && [ -e "$F3_JAVA/current/bin/java" ]; then
+if ln -sfn "$F3_NEW" "$F3_JAVA/current" 2>/dev/null && [ -L "$F3_JAVA/current" ] && [ -e "$F3_JAVA/current/bin/java" ]; then
   rm -rf "$F3_OLD"
   unit_java "$F3_UNIT" >"$TMP/f3-after.log" 2>&1
   check "F3: after the upgrade deleted the pinned JDK, the unit's java still resolves — the new one, no reinstall" \
@@ -836,7 +950,7 @@ if ln -sfn "$F3_NEW" "$F3_JAVA/current" 2>/dev/null && [ -e "$F3_JAVA/current/bi
   check "F3: the upgrade did not leave the unit naming a dead java as its exec" bash -c \
     "! grep -qF '$F3_OLD/bin/java' '$TMP/f3-exec.log'"
 else
-  echo "skip F3: this host cannot re-point the SDKMAN! current symlink; the upgrade row has no case here" >&2
+  echo "skip F3 (host-conditioned): this host cannot re-point the SDKMAN! current symlink; the upgrade row has no case here" >&2
 fi
 
 # F4 — with a JDK but no SDK, a foreign /usr/bin/adb first on PATH made the install write the skill,
@@ -870,7 +984,7 @@ mkdir -p "$F4B_SDK" "$F4B_HOME/bin"; : > "$F4B_HOME/.bashrc"
 printf '%s\n' '#!/bin/sh' 'echo "f4b-adb $@"' > "$F4B_SDK/adb"; chmod +x "$F4B_SDK/adb"
 chmod a-w "$F4B_SDK"
 if [ -w "$F4B_SDK" ]; then
-  echo "skip F4b: $F4B_SDK is still writable (running as root?); the unwritable-SDK row has no case here" >&2
+  echo "skip F4b (host-conditioned): $F4B_SDK is still writable (running as root, or a host whose chmod cannot deny write such as Windows); the unwritable-SDK row has no case here" >&2
 else
   env HOME="$F4B_HOME" PATH="$STUB:$PATH" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
     --adb "$F4B_SDK/adb" --jar "$JAR" --no-ui --home "$F4B_HOME" >"$TMP/f4b-unwritable.log" 2>&1; rcf4b=$?
@@ -893,20 +1007,92 @@ else
   for dev in test_install.sh test_e2e.sh test_wrapper.sh test_demo.sh fake-adb fake-emulator; do
     printf '#!/bin/sh\n# dev-only\n' > "$MI/scripts/$dev"; chmod +x "$MI/scripts/$dev"
   done
-  cp "$ROOT/README.md" "$ROOT/SECURITY.md" "$ROOT/CUTOVER.md" "$MI/"
+  cp "$ROOT/README.md" "$ROOT/SECURITY.md" "$ROOT/CUTOVER.md" "$ROOT/LICENSE" "$ROOT/NOTICE" "$MI/"
   cp "$ROOT/skills/corral/SKILL.md" "$MI/skills/corral/"
-  cp "$MI/scripts/install.sh" "$MI/README.md" "$MI/SECURITY.md" "$MI/CUTOVER.md" "$MI_B/"
+  cp "$MI/scripts/install.sh" "$MI/README.md" "$MI/SECURITY.md" "$MI/CUTOVER.md" "$MI/LICENSE" "$MI/NOTICE" "$MI_B/"
   cp "$MI/skills/corral/SKILL.md" "$MI_B/skills/corral/"
   cp "$JAR" "$MI_B/corral-daemon-all.jar"; cp "$UI_JAR" "$MI_B/corral-ui-all.jar"
-  bash "$MI/scripts/make-installer.sh" --check >"$TMP/f5-clean.log" 2>&1; clean_rc=$?
+  bash "$MI/scripts/make-installer.sh" --check --os "$HOST_OS" >"$TMP/f5-clean.log" 2>&1; clean_rc=$?
   check "F5: a clean synthetic bundle (no dev files) passes --check" bash -c \
-    "[ '$clean_rc' -eq 0 ] && grep -q 'bundle up to date' '$TMP/f5-clean.log'"
+    "[ '$clean_rc' -eq 0 ] && grep -q 'bundle up to date' '$TMP/f5-clean.log' && grep -qF 'native entries ok ($HOST_OS)' '$TMP/f5-clean.log'"
+  check "row59 F5: LICENSE and NOTICE are mirrored into the bundle" bash -c \
+    "cmp -s '$MI/LICENSE' '$MI_B/LICENSE' && cmp -s '$MI/NOTICE' '$MI_B/NOTICE'"
+  # Row 111: --check --os names the leg; feeding it the other OS's jar fails on the native entries.
+  bash "$MI/scripts/make-installer.sh" --check --os "$OTHER_OS" >"$TMP/f5-wrong-os.log" 2>&1; wrong_rc=$?
+  check "row111: --check --os $OTHER_OS rejects the $HOST_OS native jar by name" bash -c \
+    "[ '$wrong_rc' -ne 0 ] && grep -q 'native entries' '$TMP/f5-wrong-os.log' && grep -qF 'for $OTHER_OS' '$TMP/f5-wrong-os.log'"
+  # Item 65: --os accepts the transition-only bridge leg, but that leg needs BOTH desktop natives
+  # in one jar, so the synthetic host single-native jar must fail --check naming bridge.
+  bash "$MI/scripts/make-installer.sh" --check --os bridge >"$TMP/f5-bridge-missing.log" 2>&1; bridge_missing_rc=$?
+  check "item65: --check --os bridge rejects a single-native jar, naming bridge" bash -c \
+    "[ '$bridge_missing_rc' -ne 0 ] && grep -q 'native entries' '$TMP/f5-bridge-missing.log' && grep -qF 'for bridge' '$TMP/f5-bridge-missing.log'"
+  bash "$MI/scripts/make-installer.sh" --check --os macos >"$TMP/f5-bad-os.log" 2>&1; bad_os_rc=$?
+  check "item65: --os still rejects an unsupported leg (macos)" bash -c \
+    "[ '$bad_os_rc' -eq 2 ] && grep -qF \"unknown OS 'macos'\" '$TMP/f5-bad-os.log'"
   printf '#!/bin/sh\n' > "$MI_B/test_install.sh"
   printf '#!/bin/sh\n' > "$MI_B/fake-adb"
   mkdir -p "$MI_B/tests/fixtures"; printf '# stale\n' > "$MI_B/tests/fixtures/legacy-skill-pass47.md"
-  bash "$MI/scripts/make-installer.sh" --check >"$TMP/f5-dirty.log" 2>&1; dirty_rc=$?
+  bash "$MI/scripts/make-installer.sh" --check --os "$HOST_OS" >"$TMP/f5-dirty.log" 2>&1; dirty_rc=$?
   check "F5: dev-only suites, fake binaries and fixtures in a bundle fail --check, named" bash -c \
     "[ '$dirty_rc' -ne 0 ] && grep -q 'test_install.sh -> STALE' '$TMP/f5-dirty.log' && grep -q 'fake-adb -> STALE' '$TMP/f5-dirty.log' && grep -q 'tests -> STALE' '$TMP/f5-dirty.log'"
+  # Review 60 + row 111: the installer zip name derives from the version the built jars report
+  # (their corral-version resource) and the per-OS asset suffix, not from a separate git describe.
+  # Drive the real --zip path in the synthetic repo: jars already staged, a no-op gradlew, and a
+  # zip stub that touches the archive.
+  mkdir -p "$MI/corral-daemon/build/libs" "$MI/corral-ui/build/libs" "$TMP/fakebin"
+  cp "$JAR" "$MI/corral-daemon/build/libs/corral-daemon-all.jar"
+  cp "$UI_JAR" "$MI/corral-ui/build/libs/corral-ui-all.jar"
+  printf '%s\n' '#!/bin/sh' 'exit 0' > "$MI/gradlew"; chmod +x "$MI/gradlew"
+  cat > "$TMP/fakebin/zip" <<'EOS'
+#!/bin/sh
+for a in "$@"; do
+  case "$a" in
+    -*) ;;
+    *) : > "$a" ;;
+  esac
+done
+cat >/dev/null
+exit 0
+EOS
+  chmod +x "$TMP/fakebin/zip"
+  jar_ver=$(unzip -p "$MI/corral-daemon/build/libs/corral-daemon-all.jar" corral-version | tr -d '\r\n')
+  PATH="$TMP/fakebin:$PATH" bash "$MI/scripts/make-installer.sh" --zip --os "$HOST_OS" >"$TMP/f5-zip.log" 2>&1; zip_rc=$?
+  if [ "$zip_rc" -ne 0 ]; then sed -n '1,80p' "$TMP/f5-zip.log" >&2; fi
+  check "row60/111: make-installer --zip names the archive from corral-version and the OS leg" bash -c \
+    "[ '$zip_rc' -eq 0 ] && [ -n '$jar_ver' ] && grep -qF 'Built dist/corral-$jar_ver-$HOST_OS.zip' '$TMP/f5-zip.log' && [ -f '$MI/dist/corral-$jar_ver-$HOST_OS.zip' ]"
+  check "row111: make-installer --zip writes a matching .sha256 sidecar for that leg" bash -c \
+    "[ -f '$MI/dist/corral-$jar_ver-$HOST_OS.zip.sha256' ] && ( cd '$MI/dist' && sha256sum -c 'corral-$jar_ver-$HOST_OS.zip.sha256' >/dev/null 2>&1 )"
+  # Row 111 task 4: --check --os verifies that leg's sidecar. Remove it and the check must fail
+  # naming the missing sidecar (the synthetic zip is a stub, so skip the unreadable-archive noise).
+  rm -f "$MI/dist/corral-$jar_ver-$HOST_OS.zip.sha256"
+  bash "$MI/scripts/make-installer.sh" --check --os "$HOST_OS" >"$TMP/f5-missing-sha.log" 2>&1; nosha_rc=$?
+  check "row111: --check --os fails when the leg's dist zip has no .sha256 sidecar" bash -c \
+    "[ '$nosha_rc' -ne 0 ] && grep -q 'missing sidecar .sha256' '$TMP/f5-missing-sha.log'"
+  # Item 65: drive the bridge leg through --zip in the synthetic repo. The jar must list BOTH
+  # desktop natives; add stub entries with the JDK jar tool (only entry names are gated).
+  BRIDGE_JAR="$TMP/bridge-ui.jar"
+  cp "$UI_JAR" "$BRIDGE_JAR"
+  NATIVE_DIR="$TMP/bridge-native"; mkdir -p "$NATIVE_DIR"
+  printf 'bridge-stub\n' > "$NATIVE_DIR/libskiko-linux-x64.so"
+  printf 'bridge-stub\n' > "$NATIVE_DIR/skiko-windows-x64.dll"
+  if ! ( cd "$NATIVE_DIR" && jar uf "$BRIDGE_JAR" libskiko-linux-x64.so skiko-windows-x64.dll ) >/dev/null 2>&1; then
+    echo "note: item65 bridge --zip row skipped (could not synthesize a two-native jar with jar uf)" >&2
+  else
+    cp "$BRIDGE_JAR" "$MI/corral-ui/build/libs/corral-ui-all.jar"
+    rm -rf "$MI/dist"
+    PATH="$TMP/fakebin:$PATH" bash "$MI/scripts/make-installer.sh" --zip --os bridge >"$TMP/f5-bridge-zip.log" 2>&1; bridge_zip_rc=$?
+    if [ "$bridge_zip_rc" -ne 0 ]; then sed -n '1,80p' "$TMP/f5-bridge-zip.log" >&2; fi
+    check "item65: --zip --os bridge writes the legacy flat dist/corral-<version>.zip (no -bridge suffix)" bash -c \
+      "[ '$bridge_zip_rc' -eq 0 ] && grep -qF 'Built dist/corral-$jar_ver.zip' '$TMP/f5-bridge-zip.log' && [ -f '$MI/dist/corral-$jar_ver.zip' ] && [ ! -e '$MI/dist/corral-$jar_ver-bridge.zip' ]"
+    check "item65: the bridge --zip writes a matching legacy flat .sha256 sidecar" bash -c \
+      "[ '$bridge_zip_rc' -eq 0 ] && [ -f '$MI/dist/corral-$jar_ver.zip.sha256' ] && ( cd '$MI/dist' && sha256sum -c 'corral-$jar_ver.zip.sha256' >/dev/null 2>&1 )"
+    # --check --os bridge must verify that same legacy flat archive + sidecar; removing the flat
+    # sidecar must fail naming dist/corral-<version>.zip (not a -bridge.zip name).
+    rm -f "$MI/dist/corral-$jar_ver.zip.sha256"
+    bash "$MI/scripts/make-installer.sh" --check --os bridge >"$TMP/f5-bridge-nosha.log" 2>&1; bridge_nosha_rc=$?
+    check "item65: --check --os bridge verifies the legacy flat archive's .sha256 sidecar" bash -c \
+      "[ '$bridge_nosha_rc' -ne 0 ] && grep -qF 'dist/corral-$jar_ver.zip -> UPDATED (missing sidecar .sha256)' '$TMP/f5-bridge-nosha.log'"
+  fi
   if [ -d "$ROOT/corral-installer" ]; then
     # The bundle this machine actually built: no dev-shaped entry may be in it.
     stale=""
@@ -935,7 +1121,8 @@ printf '%s\n' '#!/bin/sh' 'echo "MINGW64_NT-10.0-22631"' > "$WIN_STUB/uname"
 # family, whether path separators are normalised, and the root), so an installer that stops asking
 # for any of them fails these rows.
 # PS_KILL_FAIL=1 leaves them alive (a stop that did not work); PS_QUERY_FAIL=1 fails every query;
-# PS_QUERY_FAIL_AT=<n> fails only the n-th query (a transient failure).
+# PS_QUERY_FAIL_AT=<n> fails only the n-th query (a transient failure); PS_LIMIT_FAIL=1 fails the
+# install-time Get/Set-ScheduledTask ExecutionTimeLimit update (the task itself is still created).
 #
 # THE GUARD (row 30, F1): this stub REFUSES to stop a pid that is not in the table, that arrives with
 # no CORRAL_INSTALL_ROOT at all, or whose JAR (not whose command line) is not under that root — and
@@ -1050,6 +1237,9 @@ case "\$cmd" in
         fi;;
       esac
     done < "\$TABLE";;
+  *Get-ScheduledTask*)
+    if [ "\${PS_LIMIT_FAIL:-0}" = 1 ]; then printf 'Access is denied.\r\n' >&2; exit 1; fi
+    exit 0;;
 esac
 exit 0
 EOF
@@ -1090,6 +1280,10 @@ exit 0
 EOF
 chmod +x "$WIN_STUB/uname" "$WIN_STUB/schtasks"
 ps_stub "$WIN_STUB"
+# Render a path the way install.sh's win_path does (cygpath on a real Git Bash, plain otherwise).
+# Defined here, before the early Windows rows (row 36 lock, row 114) that compare rendered paths;
+# the later Scheduled Task rows reuse it.
+winp() { cygpath -w "$1" 2>/dev/null || printf '%s' "$1"; }
 
 TMPHOME_W="$TMP/home-win"; SDK_W="$TMPHOME_W/Android/Sdk/platform-tools"
 mkdir -p "$SDK_W" "$TMPHOME_W/bin"; : > "$TMPHOME_W/.bashrc"
@@ -1119,8 +1313,8 @@ check "win: SDK adb left untouched (no POSIX wrapper on the adb path)" \
   test "$(sha256sum "$SDK_W/adb" | cut -d' ' -f1)" = "$WIN_ADB_SHA"
 # honest reporting: platform, the not-done lines, and no claim of an absent shim/unit/launcher
 check "win: output states the platform" grep -q 'platform: Windows' "$TMP/win-install.log"
-check "win: output says the POSIX shim, systemd unit and UI launcher were NOT done" bash -c \
-  "grep -q 'no POSIX corral/adb shim' '$TMP/win-install.log' && grep -q 'no systemd unit' '$TMP/win-install.log' && grep -q 'no corral-ui shim' '$TMP/win-install.log'"
+check "win: output says the POSIX shim and systemd unit were NOT done and no console was installed" bash -c \
+  "grep -q 'no POSIX corral/adb shim' '$TMP/win-install.log' && grep -q 'no systemd unit' '$TMP/win-install.log' && grep -q 'no corral-ui console' '$TMP/win-install.log' && [ ! -e '$TMPHOME_W/bin/corral-ui.bat' ]"
 check "win: never claims a shim/unit that does not exist" bash -c \
   "! grep -qi 'shim is active' '$TMP/win-install.log' && ! grep -q 'Installed: corral-ui (~/bin/corral-ui' '$TMP/win-install.log'"
 check "win: gate points at the .bat shim" grep -qF "$TMPHOME_W/bin/corral.bat" "$TMPHOME_W/.gradle/init.d/corral-gate.gradle.kts"
@@ -1386,6 +1580,12 @@ check "console jar only: the daemon jar WAS refreshed and the task started" bash
   "cmp -s '$JAR' '$UI_ONLY_HOME/.corral/corral-daemon-all.jar' && grep -q '/run /tn CorralDaemon' '$TMP/uilock-schtasks.log'"
 check "console jar only: the trust line does not say the task was not started" bash -c \
   "! grep -q 'definition refreshed; NOT started' '$TMP/uionly-install.log'"
+# Row 114: a locked console jar must not stop the Windows console launcher from being written or
+# refreshed against the stable installed jar path; the launcher is independent of the jar lock.
+check "console jar locked: the Windows console launcher is still written against the stable jar path" bash -c \
+  "[ -f '$UI_LOCK_HOME/bin/corral-ui.bat' ] && grep -qF 'start \"\" \"$(winp "$FAKE_JAVA")\" -jar \"$(winp "$UI_LOCK_HOME/.corral/corral-ui-all.jar")\" %*' '$UI_LOCK_HOME/bin/corral-ui.bat'"
+check "console jar only: the Windows console launcher is written against the stable jar path" bash -c \
+  "[ -f '$UI_ONLY_HOME/bin/corral-ui.bat' ] && grep -qF 'start \"\" \"$(winp "$FAKE_JAVA")\" -jar \"$(winp "$UI_ONLY_HOME/.corral/corral-ui-all.jar")\" %*' '$UI_ONLY_HOME/bin/corral-ui.bat'"
 
 # ===== POSIX byte-for-byte guard: the Linux path must not change =====
 # Compare the current installer against the pre-change installer (the commit this row branched from,
@@ -1428,7 +1628,7 @@ else
     # same template, so a byte comparison of that one file compares nothing. The new shape and the
     # upgrade case are pinned by the F3 rows above instead.
     ( cd "$CMP_HOME" && find . -type f | sort \
-        | grep -vE '^\./(\.agents|\.claude)/|^\./\.config/systemd/user/corral\.service$' \
+        | grep -vE '^\./(\.agents|\.claude)/|^\./\.config/systemd/user/corral\.service$|^\./\.config/corral/access$' \
         | xargs sha256sum ) > "$TMP/$2.files"
   }
   posix_snapshot "$TMP/posix-pre-bundle" posix-pre
@@ -1449,7 +1649,7 @@ else
   # No alternative may contain the sed address delimiter `/`: a `/` ends the address early, sed then
   # fails on BOTH sides and two empty files compare equal — the guard would pass vacuously (the
   # non-empty check below is what makes that loud instead).
-  drop_re='^\(Cutover checklist (\|then verify a gradle installDebug\|Adoption guide (\|Then verify: corral doctor\|Agent skill not installed: no ~\|Installed the corral agent skill (\|Linked the corral agent skill for Claude Code (\|Left alone (not a symlink into ~\|==> Installed to \|  CLI + adb wrapper: \|  console: \|  daemon jar: \|PATH: put \|  export PATH=\|  (appended to \|  ([^ ]* already contain it\|  (there is no \|==> Installed. Smoke-test\|Stashed real adb as \|  an adb.real already there was NOT overwritten\|  An adb.real already at \)'
+  drop_re='^\(Cutover checklist (\|then verify a gradle installDebug\|Adoption guide (\|Then verify: corral doctor\|Agent skill not installed: no ~\|Installed the corral agent skill (\|Linked the corral agent skill for Claude Code (\|Left alone (not a symlink into ~\|Access file: \|==> Installed to \|  CLI + adb wrapper: \|  console: \|  daemon jar: \|PATH: put \|  export PATH=\|  (appended to \|  ([^ ]* already contain it\|  (there is no \|==> Installed. Smoke-test\|Stashed real adb as \|  an adb.real already there was NOT overwritten\|  An adb.real already at \)'
   sed -e "/$drop_re/d" "$TMP/posix-pre.log" > "$TMP/posix-pre.log.cmp"
   sed -e "/$drop_re/d" "$TMP/posix-new.log" > "$TMP/posix-new.log.cmp"
   check "POSIX: the filtered logs both have content (a broken filter cannot pass the next row vacuously)" \
@@ -1518,6 +1718,325 @@ else
   check "POSIX+AppData SDK: nothing was installed into the sandbox by the refused run" \
     bash -c "[ ! -e '$AD_HOME/.corral' ] && [ ! -e '$AD_HOME/bin/adb' ] && [ ! -e '$AD_HOME/bin/corral' ]"
 fi
+
+# ===== ROW 87: --client is the device host (gates + record file, never a daemon) =================
+# A device host reaches a daemon on another machine, so the install lands the CLI + adb shims, the
+# daemon jar, the gradle gate/rules and ~/.config/corral/url — and NONE of the daemon host's parts
+# (unit, console, daemon.env, observer seeding). The record file belongs to Corral and is always
+# rewritten; the rc exports are grep-guarded like the PATH/CORRAL_REAL_ADB lines.
+CLIENT_HOME="$TMP/home-client"; CLIENT_SDK="$CLIENT_HOME/Android/Sdk/platform-tools"
+mkdir -p "$CLIENT_SDK" "$CLIENT_HOME/bin"; : > "$CLIENT_HOME/.bashrc"
+printf '%s\n' '#!/bin/sh' 'echo "client-sdk-adb $@"' > "$CLIENT_SDK/adb"; chmod +x "$CLIENT_SDK/adb"
+client_run() {
+  env HOME="$CLIENT_HOME" PATH="$STUB:$PATH" bash "$SRC/install.sh" \
+    --java "$FAKE_JAVA" --adb "$CLIENT_SDK/adb" --jar "$JAR" --home "$CLIENT_HOME" \
+    --client --url "http://corral-lab:8798" "$@"
+}
+client_run >"$TMP/client1.log" 2>&1; rc_client=$?
+dump_on_fail "$rc_client" "$TMP/client1.log"
+check "87 client: install exits 0 and writes the shims, jar, gate and rules" bash -c \
+  "[ '$rc_client' -eq 0 ] && [ -x '$CLIENT_HOME/bin/adb' ] && [ -x '$CLIENT_HOME/bin/corral' ] && [ -f '$CLIENT_HOME/.corral/corral-daemon-all.jar' ] && [ -f '$CLIENT_HOME/.gradle/init.d/corral-gate.gradle.kts' ] && [ -f '$CLIENT_HOME/.config/corral/rules' ]"
+
+check "87 client: the record file is exactly CORRAL_URL and the two-line tcp socket (no //)" bash -c \
+  "printf 'CORRAL_URL=http://corral-lab:8798\nADB_SERVER_SOCKET=tcp:corral-lab:5037\n' | cmp -s - '$CLIENT_HOME/.config/corral/url'"
+
+# The two exports are grep-guarded: a re-run adds no second line for either.
+client_run >"$TMP/client2.log" 2>&1; rc_client2=$?
+dump_on_fail "$rc_client2" "$TMP/client2.log"
+check "87 client: .bashrc exports CORRAL_URL and ADB_SERVER_SOCKET once each after a re-run" bash -c \
+  "[ '$rc_client2' -eq 0 ] && [ \"\$(grep -c '^export CORRAL_URL=' '$CLIENT_HOME/.bashrc')\" -eq 1 ] && [ \"\$(grep -c '^export ADB_SERVER_SOCKET=' '$CLIENT_HOME/.bashrc')\" -eq 1 ]"
+
+check "87 client: no systemd unit, no console and no daemon.env" bash -c \
+  "[ ! -e '$CLIENT_HOME/.config/systemd/user/corral.service' ] && [ ! -e '$CLIENT_HOME/bin/corral-ui' ] && [ ! -e '$CLIENT_HOME/.corral/corral-ui-all.jar' ] && [ ! -e '$CLIENT_HOME/.local/share/applications/corral-ui.desktop' ] && [ ! -e '$CLIENT_HOME/.config/corral/daemon.env' ]"
+
+# Either half of the pair alone is a usage error, never a half install.
+client_usage_rc() {
+  env HOME="$CLIENT_HOME" PATH="$STUB:$PATH" bash "$SRC/install.sh" --home "$CLIENT_HOME" "$@" \
+    >/dev/null 2>&1; echo $?
+}
+rc_client_no_url=$(client_usage_rc --client)
+rc_url_no_client=$(client_usage_rc --url http://corral-lab:8798)
+check "87 client: --client without --url and --url without --client both refuse with rc 2" bash -c \
+  "[ '$rc_client_no_url' -eq 2 ] && [ '$rc_url_no_client' -eq 2 ]"
+
+# A scheme-less --url is normalized before either the record file or the rc lines are written; a
+# value that is still unusable after http:// is refused (never written as a garbage host).
+CLIENT_NORM_HOME="$TMP/home-client-normalize"; CLIENT_NORM_SDK="$CLIENT_NORM_HOME/Android/Sdk/platform-tools"
+mkdir -p "$CLIENT_NORM_SDK" "$CLIENT_NORM_HOME/bin"; : > "$CLIENT_NORM_HOME/.bashrc"
+printf '%s\n' '#!/bin/sh' 'echo "norm-sdk-adb $@"' > "$CLIENT_NORM_SDK/adb"; chmod +x "$CLIENT_NORM_SDK/adb"
+env HOME="$CLIENT_NORM_HOME" PATH="$STUB:$PATH" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
+  --adb "$CLIENT_NORM_SDK/adb" --jar "$JAR" --home "$CLIENT_NORM_HOME" \
+  --client --url "corral-lab:8798" >"$TMP/client-normalize.log" 2>&1; rc_norm=$?
+dump_on_fail "$rc_norm" "$TMP/client-normalize.log"
+check "87 client: a scheme-less --url is written with http:// in the record and the rc export" bash -c \
+  "[ '$rc_norm' -eq 0 ] && printf 'CORRAL_URL=http://corral-lab:8798\nADB_SERVER_SOCKET=tcp:corral-lab:5037\n' | cmp -s - '$CLIENT_NORM_HOME/.config/corral/url' && grep -qx 'export CORRAL_URL=\"http://corral-lab:8798\"' '$CLIENT_NORM_HOME/.bashrc'"
+
+CLIENT_BAD_HOME="$TMP/home-client-badurl"; mkdir -p "$CLIENT_BAD_HOME/bin"
+rc_bad_url=$(env HOME="$CLIENT_BAD_HOME" PATH="$STUB:$PATH" bash "$SRC/install.sh" --home "$CLIENT_BAD_HOME" \
+  --client --url "fd00::5:8798" >"$TMP/client-badurl.log" 2>&1; echo $?)
+check "87 client: an unusable --url is refused with rc 2 and writes nothing" bash -c \
+  "[ '$rc_bad_url' -eq 2 ] && grep -q 'not a usable URL' '$TMP/client-badurl.log' && [ ! -e '$CLIENT_BAD_HOME/.config/corral/url' ] && [ ! -e '$CLIENT_BAD_HOME/.corral/corral-daemon-all.jar' ]"
+
+# A loopback --url needs an explicit socket: deriving tcp:127.0.0.1:5037 would point adb at THIS
+# machine's own server, not the tunnel/forward to the daemon host.
+rc_client_loop_nosock=$(env HOME="$CLIENT_HOME" PATH="$STUB:$PATH" bash "$SRC/install.sh" \
+  --home "$CLIENT_HOME" --client --url "http://127.0.0.1:8798" >"$TMP/client-loop-nosock.log" 2>&1; echo $?)
+check "87 client: a loopback --url without --adb-socket refuses with rc 2" bash -c \
+  "[ '$rc_client_loop_nosock' -eq 2 ] && grep -q 'needs --adb-socket' '$TMP/client-loop-nosock.log'"
+
+CLIENT_LO_HOME="$TMP/home-client-loop"; CLIENT_LO_SDK="$CLIENT_LO_HOME/Android/Sdk/platform-tools"
+mkdir -p "$CLIENT_LO_SDK" "$CLIENT_LO_HOME/bin"; : > "$CLIENT_LO_HOME/.bashrc"
+printf '%s\n' '#!/bin/sh' 'echo "loop-sdk-adb $@"' > "$CLIENT_LO_SDK/adb"; chmod +x "$CLIENT_LO_SDK/adb"
+env HOME="$CLIENT_LO_HOME" PATH="$STUB:$PATH" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
+  --adb "$CLIENT_LO_SDK/adb" --jar "$JAR" --home "$CLIENT_LO_HOME" \
+  --client --url "http://127.0.0.1:8798" --adb-socket "tcp:127.0.0.1:15037" \
+  >"$TMP/client-loop.log" 2>&1; rc_client_loop=$?
+dump_on_fail "$rc_client_loop" "$TMP/client-loop.log"
+check "87 client: a loopback --url with --adb-socket writes that socket to the record and the rc" bash -c \
+  "[ '$rc_client_loop' -eq 0 ] && printf 'CORRAL_URL=http://127.0.0.1:8798\nADB_SERVER_SOCKET=tcp:127.0.0.1:15037\n' | cmp -s - '$CLIENT_LO_HOME/.config/corral/url' && grep -qx 'export ADB_SERVER_SOCKET=\"tcp:127.0.0.1:15037\"' '$CLIENT_LO_HOME/.bashrc'"
+
+# Coexistence: a normal host install first (its own sandbox), then a client install over it. The
+# client install must proceed, leave the unit byte-identical and say the daemon is untouched.
+COEX_HOME="$TMP/home-client-coexist"; COEX_SDK="$COEX_HOME/Android/Sdk/platform-tools"
+mkdir -p "$COEX_SDK" "$COEX_HOME/bin"; : > "$COEX_HOME/.bashrc"
+printf '%s\n' '#!/bin/sh' 'echo "coexist-sdk-adb $@"' > "$COEX_SDK/adb"; chmod +x "$COEX_SDK/adb"
+env HOME="$COEX_HOME" PATH="$STUB:$PATH" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
+  --adb "$COEX_SDK/adb" --jar "$JAR" --no-ui --home "$COEX_HOME" \
+  >"$TMP/client-coexist-host.log" 2>&1; rc_coexist_host=$?
+COEX_UNIT="$COEX_HOME/.config/systemd/user/corral.service"
+unit_sha_before=$(sha256sum "$COEX_UNIT" 2>/dev/null | cut -d' ' -f1)
+env HOME="$COEX_HOME" PATH="$STUB:$PATH" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
+  --jar "$JAR" --home "$COEX_HOME" --client --url "http://corral-lab:8798" \
+  >"$TMP/client-coexist.log" 2>&1; rc_coexist=$?
+unit_sha_after=$(sha256sum "$COEX_UNIT" 2>/dev/null | cut -d' ' -f1)
+dump_on_fail "$rc_coexist_host" "$TMP/client-coexist-host.log"
+dump_on_fail "$rc_coexist" "$TMP/client-coexist.log"
+check "87 client: beside a host install it proceeds, leaves the unit byte-identical and says so" bash -c \
+  "[ '$rc_coexist_host' -eq 0 ] && [ -n '$unit_sha_before' ] && [ '$rc_coexist' -eq 0 ] && [ '$unit_sha_before' = '$unit_sha_after' ] && grep -q 'Host install detected' '$TMP/client-coexist.log' && grep -q 'daemon left untouched' '$TMP/client-coexist.log'"
+
+# Client uninstall beside a host install: the shims, gate and jar are shared, so removing them takes
+# the host's PATH adb/corral too. The summary must say that honestly in ONE line, while the host's
+# own unit and daemon.env stay byte-identical — never silently lose the entry points.
+env HOME="$COEX_HOME" PATH="$STUB:$PATH" bash "$SRC/install.sh" --home "$COEX_HOME" --client --uninstall \
+  >"$TMP/client-coexist-uninstall.log" 2>&1; rc_coexist_un=$?
+unit_sha_after_un=$(sha256sum "$COEX_UNIT" 2>/dev/null | cut -d' ' -f1)
+dump_on_fail "$rc_coexist_un" "$TMP/client-coexist-uninstall.log"
+check "87 client uninstall beside a host: the honest line names the removed shared pieces and the untouched daemon" bash -c \
+  "[ '$rc_coexist_un' -eq 0 ] && grep -q '^Note: this host also runs a daemon, left untouched' '$TMP/client-coexist-uninstall.log' && grep -qF 'removed ~/bin/adb (the adb wrapper), ~/bin/corral, the gradle gate' '$TMP/client-coexist-uninstall.log' && ! grep '^Note:' '$TMP/client-coexist-uninstall.log' | grep -q 'the CLI jar' && grep -qF 'restored the SDK adb shim from adb.real' '$TMP/client-coexist-uninstall.log' && grep -qF 'PATH-side adb and corral entry points are gone' '$TMP/client-coexist-uninstall.log'"
+check "87 client uninstall beside a host: the host's unit and daemon.env survive byte-identical" bash -c \
+  "[ -n '$unit_sha_before' ] && [ '$unit_sha_before' = '$unit_sha_after_un' ] && [ -f '$COEX_HOME/.config/corral/daemon.env' ]"
+check "87 client uninstall beside a host: the shared client pieces go but the daemon's jar is kept and named" bash -c \
+  "[ ! -e '$COEX_HOME/bin/adb' ] && [ ! -e '$COEX_HOME/bin/corral' ] && [ ! -e '$COEX_HOME/.gradle/init.d/corral-gate.gradle.kts' ] && [ ! -e '$COEX_HOME/.config/corral/url' ] && [ -f '$COEX_HOME/.corral/corral-daemon-all.jar' ] && grep -qF 'Left in place (the daemon on this host runs it): ~/.corral/corral-daemon-all.jar' '$TMP/client-coexist-uninstall.log' && ! grep '^Removed:' '$TMP/client-coexist-uninstall.log' | grep -q 'corral-daemon-all.jar'"
+
+# Idempotence of the whole client install: rc 0, no duplicate exports, the record file still two lines.
+client_run >"$TMP/client3.log" 2>&1; rc_client3=$?
+dump_on_fail "$rc_client3" "$TMP/client3.log"
+check "87 client: a re-run is idempotent (rc 0, one export each, the record still two lines)" bash -c \
+  "[ '$rc_client3' -eq 0 ] && [ \"\$(grep -c '^export CORRAL_URL=' '$CLIENT_HOME/.bashrc')\" -eq 1 ] && [ \"\$(grep -c '^export ADB_SERVER_SOCKET=' '$CLIENT_HOME/.bashrc')\" -eq 1 ] && [ \"\$(wc -l < '$CLIENT_HOME/.config/corral/url')\" -eq 2 ]"
+
+# A new --url on a re-run must not leave the old export in force: the installer owns its exact
+# `export NAME="..."` spelling, so it rewrites a differing line and names file, old and new.
+client_run --url "http://new-lab:8798" >"$TMP/client-rerun-url.log" 2>&1; rc_client_rerun=$?
+dump_on_fail "$rc_client_rerun" "$TMP/client-rerun-url.log"
+check "87 client re-run: a new URL rewrites both rc exports and the record" bash -c \
+  "[ '$rc_client_rerun' -eq 0 ] && grep -qx 'export CORRAL_URL=\"http://new-lab:8798\"' '$CLIENT_HOME/.bashrc' && grep -qx 'export ADB_SERVER_SOCKET=\"tcp:new-lab:5037\"' '$CLIENT_HOME/.bashrc' && [ \"\$(grep -c '^export CORRAL_URL=' '$CLIENT_HOME/.bashrc')\" -eq 1 ] && printf 'CORRAL_URL=http://new-lab:8798\nADB_SERVER_SOCKET=tcp:new-lab:5037\n' | cmp -s - '$CLIENT_HOME/.config/corral/url'"
+check "87 client re-run: the warning names the rc file, the old value and the new value" bash -c \
+  "grep -qF 'WARNING: $CLIENT_HOME/.bashrc exported an old CORRAL_URL (http://corral-lab:8798); rewriting it to the new value (http://new-lab:8798)' '$TMP/client-rerun-url.log' && grep -qF 'WARNING: $CLIENT_HOME/.bashrc exported an old ADB_SERVER_SOCKET (tcp:corral-lab:5037); rewriting it to the new value (tcp:new-lab:5037)' '$TMP/client-rerun-url.log'"
+
+# The record file must bracket an IPv6 host. A separate sandbox keeps CLIENT_HOME's record intact.
+# [::1] is loopback, so it also needs an explicit tunnel socket.
+CLIENT6_HOME="$TMP/home-client-ipv6"; CLIENT6_SDK="$CLIENT6_HOME/Android/Sdk/platform-tools"
+mkdir -p "$CLIENT6_SDK" "$CLIENT6_HOME/bin"; : > "$CLIENT6_HOME/.bashrc"
+printf '%s\n' '#!/bin/sh' 'echo "client6-sdk-adb $@"' > "$CLIENT6_SDK/adb"; chmod +x "$CLIENT6_SDK/adb"
+env HOME="$CLIENT6_HOME" PATH="$STUB:$PATH" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
+  --adb "$CLIENT6_SDK/adb" --jar "$JAR" --home "$CLIENT6_HOME" \
+  --client --url "http://[::1]:8798" --adb-socket "tcp:[::1]:15037" \
+  >"$TMP/client6.log" 2>&1; rc_client6=$?
+dump_on_fail "$rc_client6" "$TMP/client6.log"
+check "87 client: an IPv6 --url and --adb-socket stay bracketed in the record file" bash -c \
+  "[ '$rc_client6' -eq 0 ] && printf 'CORRAL_URL=http://[::1]:8798\nADB_SERVER_SOCKET=tcp:[::1]:15037\n' | cmp -s - '$CLIENT6_HOME/.config/corral/url'"
+
+# ===== ROW 87: --client --uninstall removes only the device host's own artifacts =================
+# The unit is not part of a device host. Check its absence BEFORE and AFTER, so a stray create or an
+# over-broad host uninstall cannot pass unnoticed.
+check "87 client uninstall: no systemd unit before the uninstall" test ! -e "$CLIENT_HOME/.config/systemd/user/corral.service"
+env HOME="$CLIENT_HOME" PATH="$STUB:$PATH" bash "$SRC/install.sh" --home "$CLIENT_HOME" --client --uninstall \
+  >"$TMP/client-uninstall.log" 2>&1; rc_client_un=$?
+dump_on_fail "$rc_client_un" "$TMP/client-uninstall.log"
+check "87 client uninstall: exits 0 and removes the shims, gate files, record file and CLI jar" bash -c \
+  "[ '$rc_client_un' -eq 0 ] && [ ! -e '$CLIENT_HOME/bin/adb' ] && [ ! -e '$CLIENT_HOME/bin/corral' ] && [ ! -e '$CLIENT_HOME/.gradle/init.d/corral-gate.gradle.kts' ] && [ ! -e '$CLIENT_HOME/.config/corral/gradle-tasks' ] && [ ! -e '$CLIENT_HOME/.config/corral/url' ] && [ ! -e '$CLIENT_HOME/.corral/corral-daemon-all.jar' ]"
+check "87 client uninstall: the CORRAL_URL/ADB_SERVER_SOCKET rc exports are gone (PATH/CORRAL_REAL_ADB stay)" bash -c \
+  "[ \"\$(grep -cE '^export (CORRAL_URL|ADB_SERVER_SOCKET)=' '$CLIENT_HOME/.bashrc')\" -eq 0 ] && grep -q '^export PATH=' '$CLIENT_HOME/.bashrc'"
+check "87 client uninstall: the SDK adb shim is restored to the real binary" bash -c \
+  "grep -q 'client-sdk-adb' '$CLIENT_SDK/adb' && [ ! -e '$CLIENT_SDK/adb.real' ]"
+check "87 client uninstall: the rules file is still present and named under Left in place" bash -c \
+  "[ -f '$CLIENT_HOME/.config/corral/rules' ] && grep -q '^Left in place' '$TMP/client-uninstall.log' && grep -qF '$CLIENT_HOME/.config/corral/rules' '$TMP/client-uninstall.log'"
+check "87 client uninstall: the systemd unit is still absent after the uninstall" test ! -e "$CLIENT_HOME/.config/systemd/user/corral.service"
+# No host install means no coexistence: the honest Note must be absent, not merely accurate — a
+# client-only machine must not be told a daemon's PATH entry points went.
+check "87 client uninstall (no host): the coexistence Note line is absent" bash -c \
+  "! grep -q '^Note: this host also runs a daemon' '$TMP/client-uninstall.log'"
+env HOME="$CLIENT_HOME" PATH="$STUB:$PATH" bash "$SRC/install.sh" --home "$CLIENT_HOME" --client --uninstall \
+  >"$TMP/client-uninstall2.log" 2>&1; rc_client_un2=$?
+dump_on_fail "$rc_client_un2" "$TMP/client-uninstall2.log"
+check "87 client uninstall: a re-run is a clean no-op (rc 0, 'Removed: nothing')" bash -c \
+  "[ '$rc_client_un2' -eq 0 ] && grep -q '^Removed: nothing' '$TMP/client-uninstall2.log'"
+
+# An edited rules file is the operator's, exactly like a hand-written shim: it must survive and the
+# summary must say so. A fresh sandbox so the byte-comparison branch is exercised from an install.
+CLIENT_RU_HOME="$TMP/home-client-rules"; CLIENT_RU_SDK="$CLIENT_RU_HOME/Android/Sdk/platform-tools"
+mkdir -p "$CLIENT_RU_SDK" "$CLIENT_RU_HOME/bin"; : > "$CLIENT_RU_HOME/.bashrc"
+printf '%s\n' '#!/bin/sh' 'echo "client-ru-sdk-adb $@"' > "$CLIENT_RU_SDK/adb"; chmod +x "$CLIENT_RU_SDK/adb"
+env HOME="$CLIENT_RU_HOME" PATH="$STUB:$PATH" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
+  --adb "$CLIENT_RU_SDK/adb" --jar "$JAR" --home "$CLIENT_RU_HOME" \
+  --client --url "http://corral-lab:8798" >"$TMP/client-rules-install.log" 2>&1; rc_client_ru=$?
+dump_on_fail "$rc_client_ru" "$TMP/client-rules-install.log"
+printf '\n# operator edit: devB is the flaky one\n' >> "$CLIENT_RU_HOME/.config/corral/rules"
+env HOME="$CLIENT_RU_HOME" PATH="$STUB:$PATH" bash "$SRC/install.sh" --home "$CLIENT_RU_HOME" --client --uninstall \
+  >"$TMP/client-rules-uninstall.log" 2>&1; rc_client_ru_un=$?
+dump_on_fail "$rc_client_ru_un" "$TMP/client-rules-uninstall.log"
+check "87 client uninstall: an edited rules file survives and is named under Left in place" bash -c \
+  "[ '$rc_client_ru_un' -eq 0 ] && grep -qF 'devB is the flaky one' '$CLIENT_RU_HOME/.config/corral/rules' && grep -q '^Left in place' '$TMP/client-rules-uninstall.log' && grep -qF '$CLIENT_RU_HOME/.config/corral/rules' '$TMP/client-rules-uninstall.log'"
+check "87 client uninstall (edited rules): the other client artifacts are still removed" bash -c \
+  "[ ! -e '$CLIENT_RU_HOME/bin/adb' ] && [ ! -e '$CLIENT_RU_HOME/bin/corral' ] && [ ! -e '$CLIENT_RU_HOME/.config/corral/url' ] && [ ! -e '$CLIENT_RU_HOME/.corral/corral-daemon-all.jar' ]"
+
+# ===== ROW 87: a Windows device host installs the .bat twins and no Scheduled Task ===============
+# The suite can only SIMULATE Windows through the MINGW `uname` stub. PATH here deliberately carries
+# no System32, so `command -v schtasks` is false: this row proves the client install never needs or
+# calls schtasks, and that it writes the record file instead of rc lines.
+CLIENT_WIN_STUB="$TMP/client-winstub"; mkdir -p "$CLIENT_WIN_STUB"
+printf '%s\n' '#!/bin/sh' 'echo "MINGW64_NT-10.0-22631"' > "$CLIENT_WIN_STUB/uname"; chmod +x "$CLIENT_WIN_STUB/uname"
+ps_stub "$CLIENT_WIN_STUB"   # F1: every Windows stub dir keeps the suite away from the host's PowerShell
+CLIENT_W_HOME="$TMP/home-client-win"; CLIENT_W_SDK="$CLIENT_W_HOME/Android/Sdk/platform-tools"
+mkdir -p "$CLIENT_W_SDK" "$CLIENT_W_HOME/bin"; : > "$CLIENT_W_HOME/.bashrc"
+printf '%s\n' '#!/bin/sh' 'echo "client-win-sdk-adb $@"' > "$CLIENT_W_SDK/adb"; chmod +x "$CLIENT_W_SDK/adb"
+env HOME="$CLIENT_W_HOME" PATH="$CLIENT_WIN_STUB:$STUB:/usr/bin:/bin" bash "$SRC/install.sh" \
+  --java "$FAKE_JAVA" --adb "$CLIENT_W_SDK/adb" --jar "$JAR" --home "$CLIENT_W_HOME" \
+  --client --url "http://corral-lab:8798" >"$TMP/client-win.log" 2>&1; rc_client_win=$?
+dump_on_fail "$rc_client_win" "$TMP/client-win.log"
+check "87 client win: install exits 0 and installs the .bat twins, not the POSIX shims" bash -c \
+  "[ '$rc_client_win' -eq 0 ] && [ -f '$CLIENT_W_HOME/bin/corral.bat' ] && [ -f '$CLIENT_W_HOME/bin/adb-wrapper.bat' ] && [ ! -e '$CLIENT_W_HOME/bin/corral' ] && [ ! -e '$CLIENT_W_HOME/bin/adb' ]"
+check "87 client win: no Scheduled Task launcher, unit or daemon.env is created" bash -c \
+  "[ ! -e '$CLIENT_W_HOME/bin/corral-daemon.bat' ] && [ ! -e '$CLIENT_W_HOME/.config/systemd/user/corral.service' ] && [ ! -e '$CLIENT_W_HOME/.config/corral/daemon.env' ]"
+check "87 client win: no rc lines are written; the record file is the mechanism" bash -c \
+  "[ ! -s '$CLIENT_W_HOME/.bashrc' ] && printf 'CORRAL_URL=http://corral-lab:8798\nADB_SERVER_SOCKET=tcp:corral-lab:5037\n' | cmp -s - '$CLIENT_W_HOME/.config/corral/url'"
+check "87 client win: the gradle gate and rules are installed" bash -c \
+  "[ -f '$CLIENT_W_HOME/.gradle/init.d/corral-gate.gradle.kts' ] && [ -f '$CLIENT_W_HOME/.config/corral/rules' ]"
+
+# ===== ROW 87 (battle D1a): replace_file is idempotent — identical bytes are never renamed =====
+# A re-install over a running daemon renames the jar onto an inode a JVM holds open; on Windows that
+# rename fails "Device or resource busy", which aborted a client install in the battle test. The
+# short-circuit means the SAME jar is not renamed at all. Fault-inject the refusal for jar temps only:
+# every other mv works, so a completed run proves no jar rename was even attempted.
+ID_STUB="$TMP/id-stub"; mkdir -p "$ID_STUB"
+REAL_MV_ID=$(command -v mv)
+printf '%s\n' '#!/bin/sh' \
+  'for a in "$@"; do case "$a" in */corral-daemon-all.jar.new.*) echo "mv: cannot move $a: Device or resource busy" >&2; exit 1;; esac; done' \
+  "exec $REAL_MV_ID \"\$@\"" > "$ID_STUB/mv"; chmod +x "$ID_STUB/mv"
+ID_HOME="$TMP/home-idempotent"; ID_SDK="$ID_HOME/Android/Sdk/platform-tools"
+mkdir -p "$ID_SDK" "$ID_HOME/bin"; : > "$ID_HOME/.bashrc"
+printf '%s\n' '#!/bin/sh' 'echo "id-sdk-adb $@"' > "$ID_SDK/adb"; chmod +x "$ID_SDK/adb"
+env HOME="$ID_HOME" PATH="$STUB:$PATH" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
+  --adb "$ID_SDK/adb" --jar "$JAR" --no-ui --home "$ID_HOME" >"$TMP/id-first.log" 2>&1; rc_id1=$?
+id_sha=$(sha256sum "$ID_HOME/.corral/corral-daemon-all.jar" | cut -d' ' -f1)
+env HOME="$ID_HOME" PATH="$ID_STUB:$STUB:$PATH" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
+  --adb "$ID_SDK/adb" --jar "$JAR" --no-ui --home "$ID_HOME" >"$TMP/id-second.log" 2>&1; rc_id2=$?
+dump_on_fail "$rc_id1" "$TMP/id-first.log"
+dump_on_fail "$rc_id2" "$TMP/id-second.log"
+check "87 idempotent: a re-install with the identical jar succeeds though every jar rename is refused" \
+  test "$rc_id2" -eq 0
+check "87 idempotent: it does not report the jar as NOT refreshed" \
+  bash -c "! grep -q 'was NOT refreshed' '$TMP/id-second.log'"
+check "87 idempotent: the jar is byte-identical and no temp file is left" bash -c \
+  "[ \"\$(sha256sum '$ID_HOME/.corral/corral-daemon-all.jar' | cut -d' ' -f1)\" = '$id_sha' ] && ! ls '$ID_HOME/.corral' | grep -q '\.new\.'"
+# The short-circuit must not mask a lost exec bit: identical bytes PLUS a cleared +x is NOT
+# "installed", so replace_file falls through to the temp-file rename and chmods the result 755. This
+# drives the installer's OWN helper with the shim call's `755` mode. The payload has no shebang
+# because MSYS derives executability from content (chmod is a no-op there), so a plain file is the
+# only way to reach a non-executable destination; the probe below says whether the platform honours
+# the mode, and the +x assertion is made only where it can hold.
+printf 'x\n' > "$TMP/execprobe"; chmod 755 "$TMP/execprobe"
+EXEC_PROBE=0; [ -x "$TMP/execprobe" ] && EXEC_PROBE=1
+EB_DIR="$TMP/execbit"; mkdir -p "$EB_DIR"
+REPLACE_HELPER=$(sed -n '/^replace_file()/,/^}/p' "$SRC/install.sh")
+HELPER_OK=0; [ -n "$REPLACE_HELPER" ] && HELPER_OK=1
+printf 'exec-bit payload\n' > "$EB_DIR/src"
+cp "$EB_DIR/src" "$EB_DIR/dst"; chmod 644 "$EB_DIR/dst"       # identical bytes, no +x
+nonx_inode=$(ls -i "$EB_DIR/dst" | awk '{print $1}')          # $1: tolerant of ls padding/format
+( eval "$REPLACE_HELPER"; replace_file "$EB_DIR/src" "$EB_DIR/dst" "the exec-bit payload" 755 )
+rc_idx=$?
+post_inode=$(ls -i "$EB_DIR/dst" | awk '{print $1}')
+if [ "$EXEC_PROBE" = 1 ]; then
+  check "87 idempotent: an identical file that lost +x is still replaced and executable again" bash -c \
+    "[ '$HELPER_OK' -eq 1 ] && [ '$rc_idx' -eq 0 ] && [ -x '$EB_DIR/dst' ] && cmp -s '$EB_DIR/src' '$EB_DIR/dst' && [ '$nonx_inode' != '$post_inode' ]"
+else
+  # This branch asserts the FALL-THROUGH, not a chmod: on a host where executability is derived from
+  # content (MSYS ignores chmod), a plain payload can never become +x, so the only observable is that
+  # the identical non-executable file went through the real replace (a short-circuit keeps the inode).
+  check "87 idempotent: an identical non-exec file still goes through the real replace (fall-through, no chmod assertion)" bash -c \
+    "[ '$HELPER_OK' -eq 1 ] && [ '$rc_idx' -eq 0 ] && cmp -s '$EB_DIR/src' '$EB_DIR/dst' && [ '$nonx_inode' != '$post_inode' ]"
+fi
+
+# ===== ROW 87 (battle D1b): a client install over a BUSY jar still installs everything =====
+# Simulate Windows (the tolerance path) and a jar the daemon holds open: only the jar rename is
+# refused. The installer must continue — record file, .bat shims, gate — keep the coexistence line,
+# print the honest INCOMPLETE sentence and exit 1, never the battle test's clean abort with nothing.
+BUSY_STUB="$TMP/busy-stub"; mkdir -p "$BUSY_STUB"
+printf '%s\n' '#!/bin/sh' 'echo "MINGW64_NT-10.0-22631"' > "$BUSY_STUB/uname"; chmod +x "$BUSY_STUB/uname"
+ps_stub "$BUSY_STUB"
+REAL_MV_B=$(command -v mv)
+printf '%s\n' '#!/bin/sh' \
+  'for a in "$@"; do case "$a" in */corral-daemon-all.jar.new.*) echo "mv: cannot move $a: Device or resource busy" >&2; exit 1;; esac; done' \
+  "exec $REAL_MV_B \"\$@\"" > "$BUSY_STUB/mv"; chmod +x "$BUSY_STUB/mv"
+BUSY_HOME="$TMP/home-client-busy"; BUSY_SDK="$BUSY_HOME/Android/Sdk/platform-tools"
+mkdir -p "$BUSY_SDK" "$BUSY_HOME/bin" "$BUSY_HOME/.corral" "$BUSY_HOME/.config/systemd/user"
+: > "$BUSY_HOME/.bashrc"
+: > "$BUSY_HOME/.config/systemd/user/corral.service"      # a host install coexists (detection signal)
+printf 'OLD-DAEMON-JAR\n' > "$BUSY_HOME/.corral/corral-daemon-all.jar"   # different bytes: no short-circuit
+printf '%s\n' '#!/bin/sh' 'echo "busy-sdk-adb $@"' > "$BUSY_SDK/adb"; chmod +x "$BUSY_SDK/adb"
+env HOME="$BUSY_HOME" PATH="$BUSY_STUB:$STUB:/usr/bin:/bin" bash "$SRC/install.sh" \
+  --java "$FAKE_JAVA" --adb "$BUSY_SDK/adb" --jar "$JAR" --home "$BUSY_HOME" \
+  --client --url "http://corral-lab:8798" >"$TMP/client-busy.log" 2>&1; rc_busy=$?
+dump_on_fail "$rc_busy" "$TMP/client-busy.log"
+check "87 client busy jar: the run exits non-zero like the host path's incomplete case" test "$rc_busy" -eq 1
+check "87 client busy jar: says Install INCOMPLETE naming corral-daemon-all.jar" \
+  grep -q '==> Install INCOMPLETE — corral-daemon-all.jar was NOT refreshed' "$TMP/client-busy.log"
+check "87 client busy jar: the record file, .bat shims, gate and rules are still installed" bash -c \
+  "printf 'CORRAL_URL=http://corral-lab:8798\nADB_SERVER_SOCKET=tcp:corral-lab:5037\n' | cmp -s - '$BUSY_HOME/.config/corral/url' && [ -f '$BUSY_HOME/bin/corral.bat' ] && [ -f '$BUSY_HOME/bin/adb-wrapper.bat' ] && [ -f '$BUSY_HOME/.gradle/init.d/corral-gate.gradle.kts' ] && [ -f '$BUSY_HOME/.config/corral/rules' ]"
+check "87 client busy jar: it keeps the Host-install-detected coexistence line" \
+  grep -q 'Host install detected' "$TMP/client-busy.log"
+check "87 client busy jar: the old jar is untouched and the summary marks it NOT refreshed" bash -c \
+  "grep -qx 'OLD-DAEMON-JAR' '$BUSY_HOME/.corral/corral-daemon-all.jar' && grep -q 'daemon jar: .*corral-daemon-all.jar (NOT refreshed' '$TMP/client-busy.log'"
+
+# ===== ROW 87 (battle D2): a jar that cannot be removed is not claimed =====
+# The battle test printed "Removed: … corral-daemon-all.jar" while rm said "Device or resource busy".
+# Fault-inject that failure: the jar must move to Left in place with its reason class, be absent from
+# Removed and the coexistence note, while the pieces that really go still do.
+RUN_STUB="$TMP/rm-busy-stub"; mkdir -p "$RUN_STUB"
+REAL_RM=$(command -v rm)
+printf '%s\n' '#!/bin/sh' \
+  'for a in "$@"; do case "$a" in */corral-daemon-all.jar) echo "rm: cannot remove $a: Device or resource busy" >&2; exit 1;; esac; done' \
+  "exec $REAL_RM \"\$@\"" > "$RUN_STUB/rm"; chmod +x "$RUN_STUB/rm"
+RB_HOME="$TMP/home-rm-busy"; RB_SDK="$RB_HOME/Android/Sdk/platform-tools"
+mkdir -p "$RB_SDK" "$RB_HOME/bin"; : > "$RB_HOME/.bashrc"
+printf '%s\n' '#!/bin/sh' 'echo "rm-busy-sdk-adb $@"' > "$RB_SDK/adb"; chmod +x "$RB_SDK/adb"
+env HOME="$RB_HOME" PATH="$STUB:$PATH" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
+  --adb "$RB_SDK/adb" --jar "$JAR" --home "$RB_HOME" --client --url "http://corral-lab:8798" \
+  >"$TMP/rm-busy-install.log" 2>&1; rc_rbi=$?
+# No host install coexists here: the jar removal path is the original one, so the fault-injected
+# refusal must still surface as Left in place with its reason class.
+env HOME="$RB_HOME" PATH="$RUN_STUB:$STUB:$PATH" bash "$SRC/install.sh" --home "$RB_HOME" --client --uninstall \
+  >"$TMP/rm-busy-uninstall.log" 2>&1; rc_rbu=$?
+dump_on_fail "$rc_rbi" "$TMP/rm-busy-install.log"
+dump_on_fail "$rc_rbu" "$TMP/rm-busy-uninstall.log"
+check "87 uninstall busy jar: exits 0 and names it under Left in place with the reason class" bash -c \
+  "[ '$rc_rbu' -eq 0 ] && grep -qF 'Left in place (could not remove it — held open by a running process): $RB_HOME/.corral/corral-daemon-all.jar' '$TMP/rm-busy-uninstall.log' && grep -qF 'uninstall INCOMPLETE: the CLI jar could not be removed (see the Left-in-place line above)' '$TMP/rm-busy-uninstall.log'"
+check "87 uninstall busy jar: the jar is NOT claimed under Removed" bash -c \
+  "! grep '^Removed:' '$TMP/rm-busy-uninstall.log' | grep -q 'corral-daemon-all.jar'"
+check "87 uninstall busy jar: no coexistence Note is printed and the jar is not claimed" bash -c \
+  "! grep -q '^Note: this host also runs a daemon' '$TMP/rm-busy-uninstall.log' && ! grep '^Removed:' '$TMP/rm-busy-uninstall.log' | grep -q 'corral-daemon-all.jar'"
+check "87 uninstall busy jar: the jar is still on disk; what it could remove is gone" bash -c \
+  "[ -f '$RB_HOME/.corral/corral-daemon-all.jar' ] && [ ! -e '$RB_HOME/bin/adb' ] && [ ! -e '$RB_HOME/.config/corral/url' ]"
 
 # ===== uninstall provenance (POSIX): only remove shims whose content carries our marker =====
 # The row-14 defect class: uninstall must never delete a file Corral did not install. Overwrite our
@@ -1974,6 +2493,11 @@ check "markers: ~/bin/corral-ui marker is in scripts/corral-ui" \
   grep -qF 'CORRAL_UI_JAR:-$HOME/.corral/corral-ui-all.jar' "$SRC/corral-ui"
 check "markers: ~/bin/corral.bat marker is in scripts/corral.bat" \
   grep -qF 'dev.corral.CorralCli' "$SRC/corral.bat"
+# Row 114: ~/bin/corral-ui.bat is generated per host, not a shipped file, so its marker is pinned
+# to the constant install.sh writes into the generated launcher (the behavioural marker row is in
+# the row-114 section below).
+check "markers: MARKER_UI_BAT is defined for the generated Windows corral-ui.bat launcher" \
+  grep -qF "MARKER_UI_BAT='rem corral ui launcher'" "$SRC/install.sh"
 
 # ===== Windows INSTALL on an upgraded box: our legacy POSIX shims go, a foreign file stays (SF2) ==
 # A box installed before the .bat path carries the bash adb/corral/corral-ui on its PATH. --uninstall
@@ -2098,10 +2622,15 @@ WIN_ESC_EXP=$(cygpath -w "$WIN_ESC_ADB" 2>/dev/null || printf '%s' "$WIN_ESC_ADB
 # real powershell.exe on its own (F1: every un-stubbed powershell.exe was an uninstall that could
 # kill the operator's daemon). The opt-in is LOUD, and the quoting itself is asserted above either
 # way (a cmd.exe line is printed; the PowerShell paths are single-quoted).
+# Row 113 nit: the audited skip lines for F3 and F4b above and the two host-shell round-trips below
+# each label their row and classification. F3/F4b are host-conditioned (no POSIX symlink to
+# re-point; chmod cannot deny write). A host-shell line prints host-conditioned when that shell is
+# absent from the host, and opt-in when the shell is present but HOST_SHELL_TESTS is unset. F5 is
+# source-tree-only and its skip lines stay unclassified; none of these lines weakens a check.
 if [ -z "$REAL_CMD" ]; then
-  echo "skip: the cmd.exe round-trip needs a real Windows host (no cmd.exe on PATH here)"
+  echo "skip host-shell cmd.exe (host-conditioned): no real cmd.exe on PATH here; the cmd.exe round-trip has no case on this host" >&2
 elif [ "${HOST_SHELL_TESTS:-0}" != 1 ]; then
-  echo "skip: the real-cmd.exe round-trip is opt-in (HOST_SHELL_TESTS=1): the suite must never reach the host's shells (F1)"
+  echo "skip host-shell cmd.exe (opt-in): the real cmd.exe round-trip needs HOST_SHELL_TESTS=1; the suite must never reach the host's shells (F1)" >&2
 else
   cmd_env_value() { # cmd_env_value <set-statement> -> what a real cmd.exe stores, read back
     printf '%s\r\nset CORRAL_ADB\r\n' "$1" | "$REAL_CMD" 2>/dev/null | tr -d '\r' | while IFS= read -r l; do
@@ -2112,9 +2641,9 @@ else
     same_value "$(cmd_env_value "$CMD_ASSIGN")" "$WIN_ESC_EXP"
 fi
 if [ -z "$REAL_POWERSHELL" ]; then
-  echo "skip: the PowerShell round-trip needs a real Windows host (no powershell.exe on PATH here)"
+  echo "skip host-shell powershell (host-conditioned): no real powershell.exe on PATH here; the PowerShell round-trip has no case on this host" >&2
 elif [ "${HOST_SHELL_TESTS:-0}" != 1 ]; then
-  echo "skip: the real-PowerShell round-trip is opt-in (HOST_SHELL_TESTS=1): the suite must never create a real powershell.exe (F1)"
+  echo "skip host-shell powershell (opt-in): the real PowerShell round-trip needs HOST_SHELL_TESTS=1; the suite must never create a real powershell.exe (F1)" >&2
 else
   ps_env_value() { # ps_env_value <assignment> -> what a real PowerShell stores, read back
     printf '%s\n%s\n' "$1" '$env:CORRAL_ADB' | "$REAL_POWERSHELL" -NoProfile -Command - 2>/dev/null | tr -d '\r'
@@ -2139,13 +2668,14 @@ check "escape: the PowerShell line is still printed for that path" \
 # ===== usage() documents where adb is looked for (NIT 6) =====
 check "usage documents the Windows SDK location for --adb" bash -c \
   "bash '$SRC/install.sh' --help | grep -q 'AppData/Local/Android/Sdk'"
+check "usage documents the --profile console alias for monitor" bash -c \
+  "bash '$SRC/install.sh' --help | grep -q 'alias: --profile console'"
 
 # ===== Windows: durable daemon via a per-user Scheduled Task =====
 # Windows has no systemd. install.sh writes ~/bin/corral-daemon.bat (carrying CORRAL_ADB) and
 # registers CorralDaemon, trying /sc onlogon and falling back to /sc once + /run when the token is
 # UAC-filtered. schtasks is stubbed here: only a real Windows box can prove the task really
 # survives a logout, so these rows pin the install's commands, claims and fallback, not the OS.
-winp() { cygpath -w "$1" 2>/dev/null || printf '%s' "$1"; }
 
 # Write a realistic `schtasks /query /tn CorralDaemon /fo LIST /v` dump (CRLF, space-padded
 # values) for a schtasks stub to cat. Values captured from a medium-integrity token on the box.
@@ -2223,17 +2753,31 @@ exit 0
 EOF
 chmod +x "$TASK_A_STUB/uname" "$TASK_A_STUB/schtasks"
 ps_stub "$TASK_A_STUB"
+: > "$TMP/powershell.log"
 env HOME="$TASK_A_HOME" PATH="$TASK_A_STUB:$STUB:$PATH" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
   --adb "$TASK_A_SDK/adb" --jar "$JAR" --no-ui --home "$TASK_A_HOME" >"$TMP/task-a.log" 2>&1; rcta=$?
 dump_on_fail "$rcta" "$TMP/task-a.log"
 TASK_A_BAT="$TASK_A_HOME/bin/corral-daemon.bat"
+TASK_A_DAEMON_LINE="\"%JAVAW%\" -Xms24m -Xmx64m -XX:+UseSerialGC -XX:MaxMetaspaceSize=64m -XX:ReservedCodeCacheSize=64m -XX:TieredStopAtLevel=1 --enable-native-access=ALL-UNNAMED -jar \"$(winp "$TASK_A_HOME/.corral/corral-daemon-all.jar")\" >> \"$(winp "$TASK_A_HOME/.corral/daemon.log")\" 2>&1"
 check "task: Windows install exits 0" test "$rcta" -eq 0
 check "task: ~/bin/corral-daemon.bat carries CORRAL_ADB (the adb the installer resolved)" \
   grep -qF "set \"CORRAL_ADB=$(winp "$TASK_A_SDK/adb")\"" "$TASK_A_BAT"
 check "task: the launcher runs the daemon jar with the tuned JVM flags" bash -c \
   "grep -qF -- '-Xmx64m' '$TASK_A_BAT' && grep -qF -- 'corral-daemon-all.jar' '$TASK_A_BAT'"
+check "task: launcher adds --enable-native-access=ALL-UNNAMED to the daemon flags" \
+  grep -qF -- '--enable-native-access=ALL-UNNAMED' "$TASK_A_BAT"
+check "task: launcher picks javaw.exe beside java.exe and falls back to java.exe when javaw is absent" bash -c \
+  "grep -qF 'set \"JAVAW=%JAVA:java.exe=javaw.exe%\"' '$TASK_A_BAT' && grep -qF 'if not exist \"%JAVAW%\" set \"JAVAW=%JAVA%\"' '$TASK_A_BAT'"
+check "task: launcher comment says RDP disconnect, not RDP logoff" bash -c \
+  "grep -qF 'RDP disconnect does not kill the daemon' '$TASK_A_BAT' && ! grep -qF 'RDP logoff' '$TASK_A_BAT'"
+check "task: launcher invokes %JAVAW% and appends stdout+stderr to the install home's .corral/daemon.log" bash -c \
+  "grep -qF -- '$TASK_A_DAEMON_LINE' '$TASK_A_BAT' && ! grep -qF '\"%JAVA%\"' '$TASK_A_BAT' && ! grep -qF 'USERPROFILE%' '$TASK_A_BAT'"
+check "task: generated launcher text is ASCII-only" bash -c \
+  "[ -z \"\$(LC_ALL=C tr -d '\\000-\\177' < '$TASK_A_BAT')\" ]"
 check "task: /create registers CorralDaemon for onlogon with the .bat as /tr" \
   grep -qF -- "/create /tn CorralDaemon /tr $(winp "$TASK_A_BAT") /sc onlogon /rl LIMITED /f" "$TASK_A_LOG"
+check "task: successful /create sets Scheduled Task ExecutionTimeLimit to PT0S (no 72-hour timeout)" bash -c \
+  "grep -qF \"Get-ScheduledTask -TaskName 'CorralDaemon'\" '$TMP/powershell.log' && grep -qF \"ExecutionTimeLimit = 'PT0S'\" '$TMP/powershell.log' && grep -qF \"Set-ScheduledTask -TaskName 'CorralDaemon'\" '$TMP/powershell.log'"
 check "task: summary reports the task created and auto-starting" \
   grep -q 'Scheduled Task CorralDaemon created; auto-starts at logon' "$TMP/task-a.log"
 
@@ -2254,6 +2798,7 @@ esac
 EOF
 chmod +x "$TASK_B_STUB/uname" "$TASK_B_STUB/schtasks"
 ps_stub "$TASK_B_STUB"
+: > "$TMP/powershell.log"
 env HOME="$TASK_B_HOME" PATH="$TASK_B_STUB:$STUB:$PATH" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
   --adb "$TASK_B_SDK/adb" --jar "$JAR" --no-ui --home "$TASK_B_HOME" >"$TMP/task-b.log" 2>&1; rctb=$?
 dump_on_fail "$rctb" "$TMP/task-b.log"
@@ -2264,6 +2809,8 @@ check "task fallback: a /sc once create runs when onlogon is access-denied" \
   grep -qF -- "/create /tn CorralDaemon /tr $(winp "$TASK_B_BAT") /sc once /st 00:00 /rl LIMITED /f" "$TASK_B_LOG"
 check "task fallback: schtasks /run starts the once task now" \
   grep -qF -- "/run /tn CorralDaemon" "$TASK_B_LOG"
+check "task fallback: the once create also sets ExecutionTimeLimit PT0S" bash -c \
+  "grep -qF \"ExecutionTimeLimit = 'PT0S'\" '$TMP/powershell.log' && grep -qF \"Set-ScheduledTask -TaskName 'CorralDaemon'\" '$TMP/powershell.log'"
 check "task fallback: the exact elevated command for auto-start is PRINTED" \
   grep -qF -- "$TASK_B_ELEV" "$TMP/task-b.log"
 check "task fallback: summary says NOT auto-starting" \
@@ -2291,12 +2838,15 @@ esac
 EOF
 chmod +x "$TASK_I_STUB/uname" "$TASK_I_STUB/schtasks"
 ps_stub "$TASK_I_STUB"
+: > "$TMP/powershell.log"
 env HOME="$TASK_I_HOME" PATH="$TASK_I_STUB:$STUB:$PATH" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
   --adb "$TASK_I_SDK/adb" --jar "$JAR" --no-ui --home "$TASK_I_HOME" >"$TMP/task-i.log" 2>&1; rcti=$?
 dump_on_fail "$rcti" "$TMP/task-i.log"
 TASK_I_BAT="$TASK_I_HOME/bin/corral-daemon.bat"
 check "task access-denied: install exits 0 with both creates attempted" bash -c \
   "[ '$rcti' -eq 0 ] && grep -qF -- '/sc onlogon' '$TASK_I_LOG' && grep -qF -- '/sc once' '$TASK_I_LOG'"
+check "task access-denied: refused creates do not attempt to change the task's ExecutionTimeLimit" bash -c \
+  "! grep -q 'Get-ScheduledTask' '$TMP/powershell.log'"
 check "task access-denied: the task is READ BACK after both refusals (before and after)" bash -c \
   "[ \"\$(grep -cF -- '/query /tn CorralDaemon /fo LIST /v' '$TASK_I_LOG')\" -ge 2 ]"
 check "task access-denied: the summary claims existence only from the read, with the real Status" bash -c \
@@ -2510,13 +3060,15 @@ exit 0
 EOF
 chmod +x "$TASK_D_STUB/uname" "$TASK_D_STUB/schtasks"
 ps_stub "$TASK_D_STUB"
-env HOME="$TASK_D_HOME" PATH="$TASK_D_STUB:$STUB:$PATH" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
+env HOME="$TASK_D_HOME" PATH="$TASK_D_STUB:$STUB:$PATH" PS_LIMIT_FAIL=1 bash "$SRC/install.sh" --java "$FAKE_JAVA" \
   --adb "$TASK_D_SDK/adb" --jar "$JAR" --no-ui --home "$TASK_D_HOME" >"$TMP/task-d.log" 2>&1; rctd=$?
 dump_on_fail "$rctd" "$TMP/task-d.log"
 check "task path: an 'error' path segment does not turn a successful create into a failure" bash -c \
   "[ '$rctd' -eq 0 ] && grep -q 'Scheduled Task CorralDaemon created; auto-starts at logon and is running now' '$TMP/task-d.log'"
 check "task path: /create and /run are both attempted for that path" bash -c \
   "grep -qF -- '/create /tn CorralDaemon' '$TASK_D_LOG' && grep -qF -- '/run /tn CorralDaemon' '$TASK_D_LOG'"
+check "task limit warning: a failed PowerShell set warns with its cause and leaves the install exit 0" bash -c \
+  "grep -q 'WARNING: could not set Scheduled Task CorralDaemon' '$TMP/task-d.log' && grep -q 'ExecutionTimeLimit to PT0S' '$TMP/task-d.log' && grep -q 'Access is denied' '$TMP/task-d.log'"
 
 # (d) uninstall deletes the task and the launcher, and names both in the Removed: summary.
 # The daemon java survives /end on a real box; the stub table says ours is running so the new
@@ -2981,15 +3533,21 @@ EOF
 chmod +x "$TASK_K_STUB/uname" "$TASK_K_STUB/schtasks"
 ps_stub "$TASK_K_STUB"
 : > "$TASK_K_LOG"
+: > "$TMP/powershell.log"
 env HOME="$TASK_K_HOME" PATH="$TASK_K_STUB:$STUB:$PATH" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
   --adb "$TASK_K_SDK/adb" --jar "$JAR" --no-ui --home "$TASK_K_SB" >"$TMP/task-k.log" 2>&1; rctk=$?
 dump_on_fail "$rctk" "$TMP/task-k.log"
 check "task sandbox: a Windows --home install exits 0 and never calls schtasks" bash -c \
   "[ '$rctk' -eq 0 ] && [ ! -s '$TASK_K_LOG' ]"
+check "task sandbox: does not touch the live task's ExecutionTimeLimit (no PowerShell call)" bash -c \
+  "! grep -q 'Get-ScheduledTask' '$TMP/powershell.log'"
 check "task sandbox: it says no task was created/replaced/deleted and no daemon was started" bash -c \
   "grep -q 'sandbox: no Scheduled Task CorralDaemon was created, replaced or deleted' '$TMP/task-k.log' && grep -q 'This installer started no daemon either' '$TMP/task-k.log'"
 check "task sandbox: the elevated schtasks advice is NOT printed (it would name the sandbox launcher)" bash -c \
   "! grep -qF 'schtasks /create' '$TMP/task-k.log' && ! grep -qF 'schtasks /delete' '$TMP/task-k.log' && ! grep -q 'auto-starts at logon' '$TMP/task-k.log'"
+TASK_K_BAT="$TASK_K_SB/bin/corral-daemon.bat"
+check "task sandbox: daemon.log is baked under the --home install, not %USERPROFILE%, and its folder exists" bash -c \
+  "grep -qF -- '>> \"$(winp "$TASK_K_SB/.corral/daemon.log")\" 2>&1' '$TASK_K_BAT' && ! grep -qF 'USERPROFILE%' '$TASK_K_BAT' && [ -d '$TASK_K_SB/.corral' ]"
 
 # (f2) the launcher write itself fails (ENOSPC here via /dev/full): the summary must name the WRITE
 #      failure, not blame an unspellable path, and must still say no task/no daemon.
@@ -3355,6 +3913,1423 @@ check "daemon guard: the same pid INSIDE the root is still stopped (not a blanke
   "[ \"\$(cat '$TMP/guard-killed')\" = 31337 ] && [ ! -s '$TMP/guard-escapes' ] && [ ! -s '$GUARD_TABLE' ]"
 check "daemon guard: no row ever asked to stop a daemon outside its sandbox" test ! -s "$TMP/powershell-escapes"
 
+# ===== ROW 109: installer profiles and the interactive `corral install` front end ================
+profile_home() { # profile_home <dir>: fresh sandbox home with an SDK adb and an rc file
+  local h="$1"
+  rm -rf "$h"
+  mkdir -p "$h/Android/Sdk/platform-tools" "$h/bin"
+  : > "$h/.bashrc"
+  printf '%s\n' '#!/bin/sh' 'echo "profile-sdk-adb $@"' > "$h/Android/Sdk/platform-tools/adb"
+  chmod +x "$h/Android/Sdk/platform-tools/adb"
+}
+profile_absent_agent_extras() { # profile_absent_agent_extras <home> <log>
+  local h="$1" log="$2"
+  [ ! -e "$h/.corral/corral-ui-all.jar" ] && [ ! -e "$h/bin/corral-ui" ] && \
+    [ ! -e "$h/.local/share/applications/corral-ui.desktop" ] && \
+    [ ! -e "$h/.config/corral/daemon.env" ] && \
+    [ ! -e "$h/.config/systemd/user/corral.service" ]
+}
+profile_absent_monitor_extras() { # profile_absent_monitor_extras <home>: monitor installs console only
+  local h="$1"
+  [ -e "$h/.corral/corral-ui-all.jar" ] && \
+    [ ! -e "$h/.corral/corral-daemon-all.jar" ] && \
+    [ ! -e "$h/bin/corral" ] && [ ! -e "$h/bin/adb" ] && \
+    [ ! -e "$h/.local/share/applications/corral-ui.desktop" ] && \
+    [ ! -e "$h/.local/share/icons/corral.png" ] && \
+    [ ! -e "$h/.local/share/icons/corral.png.sha" ] && \
+    [ ! -e "$h/.gradle/init.d/corral-gate.gradle.kts" ] && \
+    [ ! -e "$h/.config/corral/gradle-tasks" ] && [ ! -e "$h/.config/corral/rules" ] && \
+    [ ! -e "$h/.config/corral/url" ] && [ ! -e "$h/.config/corral/access" ] && \
+    [ ! -e "$h/.config/corral/daemon.env" ] && \
+    [ ! -e "$h/.config/systemd/user/corral.service" ] && \
+    [ ! -e "$h/.agents" ] && [ ! -e "$h/.claude" ] && \
+    [ ! -s "$h/.bashrc" ]
+}
+
+# A3: --profile both explicit flag produces today's full host artifact set.
+PB_HOME="$TMP/home-profile-both"; profile_home "$PB_HOME"
+env HOME="$PB_HOME" PATH="$STUB:$PATH" CORRAL_UI_JAR="$UI_JAR" bash "$SRC/install.sh" \
+  --profile both --java "$FAKE_JAVA" --adb "$PB_HOME/Android/Sdk/platform-tools/adb" \
+  --jar "$JAR" --home "$PB_HOME" --ui >"$TMP/profile-both1.log" 2>&1; rc_pb1=$?
+dump_on_fail "$rc_pb1" "$TMP/profile-both1.log"
+check "109 both: --profile both exits 0 and installs the full host matrix" bash -c \
+  "[ '$rc_pb1' -eq 0 ] && [ -f '$PB_HOME/.corral/corral-daemon-all.jar' ] && [ -f '$PB_HOME/.corral/corral-ui-all.jar' ] && [ -x '$PB_HOME/bin/corral' ] && [ -x '$PB_HOME/bin/adb' ] && [ -x '$PB_HOME/bin/corral-ui' ] && [ -f '$PB_HOME/.local/share/applications/corral-ui.desktop' ] && [ -f '$PB_HOME/.local/share/icons/corral.png' ] && [ -f '$PB_HOME/.gradle/init.d/corral-gate.gradle.kts' ] && [ -f '$PB_HOME/.config/corral/rules' ] && [ -f '$PB_HOME/.config/corral/access' ] && [ -f '$PB_HOME/.config/corral/daemon.env' ] && [ -f '$PB_HOME/.config/systemd/user/corral.service' ] && cmp -s '$SKILL_SRC' '$PB_HOME/.agents/skills/corral/SKILL.md'"
+check "109 both: access file carries both tokens and the record is absent" bash -c \
+  "grep -Eq '^CORRAL_RULE_TOKEN=[A-Za-z0-9_-]{43}\$' '$PB_HOME/.config/corral/access' && grep -Eq '^CORRAL_MONITOR_TOKEN=[A-Za-z0-9_-]{43}\$' '$PB_HOME/.config/corral/access' && [ ! -e '$PB_HOME/.config/corral/url' ]"
+pb_rule_before=$(sed -n 's/^CORRAL_RULE_TOKEN=//p' "$PB_HOME/.config/corral/access")
+pb_mon_before=$(sed -n 's/^CORRAL_MONITOR_TOKEN=//p' "$PB_HOME/.config/corral/access")
+env HOME="$PB_HOME" PATH="$STUB:$PATH" CORRAL_UI_JAR="$UI_JAR" bash "$SRC/install.sh" \
+  --profile both --java "$FAKE_JAVA" --adb "$PB_HOME/Android/Sdk/platform-tools/adb" \
+  --jar "$JAR" --home "$PB_HOME" --ui >"$TMP/profile-both2.log" 2>&1; rc_pb2=$?
+dump_on_fail "$rc_pb2" "$TMP/profile-both2.log"
+check "109 both: re-run is idempotent (rc 0, tokens unchanged, exports once)" bash -c \
+  "[ '$rc_pb2' -eq 0 ] && [ '$pb_rule_before' = \"\$(sed -n 's/^CORRAL_RULE_TOKEN=//p' '$PB_HOME/.config/corral/access')\" ] && [ '$pb_mon_before' = \"\$(sed -n 's/^CORRAL_MONITOR_TOKEN=//p' '$PB_HOME/.config/corral/access')\" ] && [ \"\$(grep -c '^export PATH=' '$PB_HOME/.bashrc')\" -eq 1 ] && grep -qF 'Refreshed the corral agent skill' '$TMP/profile-both2.log'"
+
+# A1 (+ adopted answer): --profile agent produces the device-host artifacts plus the corral skill.
+PA_HOME="$TMP/home-profile-agent"; profile_home "$PA_HOME"
+PA_RULE1=$(printf 'A%.0s' $(seq 1 43))
+PA_RULE2=$(printf 'B%.0s' $(seq 1 43))
+env HOME="$PA_HOME" PATH="$STUB:$PATH" CORRAL_INSTALL_RULE_TOKEN="$PA_RULE1" bash "$SRC/install.sh" \
+  --profile agent --java "$FAKE_JAVA" --adb "$PA_HOME/Android/Sdk/platform-tools/adb" \
+  --jar "$JAR" --home "$PA_HOME" --url "http://corral-lab:8798" >"$TMP/profile-agent1.log" 2>&1; rc_pa1=$?
+dump_on_fail "$rc_pa1" "$TMP/profile-agent1.log"
+check "109 agent: --profile agent exits 0 and installs the device-host matrix + skill" bash -c \
+  "[ '$rc_pa1' -eq 0 ] && [ -x '$PA_HOME/bin/corral' ] && [ -x '$PA_HOME/bin/adb' ] && [ -f '$PA_HOME/.corral/corral-daemon-all.jar' ] && [ -f '$PA_HOME/.gradle/init.d/corral-gate.gradle.kts' ] && [ -f '$PA_HOME/.config/corral/gradle-tasks' ] && [ -f '$PA_HOME/.config/corral/rules' ] && [ -f '$PA_HOME/.config/corral/url' ] && [ -f '$PA_HOME/.agents/skills/corral/SKILL.md' ] && [ -f '$PA_HOME/.agents/skills/corral/SKILL.md.sha' ] && cmp -s '$SKILL_SRC' '$PA_HOME/.agents/skills/corral/SKILL.md'"
+check "109 agent: the record is the two-key file and rc exports are present" bash -c \
+  "printf 'CORRAL_URL=http://corral-lab:8798\nADB_SERVER_SOCKET=tcp:corral-lab:5037\n' | cmp -s - '$PA_HOME/.config/corral/url' && grep -qx 'export CORRAL_URL=\"http://corral-lab:8798\"' '$PA_HOME/.bashrc' && grep -qx 'export ADB_SERVER_SOCKET=\"tcp:corral-lab:5037\"' '$PA_HOME/.bashrc'"
+check "109 agent: no console, unit or daemon.env on the agent profile" profile_absent_agent_extras "$PA_HOME" "$TMP/profile-agent1.log"
+check "109 agent: supplied rule token creates CFG/access (0600 where POSIX modes apply) with only that line" bash -c \
+  "[ -f '$PA_HOME/.config/corral/access' ] && [ \"\$(cat '$PA_HOME/.config/corral/access')\" = 'CORRAL_RULE_TOKEN=$PA_RULE1' ] && ! grep -q 'CORRAL_MONITOR_TOKEN' '$PA_HOME/.config/corral/access' && { [ \"\${OS:-}\" = 'Windows_NT' ] || [ \"\$(stat -c '%a' '$PA_HOME/.config/corral/access' 2>/dev/null)\" = '600' ]; }"
+env HOME="$PA_HOME" PATH="$STUB:$PATH" CORRAL_INSTALL_RULE_TOKEN="$PA_RULE2" bash "$SRC/install.sh" \
+  --profile agent --java "$FAKE_JAVA" --adb "$PA_HOME/Android/Sdk/platform-tools/adb" \
+  --jar "$JAR" --home "$PA_HOME" --url "http://corral-lab:8798" >"$TMP/profile-agent2.log" 2>&1; rc_pa2=$?
+dump_on_fail "$rc_pa2" "$TMP/profile-agent2.log"
+check "109 agent: re-run with a different supplied token replaces the access line (not silently ignored)" bash -c \
+  "[ '$rc_pa2' -eq 0 ] && [ \"\$(cat '$PA_HOME/.config/corral/access')\" = 'CORRAL_RULE_TOKEN=$PA_RULE2' ] && grep -qF 'CORRAL_RULE_TOKEN replaced with the supplied token' '$TMP/profile-agent2.log' && ! grep -q '$PA_RULE2' '$TMP/profile-agent2.log' && [ \"\$(grep -c '^export CORRAL_URL=' '$PA_HOME/.bashrc')\" -eq 1 ] && [ \"\$(grep -c '^export ADB_SERVER_SOCKET=' '$PA_HOME/.bashrc')\" -eq 1 ] && grep -qF 'Refreshed the corral agent skill' '$TMP/profile-agent2.log'"
+env HOME="$PA_HOME" PATH="$STUB:$PATH" CORRAL_INSTALL_RULE_TOKEN="$PA_RULE2" bash "$SRC/install.sh" \
+  --profile agent --java "$FAKE_JAVA" --adb "$PA_HOME/Android/Sdk/platform-tools/adb" \
+  --jar "$JAR" --home "$PA_HOME" --url "http://corral-lab:8798" >"$TMP/profile-agent3.log" 2>&1; rc_pa3=$?
+dump_on_fail "$rc_pa3" "$TMP/profile-agent3.log"
+check "109 agent: re-run with the same supplied token is idempotent (rc 0, line unchanged)" bash -c \
+  "[ '$rc_pa3' -eq 0 ] && [ \"\$(cat '$PA_HOME/.config/corral/access')\" = 'CORRAL_RULE_TOKEN=$PA_RULE2' ] && grep -qF 'already has the supplied CORRAL_RULE_TOKEN; left unchanged' '$TMP/profile-agent3.log'"
+env HOME="$PA_HOME" PATH="$STUB:$PATH" CORRAL_INSTALL_RULE_TOKEN="truncated" bash "$SRC/install.sh" \
+  --profile agent --java "$FAKE_JAVA" --adb "$PA_HOME/Android/Sdk/platform-tools/adb" \
+  --jar "$JAR" --home "$PA_HOME" --url "http://corral-lab:8798" >"$TMP/profile-agent4.log" 2>&1; rc_pa4=$?
+check "109 agent: malformed CORRAL_INSTALL_RULE_TOKEN exits non-zero and never replaces the stored token" bash -c \
+  "[ '$rc_pa4' -ne 0 ] && [ \"\$(cat '$PA_HOME/.config/corral/access')\" = 'CORRAL_RULE_TOKEN=$PA_RULE2' ] && grep -qF '43-character base64url token' '$TMP/profile-agent4.log' && ! grep -q 'replaced with the supplied token' '$TMP/profile-agent4.log'"
+
+# A9 (agent scope): agent install lays the corral skill, its sidecar and the Claude Code link;
+# --uninstall --profile agent removes them (same ownership checks as the host uninstall) while a
+# coexisting console install's artifacts are left untouched.
+PA_UN_HOME="$TMP/home-profile-agent-uninstall"; profile_home "$PA_UN_HOME"
+mkdir -p "$PA_UN_HOME/.corral" "$PA_UN_HOME/.local/share/applications" "$PA_UN_HOME/.config/corral"
+printf 'CONSOLE-JAR\n' > "$PA_UN_HOME/.corral/corral-ui-all.jar"
+printf 'CONSOLE-SHIM\n' > "$PA_UN_HOME/bin/corral-ui"
+printf 'LAUNCHER\n' > "$PA_UN_HOME/.local/share/applications/corral-ui.desktop"
+printf 'UI-CONF\n' > "$PA_UN_HOME/.config/corral/ui.conf"
+env HOME="$PA_UN_HOME" PATH="$STUB:$PATH" bash "$SRC/install.sh" \
+  --profile agent --java "$FAKE_JAVA" --adb "$PA_UN_HOME/Android/Sdk/platform-tools/adb" \
+  --jar "$JAR" --home "$PA_UN_HOME" --url "http://corral-lab:8798" \
+  >"$TMP/profile-agent-un1.log" 2>&1; rc_pau1=$?
+dump_on_fail "$rc_pau1" "$TMP/profile-agent-un1.log"
+check "109 A9 agent uninstall: agent install lays down the skill, sidecar and Claude Code link" bash -c \
+  "[ '$rc_pau1' -eq 0 ] && [ -f '$PA_UN_HOME/.agents/skills/corral/SKILL.md' ] && [ -f '$PA_UN_HOME/.agents/skills/corral/SKILL.md.sha' ] && cmp -s '$SKILL_SRC' '$PA_UN_HOME/.agents/skills/corral/SKILL.md' && [ -L '$PA_UN_HOME/.claude/skills/corral' ]"
+env HOME="$PA_UN_HOME" PATH="$STUB:$PATH" bash "$SRC/install.sh" \
+  --profile agent --home "$PA_UN_HOME" --uninstall >"$TMP/profile-agent-un2.log" 2>&1; rc_pau2=$?
+dump_on_fail "$rc_pau2" "$TMP/profile-agent-un2.log"
+check "109 A9 agent uninstall: removes the skill, sidecar, Claude link and agent artifacts" bash -c \
+  "[ '$rc_pau2' -eq 0 ] && [ ! -e '$PA_UN_HOME/.agents/skills/corral/SKILL.md' ] && [ ! -e '$PA_UN_HOME/.agents/skills/corral/SKILL.md.sha' ] && [ ! -e '$PA_UN_HOME/.claude/skills/corral' ] && [ ! -e '$PA_UN_HOME/.agents' ] && [ ! -e '$PA_UN_HOME/bin/corral' ] && [ ! -e '$PA_UN_HOME/.config/corral/url' ] && [ ! -e '$PA_UN_HOME/.corral/corral-daemon-all.jar' ]"
+check "109 A9 agent uninstall: summary names the removed skill and Claude link" bash -c \
+  "grep '^Removed:' '$TMP/profile-agent-un2.log' | grep -q 'agent skill' && grep '^Removed:' '$TMP/profile-agent-un2.log' | grep -q 'Claude Code skill symlink'"
+check "109 A9 agent uninstall: coexisting console artifacts are left untouched" bash -c \
+  "[ \"\$(cat '$PA_UN_HOME/.corral/corral-ui-all.jar')\" = 'CONSOLE-JAR' ] && [ \"\$(cat '$PA_UN_HOME/bin/corral-ui')\" = 'CONSOLE-SHIM' ] && [ \"\$(cat '$PA_UN_HOME/.local/share/applications/corral-ui.desktop')\" = 'LAUNCHER' ] && [ \"\$(cat '$PA_UN_HOME/.config/corral/ui.conf')\" = 'UI-CONF' ]"
+env HOME="$PA_UN_HOME" PATH="$STUB:$PATH" bash "$SRC/install.sh" \
+  --profile agent --home "$PA_UN_HOME" --uninstall >"$TMP/profile-agent-un3.log" 2>&1; rc_pau3=$?
+dump_on_fail "$rc_pau3" "$TMP/profile-agent-un3.log"
+check "109 A9 agent uninstall: a re-run is a clean no-op" bash -c \
+  "[ '$rc_pau3' -eq 0 ] && grep -q '^Removed: nothing' '$TMP/profile-agent-un3.log'"
+
+# A2: --profile monitor installs only the console artifacts, POSIX and Windows patterns.
+PM_HOME="$TMP/home-profile-monitor"; profile_home "$PM_HOME"
+env HOME="$PM_HOME" PATH="$STUB:$PATH" CORRAL_UI_JAR="$UI_JAR" bash "$SRC/install.sh" \
+  --profile monitor --java "$FAKE_JAVA" --jar "$JAR" --home "$PM_HOME" --ui \
+  >"$TMP/profile-monitor1.log" 2>&1; rc_pm1=$?
+dump_on_fail "$rc_pm1" "$TMP/profile-monitor1.log"
+check "109 monitor: --profile monitor exits 0 and installs the console matrix only" bash -c \
+  "[ '$rc_pm1' -eq 0 ] && [ -x '$PM_HOME/bin/corral-ui' ] && [ ! -e '$PM_HOME/.local/share/applications/corral-ui.desktop' ] && [ ! -e '$PM_HOME/.local/share/icons/corral.png' ] && [ ! -e '$PM_HOME/.local/share/icons/corral.png.sha' ] && ! grep -q '@CORRAL_JAVA@' '$PM_HOME/bin/corral-ui' && ! grep -q 'desktop launcher' '$TMP/profile-monitor1.log'"
+check "109 monitor: absence matrix (no daemon/CLI/gate/record/access/skill/unit)" profile_absent_monitor_extras "$PM_HOME"
+# Review 63 P1/P2 + review 64 C1: a monitor upgrade removes a stale launcher only when its Exec= is
+# our corral-ui, removes the app-grid icon only while its hash still equals the .sha sidecar
+# (after the launcher cleanup), leaves foreign launcher/icon alone, and installs no new icon/sidecar.
+PM_UP="$TMP/home-profile-monitor-upgrade"; profile_home "$PM_UP"
+mkdir -p "$PM_UP/.local/share/applications" "$PM_UP/.local/share/icons"
+printf '[Desktop Entry]\nType=Application\nName=Corral\nExec="%s"\nIcon=%s\nTerminal=false\n' \
+  "$PM_UP/bin/corral-ui" "$PM_UP/.local/share/icons/corral.png" \
+  > "$PM_UP/.local/share/applications/corral-ui.desktop"
+printf 'ours-stale-icon\n' > "$PM_UP/.local/share/icons/corral.png"
+sha256sum "$PM_UP/.local/share/icons/corral.png" | cut -d' ' -f1 > "$PM_UP/.local/share/icons/corral.png.sha"
+env HOME="$PM_UP" PATH="$STUB:$PATH" CORRAL_UI_JAR="$UI_JAR" bash "$SRC/install.sh" \
+  --profile monitor --java "$FAKE_JAVA" --jar "$JAR" --home "$PM_UP" --ui \
+  >"$TMP/profile-monitor-upgrade.log" 2>&1; rc_pmup=$?
+dump_on_fail "$rc_pmup" "$TMP/profile-monitor-upgrade.log"
+check "63 P1: monitor install removes a stale corral-ui.desktop whose Exec= is our corral-ui" bash -c \
+  "[ '$rc_pmup' -eq 0 ] && [ ! -e '$PM_UP/.local/share/applications/corral-ui.desktop' ] && grep -qF 'removed stale corral-ui.desktop' '$TMP/profile-monitor-upgrade.log'"
+check "63 P2: monitor install writes no corral.png icon or .sha sidecar" bash -c \
+  "[ ! -e '$PM_UP/.local/share/icons/corral.png' ] && [ ! -e '$PM_UP/.local/share/icons/corral.png.sha' ]"
+check "64 C1: monitor install removes an ours icon (hash == .sha sidecar) after the launcher cleanup" bash -c '
+  log=$1
+  launcher=$(grep -nF "removed stale corral-ui.desktop" "$log" | head -1 | cut -d: -f1)
+  icon=$(grep -nF "removed stale corral.png icon" "$log" | head -1 | cut -d: -f1)
+  [ -n "$launcher" ] && [ -n "$icon" ] && [ "$launcher" -lt "$icon" ]
+' _ "$TMP/profile-monitor-upgrade.log"
+
+PM_UPF="$TMP/home-profile-monitor-foreign"; profile_home "$PM_UPF"
+mkdir -p "$PM_UPF/.local/share/applications" "$PM_UPF/.local/share/icons"
+printf '[Desktop Entry]\nType=Application\nName=Other App\nExec="/opt/other-app/bin/corral-ui" %%U\n' \
+  > "$PM_UPF/.local/share/applications/corral-ui.desktop"
+cp "$PM_UPF/.local/share/applications/corral-ui.desktop" "$TMP/foreign-launcher.before"
+printf 'user-replaced-icon\n' > "$PM_UPF/.local/share/icons/corral.png"
+printf '0000000000000000000000000000000000000000000000000000000000000000\n' \
+  > "$PM_UPF/.local/share/icons/corral.png.sha"
+cp "$PM_UPF/.local/share/icons/corral.png" "$TMP/foreign-icon.before"
+env HOME="$PM_UPF" PATH="$STUB:$PATH" CORRAL_UI_JAR="$UI_JAR" bash "$SRC/install.sh" \
+  --profile monitor --java "$FAKE_JAVA" --jar "$JAR" --home "$PM_UPF" --ui \
+  >"$TMP/profile-monitor-foreign.log" 2>&1; rc_pmuf=$?
+dump_on_fail "$rc_pmuf" "$TMP/profile-monitor-foreign.log"
+check "63 P1: monitor install leaves a foreign-Exec corral-ui.desktop untouched" bash -c \
+  "[ '$rc_pmuf' -eq 0 ] && cmp -s '$TMP/foreign-launcher.before' '$PM_UPF/.local/share/applications/corral-ui.desktop' && ! grep -qF 'removed stale corral-ui.desktop' '$TMP/profile-monitor-foreign.log'"
+check "64 C1: monitor install keeps a foreign icon whose hash differs from its .sha sidecar" bash -c \
+  "[ '$rc_pmuf' -eq 0 ] && [ -f '$PM_UPF/.local/share/icons/corral.png' ] && cmp -s '$TMP/foreign-icon.before' '$PM_UPF/.local/share/icons/corral.png' && [ -f '$PM_UPF/.local/share/icons/corral.png.sha' ] && ! grep -qF 'removed stale corral.png icon' '$TMP/profile-monitor-foreign.log'"
+env HOME="$PM_HOME" PATH="$STUB:$PATH" CORRAL_UI_JAR="$UI_JAR" bash "$SRC/install.sh" \
+  --profile monitor --java "$FAKE_JAVA" --jar "$JAR" --home "$PM_HOME" --ui \
+  >"$TMP/profile-monitor2.log" 2>&1; rc_pm2=$?
+dump_on_fail "$rc_pm2" "$TMP/profile-monitor2.log"
+check "109 monitor: re-run is idempotent (rc 0, console artifacts present, nothing else)" bash -c \
+  "[ '$rc_pm2' -eq 0 ] && [ -x '$PM_HOME/bin/corral-ui' ] && ! grep -q 'ERROR' '$TMP/profile-monitor2.log'"
+check "109 monitor re-run: absence matrix still holds" profile_absent_monitor_extras "$PM_HOME"
+
+PMW_STUB="$TMP/profile-win-stub"; mkdir -p "$PMW_STUB"
+printf '%s\n' '#!/bin/sh' 'echo "MINGW64_NT-10.0-22631"' > "$PMW_STUB/uname"; chmod +x "$PMW_STUB/uname"
+ps_stub "$PMW_STUB"
+PMW_HOME="$TMP/home-profile-monitor-win"; profile_home "$PMW_HOME"
+env HOME="$PMW_HOME" PATH="$PMW_STUB:$STUB:/usr/bin:/bin" CORRAL_UI_JAR="$UI_JAR" bash "$SRC/install.sh" \
+  --profile monitor --java "$FAKE_JAVA" --jar "$JAR" --home "$PMW_HOME" --ui \
+  >"$TMP/profile-monitor-win.log" 2>&1; rc_pmw=$?
+dump_on_fail "$rc_pmw" "$TMP/profile-monitor-win.log"
+check "109 monitor win: installs the console jar and the generated corral-ui.bat launcher (no POSIX shim/desktop/daemon/task/skill)" bash -c \
+  "[ '$rc_pmw' -eq 0 ] && [ -f '$PMW_HOME/.corral/corral-ui-all.jar' ] && [ -f '$PMW_HOME/bin/corral-ui.bat' ] && grep -qF 'rem corral ui launcher' '$PMW_HOME/bin/corral-ui.bat' && grep -qF 'start \"\" \"$(winp "$FAKE_JAVA")\" -jar \"$(winp "$PMW_HOME/.corral/corral-ui-all.jar")\" %*' '$PMW_HOME/bin/corral-ui.bat' && [ ! -e '$PMW_HOME/bin/corral-ui' ] && [ ! -e '$PMW_HOME/.local/share/applications/corral-ui.desktop' ] && [ ! -e '$PMW_HOME/.corral/corral-daemon-all.jar' ] && [ ! -e '$PMW_HOME/bin/corral.bat' ] && [ ! -e '$PMW_HOME/bin/corral-daemon.bat' ] && [ ! -e '$PMW_HOME/.config/corral/url' ] && [ ! -e '$PMW_HOME/.config/corral/access' ] && [ ! -e '$PMW_HOME/.config/corral/daemon.env' ] && [ ! -e '$PMW_HOME/.agents' ]"
+
+# A9 (monitor scope): --uninstall --profile monitor removes only console artifacts + ui.conf and
+# leaves a coexisting daemon jar, unit, access file and skill byte-identical.
+mkdir -p "$PM_HOME/.corral" "$PM_HOME/.config/systemd/user" "$PM_HOME/.config/corral" "$PM_HOME/.agents/skills/corral"
+printf 'DAEMON-JAR\n' > "$PM_HOME/.corral/corral-daemon-all.jar"
+printf 'UNIT\n' > "$PM_HOME/.config/systemd/user/corral.service"
+printf 'CORRAL_RULE_TOKEN=keep\n' > "$PM_HOME/.config/corral/access"
+printf 'SKILL\n' > "$PM_HOME/.agents/skills/corral/SKILL.md"
+printf '{}\n' > "$PM_HOME/.config/corral/ui.conf"
+env HOME="$PM_HOME" PATH="$STUB:$PATH" bash "$SRC/install.sh" \
+  --profile monitor --home "$PM_HOME" --uninstall >"$TMP/profile-monitor-uninstall.log" 2>&1; rc_pmu=$?
+dump_on_fail "$rc_pmu" "$TMP/profile-monitor-uninstall.log"
+check "109 monitor uninstall: removes console artifacts and ui.conf, leaves daemon/unit/access/skill intact" bash -c \
+  "[ '$rc_pmu' -eq 0 ] && [ ! -e '$PM_HOME/.corral/corral-ui-all.jar' ] && [ ! -e '$PM_HOME/bin/corral-ui' ] && [ ! -e '$PM_HOME/.local/share/applications/corral-ui.desktop' ] && [ ! -e '$PM_HOME/.local/share/icons/corral.png' ] && [ ! -e '$PM_HOME/.config/corral/ui.conf' ] && [ \"\$(cat '$PM_HOME/.corral/corral-daemon-all.jar')\" = 'DAEMON-JAR' ] && [ \"\$(cat '$PM_HOME/.config/systemd/user/corral.service')\" = 'UNIT' ] && [ \"\$(cat '$PM_HOME/.config/corral/access')\" = 'CORRAL_RULE_TOKEN=keep' ] && [ \"\$(cat '$PM_HOME/.agents/skills/corral/SKILL.md')\" = 'SKILL' ]"
+
+# A10 + row-109 scope: the interactive CLI prompts in Kotlin, writes nothing until confirmation,
+# and answers n / empty / EOF / incomplete input with the sandbox byte-identical.
+cli_state() { (cd "$1" && find . | sort && find . -type f -exec sha256sum {} + | sort); }
+cli_install_run() { # cli_install_run <home> <stdin-file> [args...]
+  local h="$1" input="$2"; shift 2
+  env -u CORRAL_INSTALL_RULE_TOKEN HOME="$h" PATH="$STUB:$PATH" \
+    CORRAL_INSTALL_SH="$SRC/install.sh" CORRAL_UI_JAR="$UI_JAR" \
+    "$REAL_JAVA" -cp "$JAR" dev.corral.CorralCli install "$@" < "$input"
+}
+if [ -n "$REAL_JAVA" ]; then
+  CLI_CANCEL_HOME="$TMP/home-cli-cancel"; profile_home "$CLI_CANCEL_HOME"
+  CLI_CANCEL_STATE=$(cli_state "$CLI_CANCEL_HOME")
+  printf '\n\n\n\n\n\nn\n' > "$TMP/cli-answer-n.in"
+  cli_install_run "$CLI_CANCEL_HOME" "$TMP/cli-answer-n.in" >"$TMP/cli-cancel-n.log" 2>&1; rc_cn=$?
+  check "109 cli: answering n at Proceed leaves the sandbox byte-identical (exit non-zero)" bash -c \
+    "[ '$rc_cn' -ne 0 ] && [ '$CLI_CANCEL_STATE' = \"\$(cd '$CLI_CANCEL_HOME' && find . | sort && find . -type f -exec sha256sum {} + | sort)\" ] && grep -q 'Proceed? \[y/N\]' '$TMP/cli-cancel-n.log' && grep -q 'nothing was written' '$TMP/cli-cancel-n.log'"
+  printf '\n\n\n\n\n\n\n' > "$TMP/cli-answer-empty.in"
+  cli_install_run "$CLI_CANCEL_HOME" "$TMP/cli-answer-empty.in" >"$TMP/cli-cancel-empty.log" 2>&1; rc_ce=$?
+  check "109 cli: an empty answer at Proceed (the [y/N] default) also cancels untouched" bash -c \
+    "[ '$rc_ce' -ne 0 ] && [ '$CLI_CANCEL_STATE' = \"\$(cd '$CLI_CANCEL_HOME' && find . | sort && find . -type f -exec sha256sum {} + | sort)\" ] && grep -q 'cancelled' '$TMP/cli-cancel-empty.log'"
+  printf '\n\n\n\n\n\n' > "$TMP/cli-answer-eof.in"
+  cli_install_run "$CLI_CANCEL_HOME" "$TMP/cli-answer-eof.in" >"$TMP/cli-cancel-eof.log" 2>&1; rc_co=$?
+  check "109 cli: EOF at Proceed exits 130 and leaves the sandbox byte-identical" bash -c \
+    "[ '$rc_co' -eq 130 ] && [ '$CLI_CANCEL_STATE' = \"\$(cd '$CLI_CANCEL_HOME' && find . | sort && find . -type f -exec sha256sum {} + | sort)\" ] && grep -q 'input ended' '$TMP/cli-cancel-eof.log'"
+  printf 'agent\n\n\n' > "$TMP/cli-answer-incomplete.in"
+  cli_install_run "$CLI_CANCEL_HOME" "$TMP/cli-answer-incomplete.in" >"$TMP/cli-cancel-incomplete.log" 2>&1; rc_ci=$?
+  check "109 cli: incomplete input (EOF mid-prompt) exits 130 and writes nothing" bash -c \
+    "[ '$rc_ci' -eq 130 ] && [ '$CLI_CANCEL_STATE' = \"\$(cd '$CLI_CANCEL_HOME' && find . | sort && find . -type f -exec sha256sum {} + | sort)\" ]"
+  printf '' > "$TMP/cli-answer-none.in"
+  cli_install_run "$CLI_CANCEL_HOME" "$TMP/cli-answer-none.in" >"$TMP/cli-cancel-none.log" 2>&1; rc_cz=$?
+  check "109 cli: answering nothing at all (immediate EOF) exits 130 with nothing written" bash -c \
+    "[ '$rc_cz' -eq 130 ] && [ '$CLI_CANCEL_STATE' = \"\$(cd '$CLI_CANCEL_HOME' && find . | sort && find . -type f -exec sha256sum {} + | sort)\" ]"
+
+  # Help documents the profiles and verb.
+  cli_install_run "$CLI_CANCEL_HOME" "$TMP/cli-answer-none.in" --help >"$TMP/cli-help.log" 2>&1; rc_ch=$?
+  check "109 cli: corral install --help exits 0 and documents all three profiles" bash -c \
+    "[ '$rc_ch' -eq 0 ] && grep -q 'usage: corral install' '$TMP/cli-help.log' && grep -q 'agent' '$TMP/cli-help.log' && grep -q 'monitor' '$TMP/cli-help.log' && grep -q 'device host (winbox-style; default)' '$TMP/cli-help.log' && grep -q 'Proceed? \[y/N\]' '$TMP/cli-help.log'"
+
+  # Interactive monitor profile: console only.
+  CLI_MON_HOME="$TMP/home-cli-monitor"; profile_home "$CLI_MON_HOME"
+  printf 'monitor\n\n\n\nyes\n' > "$TMP/cli-monitor.in"
+  cli_install_run "$CLI_MON_HOME" "$TMP/cli-monitor.in" >"$TMP/cli-monitor.log" 2>&1; rc_cm=$?
+  dump_on_fail "$rc_cm" "$TMP/cli-monitor.log"
+  check "109 cli monitor: prompts default [both] and install the console-only matrix" bash -c \
+    "[ '$rc_cm' -eq 0 ] && grep -q 'Profile \[both\]' '$TMP/cli-monitor.log' && grep -q 'console-only monitor box' '$TMP/cli-monitor.log' && [ -x '$CLI_MON_HOME/bin/corral-ui' ] && [ ! -e '$CLI_MON_HOME/.local/share/applications/corral-ui.desktop' ]"
+  check "109 cli monitor: console-only artifacts, no daemon/CLI/gate/record/access/skill" \
+    profile_absent_monitor_extras "$CLI_MON_HOME"
+  check "109 cli monitor: the prompt shape skips the adb question on a monitor box" bash -c \
+    "! grep -q 'adb \[' '$TMP/cli-monitor.log'"
+  cli_install_run "$CLI_MON_HOME" "$TMP/cli-monitor.in" >"$TMP/cli-monitor2.log" 2>&1; rc_cm2=$?
+  check "109 cli monitor: re-run is idempotent" bash -c \
+    "[ '$rc_cm2' -eq 0 ] && [ -x '$CLI_MON_HOME/bin/corral-ui' ] && ! grep -q 'ERROR' '$TMP/cli-monitor2.log'"
+
+  # Interactive agent profile: URL, socket hidden for remote, token written to CFG/access only.
+  CLI_AG_HOME="$TMP/home-cli-agent"; profile_home "$CLI_AG_HOME"
+  CLI_RULE1=$(printf 'C%.0s' $(seq 1 43))
+  CLI_RULE2=$(printf 'D%.0s' $(seq 1 43))
+  printf 'agent\n\n\n\n\nhttp://corral-lab:8798\n%s\nyes\n' "$CLI_RULE1" > "$TMP/cli-agent.in"
+  cli_install_run "$CLI_AG_HOME" "$TMP/cli-agent.in" >"$TMP/cli-agent.log" 2>&1; rc_ca=$?
+  dump_on_fail "$rc_ca" "$TMP/cli-agent.log"
+  check "109 cli agent: prompts collect the URL/token and install the device-host matrix + skill" bash -c \
+    "[ '$rc_ca' -eq 0 ] && [ -x '$CLI_AG_HOME/bin/corral' ] && [ -f '$CLI_AG_HOME/.corral/corral-daemon-all.jar' ] && [ -f '$CLI_AG_HOME/.gradle/init.d/corral-gate.gradle.kts' ] && [ -f '$CLI_AG_HOME/.config/corral/rules' ] && [ -f '$CLI_AG_HOME/.agents/skills/corral/SKILL.md' ] && cmp -s '$SKILL_SRC' '$CLI_AG_HOME/.agents/skills/corral/SKILL.md'"
+  check "109 cli agent: no console, unit or daemon.env" profile_absent_agent_extras "$CLI_AG_HOME" "$TMP/cli-agent.log"
+  check "109 cli agent: record and rc exports are written" bash -c \
+    "[ \"\$(cat '$CLI_AG_HOME/.config/corral/url')\" = \"\$(printf 'CORRAL_URL=http://corral-lab:8798\nADB_SERVER_SOCKET=tcp:corral-lab:5037')\" ] && grep -qx 'export CORRAL_URL=\"http://corral-lab:8798\"' '$CLI_AG_HOME/.bashrc'"
+  check "109 cli agent: prompted rule token lands only in CFG/access (0600), never in the log" bash -c \
+    "[ \"\$(cat '$CLI_AG_HOME/.config/corral/access')\" = 'CORRAL_RULE_TOKEN=$CLI_RULE1' ] && ! grep -q '$CLI_RULE1' '$TMP/cli-agent.log' && ! grep -q '$CLI_RULE1' '$CLI_AG_HOME/.bashrc' && ! grep -q '$CLI_RULE1' '$CLI_AG_HOME/.config/corral/url'"
+  printf 'agent\n\n\n\n\nhttp://corral-lab:8798\n%s\nyes\n' "$CLI_RULE2" > "$TMP/cli-agent2.in"
+  cli_install_run "$CLI_AG_HOME" "$TMP/cli-agent2.in" >"$TMP/cli-agent2.log" 2>&1; rc_ca2=$?
+  dump_on_fail "$rc_ca2" "$TMP/cli-agent2.log"
+  check "109 cli agent: re-run with another token replaces the access line (not silently ignored)" bash -c \
+    "[ '$rc_ca2' -eq 0 ] && [ \"\$(cat '$CLI_AG_HOME/.config/corral/access')\" = 'CORRAL_RULE_TOKEN=$CLI_RULE2' ] && grep -qF 'CORRAL_RULE_TOKEN replaced with the supplied token' '$TMP/cli-agent2.log' && ! grep -q '$CLI_RULE2' '$TMP/cli-agent2.log' && [ \"\$(grep -c '^export CORRAL_URL=' '$CLI_AG_HOME/.bashrc')\" -eq 1 ]"
+
+  # Interactive both profile: default everything (profile default [both]) and idempotent re-run.
+  CLI_BOTH_HOME="$TMP/home-cli-both"; profile_home "$CLI_BOTH_HOME"
+  printf '\n\n\n\n\n\nyes\n' > "$TMP/cli-both.in"
+  cli_install_run "$CLI_BOTH_HOME" "$TMP/cli-both.in" >"$TMP/cli-both.log" 2>&1; rc_cb=$?
+  dump_on_fail "$rc_cb" "$TMP/cli-both.log"
+  check "109 cli both: accepting all defaults installs the full host matrix (device-host descriptor shown)" bash -c \
+    "[ '$rc_cb' -eq 0 ] && grep -q 'Profile \[both\]' '$TMP/cli-both.log' && grep -q 'device host (winbox-style)' '$TMP/cli-both.log' && [ -f '$CLI_BOTH_HOME/.corral/corral-daemon-all.jar' ] && [ -f '$CLI_BOTH_HOME/.corral/corral-ui-all.jar' ] && [ -x '$CLI_BOTH_HOME/bin/corral-ui' ] && [ -f '$CLI_BOTH_HOME/.local/share/applications/corral-ui.desktop' ] && [ -f '$CLI_BOTH_HOME/.gradle/init.d/corral-gate.gradle.kts' ] && [ -f '$CLI_BOTH_HOME/.config/corral/rules' ] && [ -f '$CLI_BOTH_HOME/.config/corral/access' ] && [ -f '$CLI_BOTH_HOME/.config/corral/daemon.env' ] && [ -f '$CLI_BOTH_HOME/.config/systemd/user/corral.service' ] && cmp -s '$SKILL_SRC' '$CLI_BOTH_HOME/.agents/skills/corral/SKILL.md'"
+  cb_rule=$(sed -n 's/^CORRAL_RULE_TOKEN=//p' "$CLI_BOTH_HOME/.config/corral/access")
+  cli_install_run "$CLI_BOTH_HOME" "$TMP/cli-both.in" >"$TMP/cli-both2.log" 2>&1; rc_cb2=$?
+  dump_on_fail "$rc_cb2" "$TMP/cli-both2.log"
+  check "109 cli both: re-run is idempotent (rc 0, tokens unchanged, exports once)" bash -c \
+    "[ '$rc_cb2' -eq 0 ] && [ '$cb_rule' = \"\$(sed -n 's/^CORRAL_RULE_TOKEN=//p' '$CLI_BOTH_HOME/.config/corral/access')\" ] && [ \"\$(grep -c '^export PATH=' '$CLI_BOTH_HOME/.bashrc')\" -eq 1 ] && [ \"\$(grep -c '^export CORRAL_REAL_ADB=' '$CLI_BOTH_HOME/.bashrc')\" -eq 1 ]"
+else
+  echo "skip 109 cli: no real java available to run the interactive CLI suite" >&2
+fi
+
+# ===== ROW 110: non-interactive presets (flags + answers file), fail-before-write, token absence ====
+R110="$TMP/row110"; mkdir -p "$R110"
+ROW110_RULE=$(printf 'R%.0s' $(seq 1 43))
+ROW110_RULE2=$(printf 'Q%.0s' $(seq 1 43))
+ROW110_MON=$(printf 'M%.0s' $(seq 1 43))
+check "110 fixtures: tokens are 43-char base64url" bash -c \
+  "[ ${#ROW110_RULE} -eq 43 ] && [ ${#ROW110_RULE2} -eq 43 ] && [ ${#ROW110_MON} -eq 43 ]"
+
+row110_state() { ( cd "$1" && find . | sort && find . -type f -exec sha256sum {} + | sort ); }
+row110_run() { # row110_run <home> <log> <answers-mode> [args...]
+  local h="$1" log="$2" mode="$3"; shift 3
+  env HOME="$h" PATH="$STUB:$PATH" CORRAL_UI_JAR="$UI_JAR" CORRAL_TEST_ANSWERS_MODE="$mode" \
+    bash "$SRC/install.sh" --java "$FAKE_JAVA" --adb "$h/Android/Sdk/platform-tools/adb" \
+    --jar "$JAR" --home "$h" "$@" </dev/null >"$log" 2>&1
+}
+row110_write_answers() { # row110_write_answers <path> <body>
+  ( umask 077; printf '%s' "$2" > "$1" )
+}
+row110_token_only_in_access() { # row110_token_only_in_access <home> <token>
+  local h="$1" tok="$2" hits
+  hits=$(grep -Rl "$tok" "$h" 2>/dev/null | grep -vxF "$h/.config/corral/access" || true)
+  [ -z "$hits" ]
+}
+row110_expect_refused() { # row110_expect_refused <home> <log> <mode> <pattern> [args...]
+  local h="$1" log="$2" mode="$3" pat="$4"; shift 4
+  local before after rc
+  before=$(row110_state "$h")
+  row110_run "$h" "$log" "$mode" "$@"; rc=$?
+  after=$(row110_state "$h")
+  if [ "$rc" -eq 0 ]; then echo "  expected non-zero exit for: $pat"; return 1; fi
+  if [ "$before" != "$after" ]; then echo "  sandbox changed on refused install ($pat)"; return 1; fi
+  grep -q "$pat" "$log"
+}
+
+# T1: fully flagged agent install, no TTY.
+R110_A="$R110/home-agent"; profile_home "$R110_A"
+row110_run "$R110_A" "$R110/t1.log" 600 --profile agent --url "http://corral-lab:8798" \
+  --adb-socket "tcp:127.0.0.1:15037" --rule-token "$ROW110_RULE"; rc_t1=$?
+dump_on_fail "$rc_t1" "$R110/t1.log"
+check "110 T1: fully flagged agent install exits 0 with no TTY and no prompt" bash -c \
+  "[ '$rc_t1' -eq 0 ] && ! grep -q 'ERROR' '$R110/t1.log' && ! grep -q 'Proceed?' '$R110/t1.log'"
+check "110 T1: record carries the flagged URL and adb socket" bash -c \
+  "printf 'CORRAL_URL=http://corral-lab:8798\nADB_SERVER_SOCKET=tcp:127.0.0.1:15037\n' | cmp -s - '$R110_A/.config/corral/url'"
+check "110 T1: 0600 access file holds the supplied rule token (only that line)" bash -c \
+  "[ \"\$(cat '$R110_A/.config/corral/access')\" = 'CORRAL_RULE_TOKEN=$ROW110_RULE' ]"
+check "110 T1: agent artifact set is the device-host matrix with no console/unit/daemon.env" bash -c \
+  "[ -x '$R110_A/bin/corral' ] && [ -x '$R110_A/bin/adb' ] && [ -f '$R110_A/.corral/corral-daemon-all.jar' ] && [ -f '$R110_A/.gradle/init.d/corral-gate.gradle.kts' ] && [ -f '$R110_A/.config/corral/rules' ] && [ -f '$R110_A/.agents/skills/corral/SKILL.md' ]" && \
+  profile_absent_agent_extras "$R110_A" "$R110/t1.log"
+
+# T2: answers-file install, no TTY, same artifacts as T1.
+row110_write_answers "$R110/agent.answers" "# unattended answers
+PROFILE=agent
+CORRAL_URL=http://corral-lab:8798
+ADB_SERVER_SOCKET=tcp:127.0.0.1:15037
+CORRAL_RULE_TOKEN=$ROW110_RULE
+"
+R110_A2="$R110/home-agent-answers"; profile_home "$R110_A2"
+row110_run "$R110_A2" "$R110/t2.log" 600 --answers-file "$R110/agent.answers"; rc_t2=$?
+dump_on_fail "$rc_t2" "$R110/t2.log"
+check "110 T2: answers-file agent install exits 0 with no TTY" bash -c \
+  "[ '$rc_t2' -eq 0 ] && ! grep -q 'ERROR' '$R110/t2.log' && ! grep -q 'Proceed?' '$R110/t2.log'"
+check "110 T2: answers-file install produces the same record, access file and installed artifacts as T1" bash -c \
+  "printf 'CORRAL_URL=http://corral-lab:8798\nADB_SERVER_SOCKET=tcp:127.0.0.1:15037\n' | cmp -s - '$R110_A2/.config/corral/url' && [ \"\$(cat '$R110_A2/.config/corral/access')\" = 'CORRAL_RULE_TOKEN=$ROW110_RULE' ] && [ -x '$R110_A2/bin/corral' ] && [ -x '$R110_A2/bin/adb' ] && [ -f '$R110_A2/.corral/corral-daemon-all.jar' ] && [ -f '$R110_A2/.agents/skills/corral/SKILL.md' ] && [ \"\$(cd '$R110_A2' && find . -type f | sort)\" = \"\$(cd '$R110_A' && find . -type f | sort)\" ]"
+check "110 T2: answers-file .bashrc and gate are identical to T1 after normalizing the sandbox path" bash -c \
+  "[ \"\$(sed 's#$R110_A2#ROOT#g' '$R110_A2/.bashrc')\" = \"\$(sed 's#$R110_A#ROOT#g' '$R110_A/.bashrc')\" ] && [ \"\$(sed 's#$R110_A2#ROOT#g' '$R110_A2/.gradle/init.d/corral-gate.gradle.kts')\" = \"\$(sed 's#$R110_A#ROOT#g' '$R110_A/.gradle/init.d/corral-gate.gradle.kts')\" ]"
+R110_ALIAS="$R110/home-alias-answers"; profile_home "$R110_ALIAS"
+row110_write_answers "$R110/alias.answers" "CORRAL_PROFILE=agent
+CORRAL_URL=http://corral-lab:8798
+CORRAL_ADB_SOCKET=tcp:127.0.0.1:15037
+CORRAL_RULE_TOKEN=$ROW110_RULE
+"
+row110_run "$R110_ALIAS" "$R110/alias.log" 600 --answers-file "$R110/alias.answers"; rc_alias=$?
+dump_on_fail "$rc_alias" "$R110/alias.log"
+check "110 T2: row-108 schema aliases (CORRAL_PROFILE/CORRAL_ADB_SOCKET) also parse" bash -c \
+  "[ '$rc_alias' -eq 0 ] && printf 'CORRAL_URL=http://corral-lab:8798\nADB_SERVER_SOCKET=tcp:127.0.0.1:15037\n' | cmp -s - '$R110_ALIAS/.config/corral/url' && [ \"\$(cat '$R110_ALIAS/.config/corral/access')\" = 'CORRAL_RULE_TOKEN=$ROW110_RULE' ]"
+
+# T3: no-TTY discipline — T1/T2 use </dev/null and stay non-interactive. The monitor run's log does
+# not exist yet (T6 creates it below), so its half runs right after that creation instead of
+# passing vacuously against a missing file.
+check "110 T3: T1/T2 no-TTY runs emit no interactive prompt text (profile/console/token questions)" bash -c \
+  "! grep -q 'Proceed?' '$R110/t1.log' '$R110/t2.log' && ! grep -q 'Profile \\[' '$R110/t1.log' '$R110/t2.log'"
+
+# T4: missing/invalid required answers exit non-zero and write nothing.
+R110_BAD="$R110/home-invalid"; profile_home "$R110_BAD"
+row110_write_answers "$R110/unknown.answers" "PROFILE=agent
+CORRAL_URL=http://corral-lab:8798
+ADB_SERVER_SOCKET=tcp:127.0.0.1:15037
+BOGUS=1
+"
+row110_write_answers "$R110/duplicate.answers" "PROFILE=agent
+CORRAL_URL=http://corral-lab:8798
+CORRAL_URL=http://second:8798
+ADB_SERVER_SOCKET=tcp:127.0.0.1:15037
+"
+row110_write_answers "$R110/badprofile.answers" "PROFILE=bogus
+CORRAL_URL=http://corral-lab:8798
+ADB_SERVER_SOCKET=tcp:127.0.0.1:15037
+"
+check "110 T4: missing agent URL is refused (exit 2) with zero writes" \
+  row110_expect_refused "$R110_BAD" "$R110/inv1.log" 600 'agent needs CORRAL_URL' --profile agent
+check "110 T4: malformed rule token is refused with zero writes" \
+  row110_expect_refused "$R110_BAD" "$R110/inv2.log" 600 '43-character base64url token' \
+    --profile agent --url "http://corral-lab:8798" --adb-socket "tcp:127.0.0.1:15037" --rule-token "short-token"
+check "110 T4: malformed URL is refused with zero writes" \
+  row110_expect_refused "$R110_BAD" "$R110/inv3.log" 600 'not a usable URL' \
+    --profile agent --url "fd00::5:8798" --adb-socket "tcp:127.0.0.1:15037"
+check "110 T4: malformed adb socket is refused with zero writes" \
+  row110_expect_refused "$R110_BAD" "$R110/inv4.log" 600 'tcp:host:port' \
+    --profile agent --url "http://127.0.0.1:8798" --adb-socket "127.0.0.1:15037"
+check "110 T4: unknown answers key is refused with zero writes" \
+  row110_expect_refused "$R110_BAD" "$R110/inv5.log" 600 "unknown key 'BOGUS'" --answers-file "$R110/unknown.answers"
+check "110 T4: duplicate answers key is refused with zero writes" \
+  row110_expect_refused "$R110_BAD" "$R110/inv6.log" 600 'duplicate key: CORRAL_URL' --answers-file "$R110/duplicate.answers"
+check "110 T4: missing answers file is refused with zero writes" \
+  row110_expect_refused "$R110_BAD" "$R110/inv7.log" 600 'answers file not found' --answers-file "$R110/no-such.answers"
+check "110 T4: loose answers-file mode (644) is refused naming chmod 600 and writes nothing" \
+  row110_expect_refused "$R110_BAD" "$R110/inv8.log" 644 'chmod 600' --answers-file "$R110/agent.answers"
+# Review 61: the monitor token is not required at install (the installer never persisted or used
+# it); a monitor preset with URL only installs, and a supplied token is still shape-checked.
+R110_MONNT="$R110/home-monitor-notoken"; profile_home "$R110_MONNT"
+row110_run "$R110_MONNT" "$R110/monitor-notoken.log" 600 --profile monitor \
+  --url "http://corral-lab:8798" --ui; rc_monnt=$?
+dump_on_fail "$rc_monnt" "$R110/monitor-notoken.log"
+check "110 T4: monitor preset without a monitor token installs (token not required at install)" bash -c \
+  "[ '$rc_monnt' -eq 0 ] && printf 'CORRAL_URL=http://corral-lab:8798\nADB_SERVER_SOCKET=tcp:corral-lab:5037\n' | cmp -s - '$R110_MONNT/.config/corral/url' && [ -x '$R110_MONNT/bin/corral-ui' ] && [ ! -e '$R110_MONNT/.config/corral/access' ]"
+check "110 T4: tokenless monitor summary says session-only and documents the stdin channel" bash -c \
+  "grep -qF 'The monitor token is session-only and is NOT persisted' '$R110/monitor-notoken.log' && grep -q -- '--monitor-token-stdin' '$R110/monitor-notoken.log' && ! grep -qF 'used only in memory' '$R110/monitor-notoken.log'"
+check "110 T4: malformed monitor token is refused with zero writes" \
+  row110_expect_refused "$R110_BAD" "$R110/inv10.log" 600 '43-character base64url token' \
+    --profile monitor --url "http://corral-lab:8798" --monitor-token "short"
+check "110 T4: unknown profile in answers is refused with zero writes" \
+  row110_expect_refused "$R110_BAD" "$R110/inv11.log" 600 'unknown PROFILE' --answers-file "$R110/badprofile.answers"
+
+# Precedence: flag > answers file > (prompt skipped) > default; a blank flag does not shadow answers.
+row110_write_answers "$R110/precedence.answers" "PROFILE=agent
+CORRAL_URL=http://answers-host:8798
+ADB_SERVER_SOCKET=tcp:127.0.0.1:15000
+CORRAL_RULE_TOKEN=$ROW110_RULE2
+"
+R110_PREC="$R110/home-precedence"; profile_home "$R110_PREC"
+row110_run "$R110_PREC" "$R110/prec.log" 600 --answers-file "$R110/precedence.answers" \
+  --profile agent --url "http://flag-host:9999" --adb-socket "tcp:127.0.0.1:15001" --rule-token "$ROW110_RULE"; rc_prec=$?
+dump_on_fail "$rc_prec" "$R110/prec.log"
+check "110 precedence: flags beat the answers file for URL, socket and rule token (named lines)" bash -c \
+  "[ '$rc_prec' -eq 0 ] && printf 'CORRAL_URL=http://flag-host:9999\nADB_SERVER_SOCKET=tcp:127.0.0.1:15001\n' | cmp -s - '$R110_PREC/.config/corral/url' && [ \"\$(cat '$R110_PREC/.config/corral/access')\" = 'CORRAL_RULE_TOKEN=$ROW110_RULE' ] && grep -qF -e \"--url wins over the answers file's CORRAL_URL\" '$R110/prec.log' && grep -qF -e \"--adb-socket wins over the answers file's CORRAL_ADB_SOCKET\" '$R110/prec.log' && grep -qF -e \"--rule-token wins over the answers file's CORRAL_RULE_TOKEN\" '$R110/prec.log'"
+R110_BLANK="$R110/home-blankflag"; profile_home "$R110_BLANK"
+row110_run "$R110_BLANK" "$R110/blank.log" 600 --answers-file "$R110/agent.answers" \
+  --url "" --adb-socket "" --rule-token ""; rc_blank=$?
+dump_on_fail "$rc_blank" "$R110/blank.log"
+check "110 precedence: blank flags do not shadow valid answers-file values" bash -c \
+  "[ '$rc_blank' -eq 0 ] && printf 'CORRAL_URL=http://corral-lab:8798\nADB_SERVER_SOCKET=tcp:127.0.0.1:15037\n' | cmp -s - '$R110_BLANK/.config/corral/url' && [ \"\$(cat '$R110_BLANK/.config/corral/access')\" = 'CORRAL_RULE_TOKEN=$ROW110_RULE' ]"
+
+# T5: token absence — the rule token lives only in the 0600 access file; no env/unit/daemon.env/shim.
+check "110 T5: supplied rule token appears only in the 0600 access file (not log/records/shims/rc)" \
+  row110_token_only_in_access "$R110_A" "$ROW110_RULE"
+check "110 T5: rule token is absent from the installer log, record, rc, shims and service files" bash -c \
+  "! grep -q '$ROW110_RULE' '$R110/t1.log' && ! grep -q '$ROW110_RULE' '$R110_A/.config/corral/url' && ! grep -q '$ROW110_RULE' '$R110_A/.bashrc' && ! grep -q 'CORRAL_RULE_TOKEN' '$R110_A/.config/corral/daemon.env' 2>/dev/null && ! grep -q 'CORRAL_RULE_TOKEN' '$R110_A/.config/systemd/user/corral.service' 2>/dev/null"
+check "110 T5: no installer service/bat file carries a token Environment= line" bash -c \
+  "! grep -nE 'Environment=.*(CORRAL_RULE_TOKEN|CORRAL_MONITOR_TOKEN)' '$SRC/corral.service' '$SRC/corral.bat' '$SRC/adb-wrapper.bat' 2>/dev/null"
+# T5 process env: the monitor token must not be exported to any child command either. Stub
+# sed (install_console_ui renders the corral-ui shim after token parsing; monitor no longer hashes
+# an icon — review 63 P2) so the child dumps its actual environment; an exported token shows there.
+R110_ENVDUMP="$R110/env-dump"; mkdir -p "$R110_ENVDUMP"
+REAL_SED=$(command -v sed)
+cat > "$R110_ENVDUMP/sed" <<EOF
+#!/bin/sh
+env >> "$R110/env-dump.log"
+exec "$REAL_SED" "\$@"
+EOF
+chmod +x "$R110_ENVDUMP/sed"
+R110_MONENV="$R110/home-monitor-env"; profile_home "$R110_MONENV"
+env -u CORRAL_MONITOR_TOKEN -u CORRAL_RULE_TOKEN HOME="$R110_MONENV" PATH="$R110_ENVDUMP:$STUB:$PATH" \
+  CORRAL_UI_JAR="$UI_JAR" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
+  --adb "$R110_MONENV/Android/Sdk/platform-tools/adb" --jar "$JAR" --home "$R110_MONENV" \
+  --profile monitor --url "http://corral-lab:8798" --monitor-token "$ROW110_MON" --ui \
+  </dev/null >"$R110/monitor-env.log" 2>&1; rc_menv=$?
+dump_on_fail "$rc_menv" "$R110/monitor-env.log"
+check "110 T5: the monitor token never enters a child command's process environment" bash -c \
+  "[ '$rc_menv' -eq 0 ] && [ -s '$R110/env-dump.log' ] && ! grep -q '$ROW110_MON' '$R110/env-dump.log' && ! grep -q 'CORRAL_MONITOR_TOKEN' '$R110/env-dump.log'"
+
+# T6: monitor box — record URL resolves in the console, token never persisted, no daemon/service.
+R110_MONH="$R110/home-monitor"; profile_home "$R110_MONH"
+row110_run "$R110_MONH" "$R110/monitor.log" 600 --profile monitor --url "http://corral-lab:8798" \
+  --monitor-token "$ROW110_MON" --ui; rc_mon=$?
+dump_on_fail "$rc_mon" "$R110/monitor.log"
+check "110 T3/T6: the monitor no-TTY run emits no interactive prompt text" bash -c \
+  "[ -s '$R110/monitor.log' ] && ! grep -q 'Proceed?' '$R110/monitor.log' && ! grep -q 'Profile \\[' '$R110/monitor.log'"
+check "110 T6: monitor install exits 0 with no TTY and bakes the URL into the record" bash -c \
+  "[ '$rc_mon' -eq 0 ] && printf 'CORRAL_URL=http://corral-lab:8798\nADB_SERVER_SOCKET=tcp:corral-lab:5037\n' | cmp -s - '$R110_MONH/.config/corral/url'"
+check "110 T6: monitor installs console artifacts only (no daemon/CLI/gate/access/daemon.env/unit/skill)" bash -c \
+  "[ -x '$R110_MONH/bin/corral-ui' ] && [ -f '$R110_MONH/.corral/corral-ui-all.jar' ] && [ ! -e '$R110_MONH/.local/share/applications/corral-ui.desktop' ] && [ ! -e '$R110_MONH/.local/share/icons/corral.png' ] && [ ! -e '$R110_MONH/.local/share/icons/corral.png.sha' ] && [ ! -e '$R110_MONH/.corral/corral-daemon-all.jar' ] && [ ! -e '$R110_MONH/bin/corral' ] && [ ! -e '$R110_MONH/bin/adb' ] && [ ! -e '$R110_MONH/.gradle/init.d/corral-gate.gradle.kts' ] && [ ! -e '$R110_MONH/.config/corral/access' ] && [ ! -e '$R110_MONH/.config/corral/daemon.env' ] && [ ! -e '$R110_MONH/.config/systemd/user/corral.service' ] && [ ! -e '$R110_MONH/.agents' ]"
+check "110 T6: monitor token is nowhere on disk or in the log (never persisted)" bash -c \
+  "! grep -Rq '$ROW110_MON' '$R110_MONH' 2>/dev/null && ! grep -q '$ROW110_MON' '$R110/monitor.log'"
+check "110 T6: monitor summary documents the stdin transient channel and no token value" bash -c \
+  "grep -q -- '--monitor-token-stdin' '$R110/monitor.log' && grep -q 'NOT persisted' '$R110/monitor.log'"
+# Answers-file monitor install produces the same record + console artifacts.
+row110_write_answers "$R110/monitor.answers" "PROFILE=monitor
+CORRAL_URL=http://corral-lab:8798
+CORRAL_MONITOR_TOKEN=$ROW110_MON
+"
+R110_MONA="$R110/home-monitor-answers"; profile_home "$R110_MONA"
+row110_run "$R110_MONA" "$R110/monitor-answers.log" 600 --answers-file "$R110/monitor.answers" --ui; rc_mona=$?
+dump_on_fail "$rc_mona" "$R110/monitor-answers.log"
+check "110 T6: answers-file monitor install matches the flagged record and console artifacts" bash -c \
+  "[ '$rc_mona' -eq 0 ] && printf 'CORRAL_URL=http://corral-lab:8798\nADB_SERVER_SOCKET=tcp:corral-lab:5037\n' | cmp -s - '$R110_MONA/.config/corral/url' && cmp -s '$R110_MONH/bin/corral-ui' '$R110_MONA/bin/corral-ui' && cmp -s '$R110_MONH/.corral/corral-ui-all.jar' '$R110_MONA/.corral/corral-ui-all.jar' && ! grep -Rq '$ROW110_MON' '$R110_MONA' 2>/dev/null && ! grep -q '$ROW110_MON' '$R110/monitor-answers.log'"
+row110_write_answers "$R110/monitor-notoken.answers" "PROFILE=monitor
+CORRAL_URL=http://corral-lab:8798
+"
+R110_MONNA="$R110/home-monitor-answers-notoken"; profile_home "$R110_MONNA"
+row110_run "$R110_MONNA" "$R110/monitor-answers-notoken.log" 600 --answers-file "$R110/monitor-notoken.answers" --ui; rc_monna=$?
+dump_on_fail "$rc_monna" "$R110/monitor-answers-notoken.log"
+check "110 T6: answers-file monitor without a monitor token also installs (record + console, no access file)" bash -c \
+  "[ '$rc_monna' -eq 0 ] && printf 'CORRAL_URL=http://corral-lab:8798\nADB_SERVER_SOCKET=tcp:corral-lab:5037\n' | cmp -s - '$R110_MONNA/.config/corral/url' && [ -x '$R110_MONNA/bin/corral-ui' ] && [ ! -e '$R110_MONNA/.config/corral/access' ]"
+
+# A monitor token supplied to a non-monitor profile is ignored with a warning and never written.
+R110_IGN="$R110/home-ignore-mon"; profile_home "$R110_IGN"
+row110_run "$R110_IGN" "$R110/ignore-mon.log" 600 --profile agent --url "http://corral-lab:8798" \
+  --rule-token "$ROW110_RULE" --monitor-token "$ROW110_MON"; rc_ign=$?
+dump_on_fail "$rc_ign" "$R110/ignore-mon.log"
+check "110 T6: monitor token on agent is ignored with a warning and never written anywhere" bash -c \
+  "[ '$rc_ign' -eq 0 ] && grep -q 'ignored on the agent profile' '$R110/ignore-mon.log' && [ \"\$(cat '$R110_IGN/.config/corral/access')\" = 'CORRAL_RULE_TOKEN=$ROW110_RULE' ] && ! grep -Rq '$ROW110_MON' '$R110_IGN' 2>/dev/null && ! grep -q '$ROW110_MON' '$R110/ignore-mon.log'"
+
+# T7: no-preset install is byte-identical to the pre-row110 installer (base commit 6e2ff2b).
+R110_BASE=6e2ff2bbda4da69694bb9e4518a9133fe2c54c0e
+if [ "$BUILD" != 1 ]; then
+  echo "skip 110 T7: no-preset byte-for-byte guard needs the source tree + git history (a deployed bundle has neither)"
+elif ! git -C "$ROOT" cat-file -e "$R110_BASE:scripts/install.sh" 2>/dev/null; then
+  echo "skip 110 T7: no-preset byte-for-byte guard — base commit $R110_BASE is not in this clone"
+else
+  for label in pre new; do
+    mkdir -p "$R110/posix-$label-bundle"
+    cp "$SRC/adb-wrapper" "$SRC/corral" "$SRC/corral.service" "$SRC/corral-gate.gradle.kts" \
+       "$SRC/corral-rules" "$R110/posix-$label-bundle/"
+    bundle_skill "$R110/posix-$label-bundle"
+  done
+  git -C "$ROOT" show "$R110_BASE:scripts/install.sh" > "$R110/posix-pre-bundle/install.sh"
+  cp "$SRC/install.sh" "$R110/posix-new-bundle/install.sh"
+  R110_CMP_HOME="$R110/home-no-preset"
+  row110_no_preset_snapshot() { # <bundle> <label>
+    rm -rf "$R110_CMP_HOME"
+    mkdir -p "$R110_CMP_HOME/Android/Sdk/platform-tools" "$R110_CMP_HOME/bin"
+    printf '%s\n' '#!/bin/sh' 'echo "cmp-adb $@"' > "$R110_CMP_HOME/Android/Sdk/platform-tools/adb"
+    chmod +x "$R110_CMP_HOME/Android/Sdk/platform-tools/adb"
+    : > "$R110_CMP_HOME/.bashrc"
+    env HOME="$R110_CMP_HOME" PATH="$STUB:$PATH" bash "$1/install.sh" --java "$FAKE_JAVA" \
+      --adb "$R110_CMP_HOME/Android/Sdk/platform-tools/adb" --jar "$JAR" --no-ui --home "$R110_CMP_HOME" \
+      </dev/null > "$R110/no-preset-$2.log" 2>&1
+    echo "$?" > "$R110/no-preset-$2.rc"
+    ( cd "$R110_CMP_HOME" && find . -type f | sort \
+        | grep -v '^\./\.config/corral/access$' | xargs sha256sum ) > "$R110/no-preset-$2.files"
+  }
+  row110_no_preset_snapshot "$R110/posix-pre-bundle" pre
+  row110_no_preset_snapshot "$R110/posix-new-bundle" new
+  row110_no_preset_snapshot "$R110/posix-new-bundle" new2
+  check "110 T7: no-preset install matches the pre-change installer byte-for-byte (exit code, log, file hashes)" bash -c \
+    "cmp -s '$R110/no-preset-pre.rc' '$R110/no-preset-new.rc' && cmp -s '$R110/no-preset-pre.log' '$R110/no-preset-new.log' && cmp -s '$R110/no-preset-pre.files' '$R110/no-preset-new.files' && cmp -s '$R110/no-preset-new.files' '$R110/no-preset-new2.files'"
+  check "110 T7: no-preset manifest has content (a broken snapshot cannot pass vacuously)" test -s "$R110/no-preset-new.files"
+fi
+# No implicit answers search: a stray ~/.config/corral/answers is never read without --answers-file.
+R110_NOIMP="$R110/home-no-implicit-answers"; profile_home "$R110_NOIMP"
+mkdir -p "$R110_NOIMP/.config/corral"
+printf 'BOGUS=1\n' > "$R110_NOIMP/.config/corral/answers"
+imp_before=$(sha256sum "$R110_NOIMP/.config/corral/answers" | cut -d' ' -f1)
+env HOME="$R110_NOIMP" PATH="$STUB:$PATH" CORRAL_UI_JAR="$UI_JAR" bash "$SRC/install.sh" \
+  --java "$FAKE_JAVA" --adb "$R110_NOIMP/Android/Sdk/platform-tools/adb" --jar "$JAR" \
+  --no-ui --home "$R110_NOIMP" </dev/null >"$R110/noimplicit.log" 2>&1; rc_ni=$?
+dump_on_fail "$rc_ni" "$R110/noimplicit.log"
+check "110 T7: no implicit answers file is searched; a stray default answers file is ignored" bash -c \
+  "[ '$rc_ni' -eq 0 ] && ! grep -q 'BOGUS' '$R110/noimplicit.log' && [ \"\$(sha256sum '$R110_NOIMP/.config/corral/answers' | cut -d' ' -f1)\" = '$imp_before' ] && [ ! -e '$R110_NOIMP/.config/corral/url' ]"
+
+# T8: an agent never mints a rule token; a supplied one is written and a differing one replaces it;
+# both still generates missing tokens per row 86 and keeps fill-missing-only on re-run.
+R110_GEN="$R110/home-generate"; profile_home "$R110_GEN"
+row110_write_answers "$R110/agent-notoken.answers" "PROFILE=agent
+CORRAL_URL=http://corral-lab:8798
+ADB_SERVER_SOCKET=tcp:127.0.0.1:15037
+"
+row110_run "$R110_GEN" "$R110/gen.log" 600 --answers-file "$R110/agent-notoken.answers"; rc_gen=$?
+dump_on_fail "$rc_gen" "$R110/gen.log"
+check "110 T8: agent preset with no rule token mints nothing (no access file) and exits 0" bash -c \
+  "[ '$rc_gen' -eq 0 ] && [ ! -e '$R110_GEN/.config/corral/access' ] && grep -qF 'the installer never mints a client token' '$R110/gen.log' && ! grep -q 'CORRAL_RULE_TOKEN written' '$R110/gen.log'"
+check "110 T8: the no-token agent summary prints the copy-from-the-daemon-host instruction" bash -c \
+  "grep -qF \"put the daemon host's CORRAL_RULE_TOKEN in ~/.config/corral/access (0600)\" '$R110/gen.log'"
+row110_write_answers "$R110/agent-othertoken.answers" "PROFILE=agent
+CORRAL_URL=http://corral-lab:8798
+ADB_SERVER_SOCKET=tcp:127.0.0.1:15037
+CORRAL_RULE_TOKEN=$ROW110_RULE
+"
+row110_run "$R110_GEN" "$R110/gen2.log" 600 --answers-file "$R110/agent-othertoken.answers"; rc_gen2=$?
+dump_on_fail "$rc_gen2" "$R110/gen2.log"
+check "110 T8: agent re-run with a supplied token creates the 0600 access file (only rule line)" bash -c \
+  "[ '$rc_gen2' -eq 0 ] && [ \"\$(cat '$R110_GEN/.config/corral/access')\" = 'CORRAL_RULE_TOKEN=$ROW110_RULE' ] && { [ \"\${OS:-}\" = 'Windows_NT' ] || [ \"\$(stat -c '%a' '$R110_GEN/.config/corral/access' 2>/dev/null)\" = '600' ]; }"
+row110_write_answers "$R110/agent-token2.answers" "PROFILE=agent
+CORRAL_URL=http://corral-lab:8798
+ADB_SERVER_SOCKET=tcp:127.0.0.1:15037
+CORRAL_RULE_TOKEN=$ROW110_RULE2
+"
+row110_run "$R110_GEN" "$R110/gen3.log" 600 --answers-file "$R110/agent-token2.answers"; rc_gen3=$?
+dump_on_fail "$rc_gen3" "$R110/gen3.log"
+check "110 T8: agent re-run with a different supplied token replaces it (rc 0, never silently ignored)" bash -c \
+  "[ '$rc_gen3' -eq 0 ] && [ \"\$(cat '$R110_GEN/.config/corral/access')\" = 'CORRAL_RULE_TOKEN=$ROW110_RULE2' ] && grep -qF 'CORRAL_RULE_TOKEN replaced with the supplied token' '$R110/gen3.log' && ! grep -q '$ROW110_RULE2' '$R110/gen3.log'"
+row110_run "$R110_GEN" "$R110/gen4.log" 600 --profile agent --url "http://corral-lab:8798" \
+  --adb-socket "tcp:127.0.0.1:15037" --rule-token "$ROW110_RULE"; rc_gen4=$?
+dump_on_fail "$rc_gen4" "$R110/gen4.log"
+check "110 T8: --rule-token re-run with a different token also replaces the stored line" bash -c \
+  "[ '$rc_gen4' -eq 0 ] && [ \"\$(cat '$R110_GEN/.config/corral/access')\" = 'CORRAL_RULE_TOKEN=$ROW110_RULE' ] && grep -qF 'CORRAL_RULE_TOKEN replaced with the supplied token' '$R110/gen4.log'"
+row110_run "$R110_GEN" "$R110/gen5.log" 600 --profile agent --url "http://corral-lab:8798" \
+  --adb-socket "tcp:127.0.0.1:15037" --rule-token "$ROW110_RULE"; rc_gen5=$?
+dump_on_fail "$rc_gen5" "$R110/gen5.log"
+check "110 T8: agent re-run with the same token is idempotent (rc 0, line unchanged)" bash -c \
+  "[ '$rc_gen5' -eq 0 ] && [ \"\$(cat '$R110_GEN/.config/corral/access')\" = 'CORRAL_RULE_TOKEN=$ROW110_RULE' ] && grep -qF 'already has the supplied CORRAL_RULE_TOKEN; left unchanged' '$R110/gen5.log'"
+# Review 62 S2: a tokenless agent re-run with a stored token keeps it and says so (not the copy instruction).
+row110_run "$R110_GEN" "$R110/gen6.log" 600 --profile agent --url "http://corral-lab:8798" \
+  --adb-socket "tcp:127.0.0.1:15037"; rc_gen6=$?
+dump_on_fail "$rc_gen6" "$R110/gen6.log"
+check "62 S2: tokenless agent re-run keeps the stored CORRAL_RULE_TOKEN and says kept (no copy-from-host text)" bash -c \
+  "[ '$rc_gen6' -eq 0 ] && [ \"\$(cat '$R110_GEN/.config/corral/access')\" = 'CORRAL_RULE_TOKEN=$ROW110_RULE' ] && grep -qF 'kept the existing CORRAL_RULE_TOKEN' '$R110/gen6.log' && ! grep -qF \"put the daemon host's CORRAL_RULE_TOKEN\" '$R110/gen6.log' && ! grep -qF 'the installer never mints a client token' '$R110/gen6.log'"
+# Review 62 S1: set_access_key hands the token to awk through the environment (CORRAL_TOK), never argv.
+STUB_AWK="$TMP/stub-awk-review62"; mkdir -p "$STUB_AWK"
+REAL_AWK=$(command -v awk)
+cat > "$STUB_AWK/awk" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$TMP/awk-argv-review62.log"
+exec "$REAL_AWK" "\$@"
+EOF
+chmod +x "$STUB_AWK/awk"
+R110_AWKT="$R110/home-awk-token"; profile_home "$R110_AWKT"
+env HOME="$R110_AWKT" PATH="$STUB_AWK:$STUB:$PATH" CORRAL_UI_JAR="$UI_JAR" CORRAL_TEST_ANSWERS_MODE=600 \
+  bash "$SRC/install.sh" --java "$FAKE_JAVA" --adb "$R110_AWKT/Android/Sdk/platform-tools/adb" \
+  --jar "$JAR" --home "$R110_AWKT" --profile agent --url "http://corral-lab:8798" \
+  --adb-socket "tcp:127.0.0.1:15037" --rule-token "$ROW110_RULE" </dev/null >"$R110/awk-token.log" 2>&1; rc_awkt=$?
+dump_on_fail "$rc_awkt" "$R110/awk-token.log"
+check "62 S1: helper awk receives the rule token in its environment only (never awk argv)" bash -c \
+  "[ '$rc_awkt' -eq 0 ] && [ \"\$(cat '$R110_AWKT/.config/corral/access')\" = 'CORRAL_RULE_TOKEN=$ROW110_RULE' ] && [ -s '$TMP/awk-argv-review62.log' ] && grep -qF 'key=CORRAL_RULE_TOKEN' '$TMP/awk-argv-review62.log' && ! grep -qF '$ROW110_RULE' '$TMP/awk-argv-review62.log'"
+# Review 61 follow-up: the legacy CORRAL_INSTALL_RULE_TOKEN channel is shape-checked like the
+# preset flags/answers, so a truncated paste fails loudly and never writes/replaces the token.
+R110_GENBAD="$R110/home-generate-bad"; profile_home "$R110_GENBAD"
+env HOME="$R110_GENBAD" PATH="$STUB:$PATH" CORRAL_UI_JAR="$UI_JAR" CORRAL_INSTALL_RULE_TOKEN="short-token" \
+  bash "$SRC/install.sh" --java "$FAKE_JAVA" --adb "$R110_GENBAD/Android/Sdk/platform-tools/adb" \
+  --jar "$JAR" --home "$R110_GENBAD" --profile agent --url "http://corral-lab:8798" \
+  --adb-socket "tcp:127.0.0.1:15037" </dev/null >"$R110/genbad.log" 2>&1; rc_genbad=$?
+check "110 T8: malformed CORRAL_INSTALL_RULE_TOKEN is refused loudly and creates no access file" bash -c \
+  "[ '$rc_genbad' -ne 0 ] && [ ! -e '$R110_GENBAD/.config/corral/access' ] && grep -qF '43-character base64url token' '$R110/genbad.log' && ! grep -q 'short-token' '$R110/genbad.log'"
+env HOME="$R110_GEN" PATH="$STUB:$PATH" CORRAL_UI_JAR="$UI_JAR" CORRAL_INSTALL_RULE_TOKEN="short-token" \
+  bash "$SRC/install.sh" --java "$FAKE_JAVA" --adb "$R110_GEN/Android/Sdk/platform-tools/adb" \
+  --jar "$JAR" --home "$R110_GEN" --profile agent --url "http://corral-lab:8798" \
+  --adb-socket "tcp:127.0.0.1:15037" </dev/null >"$R110/genbad2.log" 2>&1; rc_genbad2=$?
+check "110 T8: malformed CORRAL_INSTALL_RULE_TOKEN never replaces a stored rule token" bash -c \
+  "[ '$rc_genbad2' -ne 0 ] && [ \"\$(cat '$R110_GEN/.config/corral/access')\" = 'CORRAL_RULE_TOKEN=$ROW110_RULE' ] && grep -qF '43-character base64url token' '$R110/genbad2.log'"
+
+R110_BOTH="$R110/home-both-preset"; profile_home "$R110_BOTH"
+row110_write_answers "$R110/both.answers" "CORRAL_PROFILE=both
+"
+row110_run "$R110_BOTH" "$R110/both.log" 600 --answers-file "$R110/both.answers" --no-ui; rc_both=$?
+dump_on_fail "$rc_both" "$R110/both.log"
+both_rule=$(sed -n 's/^CORRAL_RULE_TOKEN=//p' "$R110_BOTH/.config/corral/access" | head -1)
+both_mon=$(sed -n 's/^CORRAL_MONITOR_TOKEN=//p' "$R110_BOTH/.config/corral/access" | head -1)
+check "110 T8: both preset answers generate both row-86 tokens and defaults write the record (loopback/local)" bash -c \
+  "[ '$rc_both' -eq 0 ] && printf '%s' '$both_rule' | grep -Eq '^[A-Za-z0-9_-]{43}\$' && printf '%s' '$both_mon' | grep -Eq '^[A-Za-z0-9_-]{43}\$' && printf 'CORRAL_URL=http://127.0.0.1:8798\nADB_SERVER_SOCKET=tcp:127.0.0.1:5037\n' | cmp -s - '$R110_BOTH/.config/corral/url'"
+check "110 T8: both preset access tokens stay out of daemon.env and Environment=" bash -c \
+  "! grep -q 'CORRAL_RULE_TOKEN\|CORRAL_MONITOR_TOKEN' '$R110_BOTH/.config/corral/daemon.env' && ! grep -q 'CORRAL_RULE_TOKEN\|CORRAL_MONITOR_TOKEN' '$R110_BOTH/.config/systemd/user/corral.service' && ! grep -qE '^Environment=.*TOKEN' '$R110_BOTH/.config/systemd/user/corral.service'"
+check "110 T8: both preset rule token appears only in the 0600 access file" row110_token_only_in_access "$R110_BOTH" "$both_rule"
+check "110 T8: both preset monitor token appears only in the 0600 access file" row110_token_only_in_access "$R110_BOTH" "$both_mon"
+row110_run "$R110_BOTH" "$R110/both2.log" 600 --answers-file "$R110/both.answers" --no-ui; rc_both2=$?
+dump_on_fail "$rc_both2" "$R110/both2.log"
+check "110 T8: both preset re-run keeps both tokens (fill-missing-only) and record" bash -c \
+  "[ '$rc_both2' -eq 0 ] && [ \"\$(sed -n 's/^CORRAL_RULE_TOKEN=//p' '$R110_BOTH/.config/corral/access' | head -1)\" = '$both_rule' ] && [ \"\$(sed -n 's/^CORRAL_MONITOR_TOKEN=//p' '$R110_BOTH/.config/corral/access' | head -1)\" = '$both_mon' ]"
+# Review 61 nit d: on both/host a differing supplied rule token is NOT applied. Note the host path
+# is fill-missing-only by design: ensure_access_file prints the "supplied token was not applied"
+# notice and still exits 0 (it does not fail the install), leaving the rotated daemon token intact.
+row110_run "$R110_BOTH" "$R110/both-diff.log" 600 --profile both --rule-token "$ROW110_RULE2" --no-ui; rc_bothdiff=$?
+dump_on_fail "$rc_bothdiff" "$R110/both-diff.log"
+check "110 T8: both/host with a differing supplied rule token keeps the stored token (fill-missing-only)" bash -c \
+  "[ '$rc_bothdiff' -eq 0 ] && [ \"\$(sed -n 's/^CORRAL_RULE_TOKEN=//p' '$R110_BOTH/.config/corral/access' | head -1)\" = '$both_rule' ] && [ \"\$(sed -n 's/^CORRAL_MONITOR_TOKEN=//p' '$R110_BOTH/.config/corral/access' | head -1)\" = '$both_mon' ] && grep -qF 'already has CORRAL_RULE_TOKEN; left it unchanged (the supplied token was not applied)' '$R110/both-diff.log' && ! grep -Rq '$ROW110_RULE2' '$R110_BOTH' 2>/dev/null"
+
+
+# ===== ROW 112: platform-service interface, per-OS connector, credential ordering ==============
+# One installer engine with one platform-service dispatch: profile `both` owns a daemon and its
+# service definition; `agent` and `monitor` never install a service. POSIX writes/enables/removes
+# the systemd user unit and never calls schtasks; Windows writes the launcher, creates/removes the
+# per-user Scheduled Task and never touches a unit or calls systemctl. The 0600 access file is
+# created (both tokens, fill-missing-only) before service activation on both paths, and no token
+# ever enters a service definition, launcher, task, daemon.env, shim or log.
+R112="$TMP/row112"; mkdir -p "$R112"
+for r112fn in service_plan service_install service_activate service_remove connector_plan service_ensure_credentials; do
+  check "112 interface: $r112fn is defined in install.sh" grep -qE "^$r112fn\(\) \{" "$SRC/install.sh"
+done
+check "112 interface: install and uninstall both dispatch through the one service interface" bash -c \
+  "sed -n '/^service_install()/,/^}/p' '$SRC/install.sh' | grep -q 'service_install_posix' && sed -n '/^service_install()/,/^}/p' '$SRC/install.sh' | grep -q 'service_install_windows' && sed -n '/^service_remove()/,/^}/p' '$SRC/install.sh' | grep -q 'service_remove_posix' && sed -n '/^service_remove()/,/^}/p' '$SRC/install.sh' | grep -q 'service_remove_windows'"
+check "112 interface: service_plan maps only profile both to posix-unit/windows-task" bash -c \
+  "sed -n '/^service_plan()/,/^}/p' '$SRC/install.sh' | grep -q '!= \"both\"' && sed -n '/^service_plan()/,/^}/p' '$SRC/install.sh' | grep -q 'posix-unit' && sed -n '/^service_plan()/,/^}/p' '$SRC/install.sh' | grep -q 'windows-task'"
+if [ -n "${CORRAL_PER_OS_LEG:-}" ]; then
+  check "112 leg $CORRAL_PER_OS_LEG: extracted bundle install.sh carries the platform-service dispatch" \
+    grep -q 'service_install_windows' "$SRC/install.sh"
+fi
+
+# --- ROW 112 regression guard: POSIX activation output stays AFTER the rc exports (f075453 order) --
+# The shared stub at the top of this suite is silent, so T7/POSIX guards missed an ordering drift:
+# write_shell_exports must run before service_activate, so "Added PATH export..." / "Added
+# CORRAL_REAL_ADB export..." come before systemctl output (and the manual-start/sandbox lines).
+R112_ORD="$R112/posix-order"; profile_home "$R112_ORD"
+R112_ORD_STUB="$TMP/r112-stub-posix-order"; rm -rf "$R112_ORD_STUB"; mkdir -p "$R112_ORD_STUB"
+printf '%s\n' '#!/bin/sh' 'echo "Linux"' > "$R112_ORD_STUB/uname"
+cat > "$R112_ORD_STUB/systemctl" <<'EOF'
+#!/bin/sh
+printf '[SYSTEMCTL-NOISE] %s\n' "$*"
+exit 0
+EOF
+printf '%s\n' '#!/bin/sh' 'exit 0' > "$R112_ORD_STUB/schtasks"
+chmod +x "$R112_ORD_STUB/uname" "$R112_ORD_STUB/systemctl" "$R112_ORD_STUB/schtasks"
+ps_stub "$R112_ORD_STUB"
+env HOME="$R112_ORD" PATH="$R112_ORD_STUB:$STUB:$PATH" bash "$SRC/install.sh" \
+  --java "$FAKE_JAVA" --adb "$R112_ORD/Android/Sdk/platform-tools/adb" \
+  --jar "$JAR" --no-ui --home "$R112_ORD" </dev/null >"$R112/posix-order.log" 2>&1; rc_ord=$?
+dump_on_fail "$rc_ord" "$R112/posix-order.log"
+check "112 POSIX output order: rc exports come BEFORE noisy systemctl activation output, which comes before the summary" bash -c '
+  log=$1
+  ep=$(grep -nF "Added PATH export to" "$log" | head -1 | cut -d: -f1)
+  ea=$(grep -nF "Added CORRAL_REAL_ADB export to" "$log" | head -1 | cut -d: -f1)
+  dr=$(grep -nF "[SYSTEMCTL-NOISE] --user daemon-reload" "$log" | head -1 | cut -d: -f1)
+  en=$(grep -nF "[SYSTEMCTL-NOISE] --user enable corral" "$log" | head -1 | cut -d: -f1)
+  re=$(grep -nF "[SYSTEMCTL-NOISE] --user restart corral" "$log" | head -1 | cut -d: -f1)
+  st=$(grep -nF "[SYSTEMCTL-NOISE] --user status corral --no-pager" "$log" | head -1 | cut -d: -f1)
+  su=$(grep -nF "==> Installed to " "$log" | head -1 | cut -d: -f1)
+  [ -n "$ep" ] && [ -n "$ea" ] && [ -n "$dr" ] && [ -n "$en" ] && [ -n "$re" ] && [ -n "$st" ] && [ -n "$su" ] &&
+    [ "$ep" -lt "$ea" ] && [ "$ea" -lt "$dr" ] && [ "$dr" -lt "$en" ] && [ "$en" -lt "$re" ] && [ "$re" -lt "$st" ] && [ "$st" -lt "$su" ]
+' _ "$R112/posix-order.log"
+
+# The manual-start fallback and the sandbox skip are the other two POSIX activation outputs; pin both
+# after the rc exports too.
+R112_ORDF="$R112/posix-order-fail"; profile_home "$R112_ORDF"
+R112_ORDF_STUB="$TMP/r112-stub-posix-orderfail"; rm -rf "$R112_ORDF_STUB"; mkdir -p "$R112_ORDF_STUB"
+printf '%s\n' '#!/bin/sh' 'echo "Linux"' > "$R112_ORDF_STUB/uname"
+cat > "$R112_ORDF_STUB/systemctl" <<'EOF'
+#!/bin/sh
+printf '[SYSTEMCTL-FAIL] %s\n' "$*"
+exit 1
+EOF
+printf '%s\n' '#!/bin/sh' 'exit 0' > "$R112_ORDF_STUB/schtasks"
+chmod +x "$R112_ORDF_STUB/uname" "$R112_ORDF_STUB/systemctl" "$R112_ORDF_STUB/schtasks"
+ps_stub "$R112_ORDF_STUB"
+env HOME="$R112_ORDF" PATH="$R112_ORDF_STUB:$STUB:$PATH" bash "$SRC/install.sh" \
+  --java "$FAKE_JAVA" --adb "$R112_ORDF/Android/Sdk/platform-tools/adb" \
+  --jar "$JAR" --no-ui --home "$R112_ORDF" </dev/null >"$R112/posix-order-fail.log" 2>&1; rc_ordf=$?
+dump_on_fail "$rc_ordf" "$R112/posix-order-fail.log"
+check "112 POSIX output order: rc exports come BEFORE the manual-start fallback line (no systemd session)" bash -c '
+  log=$1
+  ea=$(grep -nF "Added CORRAL_REAL_ADB export to" "$log" | head -1 | cut -d: -f1)
+  nf=$(grep -nF "[SYSTEMCTL-FAIL] --user daemon-reload" "$log" | head -1 | cut -d: -f1)
+  ms=$(grep -nF "No systemd user session here — start the daemon manually:" "$log" | head -1 | cut -d: -f1)
+  su=$(grep -nF "==> Installed to " "$log" | head -1 | cut -d: -f1)
+  [ -n "$ea" ] && [ -n "$nf" ] && [ -n "$ms" ] && [ -n "$su" ] && [ "$ea" -lt "$nf" ] && [ "$nf" -lt "$ms" ] && [ "$ms" -lt "$su" ]
+' _ "$R112/posix-order-fail.log"
+check "112 POSIX manual-start fallback carries --enable-native-access=ALL-UNNAMED" \
+  grep -qF -- "--enable-native-access=ALL-UNNAMED -jar $R112_ORDF/.corral/corral-daemon-all.jar &" "$R112/posix-order-fail.log"
+
+R112_ORDS="$R112/posix-order-sandbox"; profile_home "$R112_ORDS"
+R112_ORDS_REAL="$R112/posix-order-realhome"; mkdir -p "$R112_ORDS_REAL"; : > "$R112_ORDS_REAL/.bashrc"
+env HOME="$R112_ORDS_REAL" PATH="$R112_ORD_STUB:$STUB:$PATH" bash "$SRC/install.sh" \
+  --java "$FAKE_JAVA" --adb "$R112_ORDS/Android/Sdk/platform-tools/adb" \
+  --jar "$JAR" --no-ui --home "$R112_ORDS" </dev/null >"$R112/posix-order-sandbox.log" 2>&1; rc_ords=$?
+dump_on_fail "$rc_ords" "$R112/posix-order-sandbox.log"
+check "112 POSIX output order: rc exports come BEFORE the sandbox systemctl-skip line" bash -c '
+  log=$1
+  ea=$(grep -nF "Added CORRAL_REAL_ADB export to" "$log" | head -1 | cut -d: -f1)
+  sb=$(grep -nF "sandbox: skipping systemctl (--home " "$log" | head -1 | cut -d: -f1)
+  su=$(grep -nF "==> Installed to " "$log" | head -1 | cut -d: -f1)
+  [ -n "$ea" ] && [ -n "$sb" ] && [ -n "$su" ] && [ "$ea" -lt "$sb" ] && [ "$sb" -lt "$su" ]
+' _ "$R112/posix-order-sandbox.log"
+
+r112_posix_stub() { # <dir> <systemctl-log> <activation-snapshot> <access-path>
+  local d="$1" log="$2" snap="$3" acc="$4"
+  rm -rf "$d"; mkdir -p "$d"
+  printf '%s\n' '#!/bin/sh' 'echo "Linux"' > "$d/uname"
+  cat > "$d/systemctl" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$log"
+case " \$* " in
+  *" enable "*|*" restart "*)
+    if [ -f "$acc" ]; then cp "$acc" "$snap"; fi
+    ;;
+esac
+exit 0
+EOF
+  cat > "$d/schtasks" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$log.schtasks"
+echo "ERROR: schtasks must not be called on POSIX" >&2
+exit 1
+EOF
+  chmod +x "$d/uname" "$d/systemctl" "$d/schtasks"
+  ps_stub "$d"
+}
+r112_win_stub() { # <dir> <schtasks-log> <activation-snapshot> <access-path>
+  local d="$1" log="$2" snap="$3" acc="$4"
+  rm -rf "$d"; mkdir -p "$d"
+  printf '%s\n' '#!/bin/sh' 'echo "MINGW64_NT-10.0-22631"' > "$d/uname"
+  cat > "$d/schtasks" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$log"
+case " \$* " in
+  *" /create "*)
+    if [ -f "$acc" ]; then cp "$acc" "$snap"; fi
+    ;;
+esac
+echo 'SUCCESS: The scheduled task "CorralDaemon" has successfully been created.'
+exit 0
+EOF
+  cat > "$d/systemctl" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$log.systemctl"
+exit 0
+EOF
+  chmod +x "$d/uname" "$d/schtasks" "$d/systemctl"
+  ps_stub "$d"
+}
+r112_tokens() { # <access-file> -> "<rule> <monitor>" (empty when either line is absent)
+  local r m
+  r=$(sed -n 's/^CORRAL_RULE_TOKEN=//p' "$1" 2>/dev/null | head -1)
+  m=$(sed -n 's/^CORRAL_MONITOR_TOKEN=//p' "$1" 2>/dev/null | head -1)
+  [ -n "$r" ] && [ -n "$m" ] && printf '%s %s\n' "$r" "$m"
+}
+r112_token_shapes_ok() { # <access-file>
+  local r m
+  r=$(sed -n 's/^CORRAL_RULE_TOKEN=//p' "$1" 2>/dev/null | head -1)
+  m=$(sed -n 's/^CORRAL_MONITOR_TOKEN=//p' "$1" 2>/dev/null | head -1)
+  printf '%s' "$r" | grep -Eq '^[A-Za-z0-9_-]{43}$' && \
+    printf '%s' "$m" | grep -Eq '^[A-Za-z0-9_-]{43}$'
+}
+r112_token_only_in_access() { # <home> <token>
+  local hits
+  hits=$(grep -Rl -- "$2" "$1" 2>/dev/null | grep -vxF "$1/.config/corral/access" || true)
+  [ -z "$hits" ]
+}
+r112_mode_ok() { # <access-file>: 0600 is asserted where POSIX modes exist (Windows ACL caveat is documented)
+  [ "${OS:-}" = 'Windows_NT' ] || [ "$(stat -c '%a' "$1" 2>/dev/null)" = '600' ]
+}
+R112_MON=$(printf 'M%.0s' $(seq 1 43))
+
+# --- POSIX: --profile both --no-ui is the daemon-only shape; unit + systemctl, no schtasks -------
+R112_P="$R112/posix-both-noui"; profile_home "$R112_P"
+R112_P_STUB="$TMP/r112-stub-posix-a"; R112_P_LOG="$R112/posix-a.systemctl"; R112_P_SNAP="$R112/posix-a.access"
+r112_posix_stub "$R112_P_STUB" "$R112_P_LOG" "$R112_P_SNAP" "$R112_P/.config/corral/access"
+env HOME="$R112_P" PATH="$R112_P_STUB:$STUB:$PATH" CORRAL_UI_JAR="$UI_JAR" bash "$SRC/install.sh" \
+  --profile both --no-ui --java "$FAKE_JAVA" --adb "$R112_P/Android/Sdk/platform-tools/adb" \
+  --jar "$JAR" --home "$R112_P" </dev/null >"$R112/posix-noui.log" 2>&1; rc_p112=$?
+dump_on_fail "$rc_p112" "$R112/posix-noui.log"
+R112_P_UNIT="$R112_P/.config/systemd/user/corral.service"
+R112_P_ACCESS="$R112_P/.config/corral/access"
+check "112 POSIX both --no-ui: exits 0" test "$rc_p112" -eq 0
+check "112 POSIX both --no-ui: generated the systemd user unit from scripts/corral.service" bash -c \
+  "[ -f '$R112_P_UNIT' ] && grep -q '^ExecStart=.*corral-daemon-all.jar' '$R112_P_UNIT' && grep -q '^EnvironmentFile=-%h/.config/corral/daemon.env' '$R112_P_UNIT' && grep -q '^WantedBy=default.target' '$R112_P_UNIT'"
+check "112 POSIX both --no-ui: enables/restarts/checks the user unit (daemon-reload, enable, restart, status)" bash -c \
+  "grep -q 'daemon-reload' '$R112_P_LOG' && grep -q 'enable corral' '$R112_P_LOG' && grep -q 'restart corral' '$R112_P_LOG' && grep -q 'status corral' '$R112_P_LOG'"
+check "112 POSIX both --no-ui: makes no schtasks call and creates no Windows task launcher" bash -c \
+  "[ ! -s '$R112_P_LOG.schtasks' ] && [ ! -e '$R112_P/bin/corral-daemon.bat' ]"
+check "112 POSIX both --no-ui: --no-ui still installs no console" bash -c \
+  "[ ! -e '$R112_P/bin/corral-ui' ] && [ ! -e '$R112_P/.corral/corral-ui-all.jar' ]"
+check "112 POSIX both --no-ui: generated unit passes systemd-analyze verify when available" verify_unit "$R112_P_UNIT"
+# the token-shape and mode checks are separate so a failure names the exact property
+check "112 POSIX both --no-ui: access file has both 43-char base64url tokens" \
+  r112_token_shapes_ok "$R112_P_ACCESS"
+check "112 POSIX both --no-ui: access file mode is 0600 where POSIX modes apply (Windows ACL caveat documented)" \
+  r112_mode_ok "$R112_P_ACCESS"
+R112_P_TOKENS=$(r112_tokens "$R112_P_ACCESS")
+R112_P_RULE=${R112_P_TOKENS%% *}; R112_P_MON=${R112_P_TOKENS#* }
+check "112 POSIX credential ordering: access file with both tokens existed BEFORE systemctl enable/restart" bash -c \
+  "[ -s '$R112_P_SNAP' ] && cmp -s '$R112_P_SNAP' '$R112_P_ACCESS'"
+check "112 POSIX both --no-ui: rule token appears only in the access file (not unit, daemon.env, shims, record, rc, log)" bash -c \
+  "r112_token_only_in_access() { local hits; hits=\$(grep -Rl -- \"\$2\" \"\$1\" 2>/dev/null | grep -vxF \"\$1/.config/corral/access\" || true); [ -z \"\$hits\" ]; } && r112_token_only_in_access '$R112_P' '$R112_P_RULE' && r112_token_only_in_access '$R112_P' '$R112_P_MON' && ! grep -q '$R112_P_RULE' '$R112/posix-noui.log' && ! grep -q '$R112_P_MON' '$R112/posix-noui.log'"
+check "112 POSIX both --no-ui: no token Environment= line in the unit or template" bash -c \
+  "! grep -qE '^Environment=.*(CORRAL_RULE_TOKEN|CORRAL_MONITOR_TOKEN)' '$R112_P_UNIT' '$SRC/corral.service'"
+check "112 POSIX connector: default daemon-only install emits no UDS connector line (TCP loopback base)" bash -c \
+  "[ -f '$R112_P_UNIT' ] && grep -q '^EnvironmentFile=-%h/.config/corral/daemon.env' '$R112_P_UNIT' && ! grep -q 'CORRAL_UDS_PATH' '$R112_P_UNIT' && ! grep -q 'CORRAL_UDS_PATH' '$R112/posix-noui.log'"
+
+# --- POSIX: --profile both with UI still installs the console (profile both owns daemon + console) -
+R112_PUI="$R112/posix-both-ui"; profile_home "$R112_PUI"
+R112_PUI_LOG="$R112/posix-ui.systemctl"; R112_PUI_SNAP="$R112/posix-ui.access"
+r112_posix_stub "$TMP/r112-stub-posix-ui" "$R112_PUI_LOG" "$R112_PUI_SNAP" "$R112_PUI/.config/corral/access"
+env HOME="$R112_PUI" PATH="$TMP/r112-stub-posix-ui:$STUB:$PATH" CORRAL_UI_JAR="$UI_JAR" bash "$SRC/install.sh" \
+  --profile both --ui --java "$FAKE_JAVA" --adb "$R112_PUI/Android/Sdk/platform-tools/adb" \
+  --jar "$JAR" --home "$R112_PUI" </dev/null >"$R112/posix-ui.log" 2>&1; rc_pui=$?
+dump_on_fail "$rc_pui" "$R112/posix-ui.log"
+check "112 POSIX both with UI: installs console artifacts AND the systemd unit, still no schtasks" bash -c \
+  "[ '$rc_pui' -eq 0 ] && [ -f '$R112_PUI/.config/systemd/user/corral.service' ] && [ -f '$R112_PUI/.corral/corral-ui-all.jar' ] && [ -x '$R112_PUI/bin/corral-ui' ] && [ ! -s '$R112_PUI_LOG.schtasks' ]"
+
+# --- POSIX: operator-set CORRAL_UDS_PATH in daemon.env reaches the daemon via EnvironmentFile ----
+R112_PU="$R112/posix-uds"; profile_home "$R112_PU"
+mkdir -p "$R112_PU/.config/corral"
+printf 'CORRAL_UDS_PATH=/run/user/1000/corral.sock\n' > "$R112_PU/.config/corral/daemon.env"
+r112_posix_stub "$TMP/r112-stub-posix-uds" "$R112/posix-uds.systemctl" "$R112/posix-uds.access" "$R112_PU/.config/corral/access"
+env HOME="$R112_PU" PATH="$TMP/r112-stub-posix-uds:$STUB:$PATH" bash "$SRC/install.sh" \
+  --profile both --no-ui --java "$FAKE_JAVA" --adb "$R112_PU/Android/Sdk/platform-tools/adb" \
+  --jar "$JAR" --home "$R112_PU" </dev/null >"$R112/posix-uds.log" 2>&1; rc_pu=$?
+dump_on_fail "$rc_pu" "$R112/posix-uds.log"
+check "112 POSIX connector: operator CORRAL_UDS_PATH stays in daemon.env and reaches the unit's EnvironmentFile; installer emits no UDS Environment= line and no Windows warning" bash -c \
+  "[ '$rc_pu' -eq 0 ] && grep -qx 'CORRAL_UDS_PATH=/run/user/1000/corral.sock' '$R112_PU/.config/corral/daemon.env' && grep -q '^EnvironmentFile=-%h/.config/corral/daemon.env' '$R112_PU/.config/systemd/user/corral.service' && ! grep -q '^Environment=.*CORRAL_UDS_PATH' '$R112_PU/.config/systemd/user/corral.service' && ! grep -q 'WARNING: CORRAL_UDS_PATH' '$R112/posix-uds.log'"
+
+# --- Windows simulated: --profile both --no-ui is the daemon-only shape; task + .bat, no unit ------
+R112_W="$R112/win-both-noui"; profile_home "$R112_W"
+R112_W_STUB="$TMP/r112-stub-win-a"; R112_W_LOG="$R112/win-a.schtasks"; R112_W_SNAP="$R112/win-a.access"
+r112_win_stub "$R112_W_STUB" "$R112_W_LOG" "$R112_W_SNAP" "$R112_W/.config/corral/access"
+env HOME="$R112_W" PATH="$R112_W_STUB:$STUB:$PATH" CORRAL_UI_JAR="$UI_JAR" bash "$SRC/install.sh" \
+  --profile both --no-ui --java "$FAKE_JAVA" --adb "$R112_W/Android/Sdk/platform-tools/adb" \
+  --jar "$JAR" --home "$R112_W" </dev/null >"$R112/win-noui.log" 2>&1; rc_w112=$?
+dump_on_fail "$rc_w112" "$R112/win-noui.log"
+R112_W_BAT="$R112_W/bin/corral-daemon.bat"
+R112_W_ACCESS="$R112_W/.config/corral/access"
+check "112 Windows both --no-ui: exits 0" test "$rc_w112" -eq 0
+check "112 Windows both --no-ui: writes ~/bin/corral-daemon.bat carrying CORRAL_ADB and the daemon jar, no token key" bash -c \
+  "[ -f '$R112_W_BAT' ] && grep -qF 'set \"CORRAL_ADB=' '$R112_W_BAT' && grep -qF 'corral-daemon-all.jar' '$R112_W_BAT' && ! grep -qE 'CORRAL_RULE_TOKEN|CORRAL_MONITOR_TOKEN' '$R112_W_BAT' && ! grep -q 'CORRAL_UDS_PATH' '$R112_W_BAT'"
+check "112 Windows both --no-ui: creates/refreshes CorralDaemon for onlogon and runs it" bash -c \
+  "grep -qF -- '/create /tn CorralDaemon /tr ' '$R112_W_LOG' && grep -qF -- '/sc onlogon /rl LIMITED /f' '$R112_W_LOG' && grep -qF -- '/run /tn CorralDaemon' '$R112_W_LOG'"
+check "112 Windows both --no-ui: creates NO systemd unit and makes NO systemctl call" bash -c \
+  "[ ! -e '$R112_W/.config/systemd/user/corral.service' ] && [ ! -s '$R112_W_LOG.systemctl' ] && ! grep -q '^systemctl' '$R112_W_LOG.systemctl' 2>/dev/null"
+check "112 Windows both --no-ui: --no-ui installs no console jar and no corral-ui.bat launcher" bash -c \
+  "[ ! -e '$R112_W/.corral/corral-ui-all.jar' ] && [ ! -e '$R112_W/bin/corral-ui.bat' ]"
+check "112 Windows both --no-ui: access file carries both 43-char tokens (Windows inherits profile ACL; no mode bit claimed)" \
+  r112_token_shapes_ok "$R112_W_ACCESS"
+R112_W_TOKENS=$(r112_tokens "$R112_W_ACCESS")
+R112_W_RULE=${R112_W_TOKENS%% *}; R112_W_MON=${R112_W_TOKENS#* }
+check "112 Windows credential ordering: access file with both tokens existed BEFORE schtasks /create" bash -c \
+  "[ -s '$R112_W_SNAP' ] && cmp -s '$R112_W_SNAP' '$R112_W_ACCESS'"
+check "112 Windows both --no-ui: neither token appears in the launcher, daemon.env, tree, service definition or install log" bash -c \
+  "r112_token_only_in_access() { local hits; hits=\$(grep -Rl -- \"\$2\" \"\$1\" 2>/dev/null | grep -vxF \"\$1/.config/corral/access\" || true); [ -z \"\$hits\" ]; } && r112_token_only_in_access '$R112_W' '$R112_W_RULE' && r112_token_only_in_access '$R112_W' '$R112_W_MON' && ! grep -q '$R112_W_RULE' '$R112/win-noui.log' && ! grep -q '$R112_W_MON' '$R112/win-noui.log' && ! grep -qE 'TOKEN' '$R112_W/.config/corral/daemon.env'"
+check "112 Windows connector: default install emits no CORRAL_UDS_PATH/unix connector and no Windows UDS warning" bash -c \
+  "! grep -q 'CORRAL_UDS_PATH' '$R112_W_BAT' '$R112/win-noui.log' && ! grep -qF -- 'CORRAL_UDS_PATH' '$R112_W_LOG'"
+
+# --- Windows: row-31 skip for corral-daemon.bat (unchanged launcher is not rewritten) and tokens kept -
+R112_W_BEFORE=$(stat_bat "$R112_W_BAT"); sleep 1
+env HOME="$R112_W" PATH="$R112_W_STUB:$STUB:$PATH" CORRAL_UI_JAR="$UI_JAR" bash "$SRC/install.sh" \
+  --profile both --no-ui --java "$FAKE_JAVA" --adb "$R112_W/Android/Sdk/platform-tools/adb" \
+  --jar "$JAR" --home "$R112_W" </dev/null >"$R112/win-noui2.log" 2>&1; rc_w112b=$?
+dump_on_fail "$rc_w112b" "$R112/win-noui2.log"
+check "112 Windows launcher freeze: unchanged re-install exits 0 and does not rewrite corral-daemon.bat (same inode + mtime)" bash -c \
+  "[ '$rc_w112b' -eq 0 ] && [ \"\$(stat -c '%i %Y' '$R112_W_BAT')\" = '$R112_W_BEFORE' ]"
+check "112 Windows tokens: re-install preserves both access tokens byte-for-byte (fill-missing-only)" bash -c \
+  "r112_tokens() { local r m; r=\$(sed -n 's/^CORRAL_RULE_TOKEN=//p' \"\$1\" 2>/dev/null | head -1); m=\$(sed -n 's/^CORRAL_MONITOR_TOKEN=//p' \"\$1\" 2>/dev/null | head -1); [ -n \"\$r\" ] && [ -n \"\$m\" ] && printf '%s %s\n' \"\$r\" \"\$m\"; } && [ \"\$(r112_tokens '$R112_W_ACCESS')\" = '$R112_W_RULE $R112_W_MON' ]"
+
+# --- Windows: a Windows daemon.env carrying CORRAL_UDS_PATH warns and falls back to loopback TCP -
+R112_WU="$R112/win-uds"; profile_home "$R112_WU"
+mkdir -p "$R112_WU/.config/corral"
+printf 'CORRAL_UDS_PATH=C:/tmp/corral.sock\n' > "$R112_WU/.config/corral/daemon.env"
+R112_WU_STUB="$TMP/r112-stub-win-uds"
+r112_win_stub "$R112_WU_STUB" "$R112/win-uds.schtasks" "$R112/win-uds.access" "$R112_WU/.config/corral/access"
+env HOME="$R112_WU" PATH="$R112_WU_STUB:$STUB:$PATH" bash "$SRC/install.sh" \
+  --profile both --no-ui --java "$FAKE_JAVA" --adb "$R112_WU/Android/Sdk/platform-tools/adb" \
+  --jar "$JAR" --home "$R112_WU" </dev/null >"$R112/win-uds.log" 2>&1; rc_wu=$?
+dump_on_fail "$rc_wu" "$R112/win-uds.log"
+check "112 Windows connector: daemon.env CORRAL_UDS_PATH prints a named POSIX-only warning with TCP-loopback fallback and still installs the task" bash -c \
+  "[ '$rc_wu' -eq 0 ] && grep -q 'WARNING: CORRAL_UDS_PATH' '$R112/win-uds.log' && grep -q 'POSIX-only' '$R112/win-uds.log' && grep -q '127.0.0.1' '$R112/win-uds.log' && grep -qF -- '/create /tn CorralDaemon' '$R112/win-uds.schtasks'"
+check "112 Windows connector: never emits CORRAL_UDS_PATH into the launcher, task action, unit or install files (operator daemon.env stays intact)" bash -c \
+  "! grep -q 'CORRAL_UDS_PATH' '$R112_WU/bin/corral-daemon.bat' && ! grep -qF -- 'CORRAL_UDS_PATH' '$R112/win-uds.schtasks' && [ ! -e '$R112_WU/.config/systemd/user/corral.service' ] && grep -qx 'CORRAL_UDS_PATH=C:/tmp/corral.sock' '$R112_WU/.config/corral/daemon.env'"
+
+# --- agent and monitor never install or invoke a service on either OS -----------------------------
+R112_PA="$R112/posix-agent"; profile_home "$R112_PA"
+R112_PA_STUB="$TMP/r112-stub-posix-agent"; R112_PA_LOG="$R112/posix-agent.service"
+r112_posix_stub "$R112_PA_STUB" "$R112_PA_LOG" "$R112_PA_LOG.snap" "$R112_PA/.config/corral/access"
+env HOME="$R112_PA" PATH="$R112_PA_STUB:$STUB:$PATH" bash "$SRC/install.sh" \
+  --profile agent --java "$FAKE_JAVA" --adb "$R112_PA/Android/Sdk/platform-tools/adb" \
+  --jar "$JAR" --home "$R112_PA" --url "http://corral-lab:8798" >"$R112/posix-agent.log" 2>&1; rc_pa112=$?
+dump_on_fail "$rc_pa112" "$R112/posix-agent.log"
+check "112 POSIX agent: installs the device-host matrix and invokes no service command (no systemctl, no schtasks, no unit, no daemon.env)" bash -c \
+  "[ '$rc_pa112' -eq 0 ] && [ ! -e '$R112_PA/.config/systemd/user/corral.service' ] && [ ! -e '$R112_PA/.config/corral/daemon.env' ] && [ ! -e '$R112_PA/bin/corral-daemon.bat' ] && [ ! -s '$R112_PA_LOG' ] && [ ! -s '$R112_PA_LOG.schtasks' ]"
+
+R112_PM="$R112/posix-monitor"; profile_home "$R112_PM"
+R112_PM_STUB="$TMP/r112-stub-posix-monitor"; R112_PM_LOG="$R112/posix-monitor.service"
+r112_posix_stub "$R112_PM_STUB" "$R112_PM_LOG" "$R112_PM_LOG.snap" "$R112_PM/.config/corral/access"
+env HOME="$R112_PM" PATH="$R112_PM_STUB:$STUB:$PATH" CORRAL_UI_JAR="$UI_JAR" bash "$SRC/install.sh" \
+  --profile monitor --java "$FAKE_JAVA" --jar "$JAR" --home "$R112_PM" --ui \
+  --url "http://corral-lab:8798" --monitor-token "$R112_MON" >"$R112/posix-monitor.log" 2>&1; rc_pm112=$?
+dump_on_fail "$rc_pm112" "$R112/posix-monitor.log"
+check "112 POSIX monitor: installs console only and invokes no service command; no unit, daemon.env or access file" bash -c \
+  "[ '$rc_pm112' -eq 0 ] && [ -x '$R112_PM/bin/corral-ui' ] && [ ! -e '$R112_PM/.config/systemd/user/corral.service' ] && [ ! -e '$R112_PM/.config/corral/daemon.env' ] && [ ! -e '$R112_PM/.config/corral/access' ] && [ ! -s '$R112_PM_LOG' ] && [ ! -s '$R112_PM_LOG.schtasks' ]"
+
+R112_WA="$R112/win-agent"; profile_home "$R112_WA"
+R112_WA_STUB="$TMP/r112-stub-win-agent"; R112_WA_LOG="$R112/win-agent.schtasks"
+r112_win_stub "$R112_WA_STUB" "$R112_WA_LOG" "$R112_WA_LOG.snap" "$R112_WA/.config/corral/access"
+env HOME="$R112_WA" PATH="$R112_WA_STUB:$STUB:$PATH" bash "$SRC/install.sh" \
+  --profile agent --java "$FAKE_JAVA" --adb "$R112_WA/Android/Sdk/platform-tools/adb" \
+  --jar "$JAR" --home "$R112_WA" --url "http://corral-lab:8798" >"$R112/win-agent.log" 2>&1; rc_wa112=$?
+dump_on_fail "$rc_wa112" "$R112/win-agent.log"
+check "112 Windows agent: creates/modifies no CorralDaemon task and no unit/launcher/daemon.env (host detection query allowed)" bash -c \
+  "[ '$rc_wa112' -eq 0 ] && ! grep -qE '/create|/delete|/end|/run' '$R112_WA_LOG' && [ ! -s '$R112_WA_LOG.systemctl' ] && [ ! -e '$R112_WA/bin/corral-daemon.bat' ] && [ ! -e '$R112_WA/bin/corral-ui.bat' ] && [ ! -e '$R112_WA/.corral/corral-ui-all.jar' ] && [ ! -e '$R112_WA/.config/systemd/user/corral.service' ] && [ ! -e '$R112_WA/.config/corral/daemon.env' ]"
+
+R112_WM="$R112/win-monitor"; profile_home "$R112_WM"
+R112_WM_STUB="$TMP/r112-stub-win-monitor"; R112_WM_LOG="$R112/win-monitor.schtasks"
+r112_win_stub "$R112_WM_STUB" "$R112_WM_LOG" "$R112_WM_LOG.snap" "$R112_WM/.config/corral/access"
+env HOME="$R112_WM" PATH="$R112_WM_STUB:$STUB:$PATH" CORRAL_UI_JAR="$UI_JAR" bash "$SRC/install.sh" \
+  --profile monitor --java "$FAKE_JAVA" --jar "$JAR" --home "$R112_WM" --ui \
+  --url "http://corral-lab:8798" --monitor-token "$R112_MON" >"$R112/win-monitor.log" 2>&1; rc_wm112=$?
+dump_on_fail "$rc_wm112" "$R112/win-monitor.log"
+check "112 Windows monitor: installs the console jar and generated corral-ui.bat only and invokes no service command (no schtasks, no systemctl, no unit/daemon launcher/daemon.env/access)" bash -c \
+  "[ '$rc_wm112' -eq 0 ] && [ -f '$R112_WM/.corral/corral-ui-all.jar' ] && [ -f '$R112_WM/bin/corral-ui.bat' ] && grep -qF 'rem corral ui launcher' '$R112_WM/bin/corral-ui.bat' && [ ! -s '$R112_WM_LOG' ] && [ ! -s '$R112_WM_LOG.systemctl' ] && [ ! -e '$R112_WM/.config/systemd/user/corral.service' ] && [ ! -e '$R112_WM/bin/corral-daemon.bat' ] && [ ! -e '$R112_WM/.config/corral/daemon.env' ] && [ ! -e '$R112_WM/.config/corral/access' ]"
+
+# --- profile-scoped uninstall leaves a coexisting host install byte-identical --------------------
+R112_UN="$R112/posix-coexist"; profile_home "$R112_UN"
+R112_UN_STUB="$TMP/r112-stub-posix-un"; R112_UN_LOG="$R112/posix-un.service"
+r112_posix_stub "$R112_UN_STUB" "$R112_UN_LOG" "$R112_UN_LOG.snap" "$R112_UN/.config/corral/access"
+env HOME="$R112_UN" PATH="$R112_UN_STUB:$STUB:$PATH" bash "$SRC/install.sh" \
+  --profile both --no-ui --java "$FAKE_JAVA" --adb "$R112_UN/Android/Sdk/platform-tools/adb" \
+  --jar "$JAR" --home "$R112_UN" >"$R112/posix-coexist-host.log" 2>&1; rc_unh=$?
+dump_on_fail "$rc_unh" "$R112/posix-coexist-host.log"
+env HOME="$R112_UN" PATH="$R112_UN_STUB:$STUB:$PATH" bash "$SRC/install.sh" \
+  --profile agent --java "$FAKE_JAVA" --adb "$R112_UN/Android/Sdk/platform-tools/adb" \
+  --jar "$JAR" --home "$R112_UN" --url "http://corral-lab:8798" >"$R112/posix-coexist-agent.log" 2>&1; rc_una=$?
+dump_on_fail "$rc_una" "$R112/posix-coexist-agent.log"
+rm -f "$R112_UN_LOG" "$R112_UN_LOG.schtasks"
+R112_UN_BEFORE=$(cd "$R112_UN" && sha256sum .config/systemd/user/corral.service .config/corral/daemon.env .config/corral/access .corral/corral-daemon-all.jar | sort)
+env HOME="$R112_UN" PATH="$R112_UN_STUB:$STUB:$PATH" bash "$SRC/install.sh" \
+  --profile agent --home "$R112_UN" --uninstall >"$R112/posix-coexist-unagent.log" 2>&1; rc_unua=$?
+dump_on_fail "$rc_unua" "$R112/posix-coexist-unagent.log"
+R112_UN_AFTER=$(cd "$R112_UN" && sha256sum .config/systemd/user/corral.service .config/corral/daemon.env .config/corral/access .corral/corral-daemon-all.jar | sort)
+check "112 POSIX profile-scoped uninstall: --profile agent --uninstall leaves host unit/daemon.env/access/daemon jar byte-identical and calls no service command" bash -c \
+  "[ '$rc_unua' -eq 0 ] && [ \"\$1\" = \"\$2\" ] && [ ! -s '$R112_UN_LOG' ] && [ ! -s '$R112_UN_LOG.schtasks' ]" _ "$R112_UN_BEFORE" "$R112_UN_AFTER"
+env HOME="$R112_UN" PATH="$R112_UN_STUB:$STUB:$PATH" bash "$SRC/install.sh" \
+  --profile monitor --java "$FAKE_JAVA" --jar "$JAR" --home "$R112_UN" --ui \
+  --url "http://corral-lab:8798" --monitor-token "$R112_MON" >>"$R112/posix-coexist-monitor.log" 2>&1; rc_unm=$?
+dump_on_fail "$rc_unm" "$R112/posix-coexist-monitor.log"
+rm -f "$R112_UN_LOG" "$R112_UN_LOG.schtasks"
+R112_UN_M_BEFORE=$(cd "$R112_UN" && sha256sum .config/systemd/user/corral.service .config/corral/daemon.env .config/corral/access .corral/corral-daemon-all.jar | sort)
+env HOME="$R112_UN" PATH="$R112_UN_STUB:$STUB:$PATH" bash "$SRC/install.sh" \
+  --profile monitor --home "$R112_UN" --uninstall >"$R112/posix-coexist-unmon.log" 2>&1; rc_unum=$?
+dump_on_fail "$rc_unum" "$R112/posix-coexist-unmon.log"
+R112_UN_M_AFTER=$(cd "$R112_UN" && sha256sum .config/systemd/user/corral.service .config/corral/daemon.env .config/corral/access .corral/corral-daemon-all.jar | sort)
+check "112 POSIX profile-scoped uninstall: --profile monitor --uninstall leaves host unit/daemon.env/access/daemon jar byte-identical and calls no service command" bash -c \
+  "[ '$rc_unum' -eq 0 ] && [ \"\$1\" = \"\$2\" ] && [ ! -s '$R112_UN_LOG' ] && [ ! -s '$R112_UN_LOG.schtasks' ]" _ "$R112_UN_M_BEFORE" "$R112_UN_M_AFTER"
+
+# Windows profile-scoped uninstall: host task/launcher/access/daemon.env stay byte-identical.
+R112_WUN="$R112/win-coexist"; profile_home "$R112_WUN"
+R112_WUN_STUB="$TMP/r112-stub-win-un"; R112_WUN_LOG="$R112/win-un.schtasks"
+r112_win_stub "$R112_WUN_STUB" "$R112_WUN_LOG" "$R112_WUN_LOG.snap" "$R112_WUN/.config/corral/access"
+env HOME="$R112_WUN" PATH="$R112_WUN_STUB:$STUB:$PATH" bash "$SRC/install.sh" \
+  --profile both --no-ui --java "$FAKE_JAVA" --adb "$R112_WUN/Android/Sdk/platform-tools/adb" \
+  --jar "$JAR" --home "$R112_WUN" >"$R112/win-coexist-host.log" 2>&1; rc_wunh=$?
+dump_on_fail "$rc_wunh" "$R112/win-coexist-host.log"
+mkdir -p "$R112_WUN/.config/systemd/user"
+printf 'SENTINEL-UNIT\n' > "$R112_WUN/.config/systemd/user/corral.service"
+env HOME="$R112_WUN" PATH="$R112_WUN_STUB:$STUB:$PATH" CORRAL_UI_JAR="$UI_JAR" bash "$SRC/install.sh" \
+  --profile monitor --java "$FAKE_JAVA" --jar "$JAR" --home "$R112_WUN" --ui \
+  --url "http://corral-lab:8798" --monitor-token "$R112_MON" >"$R112/win-coexist-monitor.log" 2>&1; rc_wunm=$?
+dump_on_fail "$rc_wunm" "$R112/win-coexist-monitor.log"
+check "114 Windows coexist: the monitor install adds corral-ui.bat beside the host task/launcher" bash -c \
+  "[ '$rc_wunm' -eq 0 ] && [ -f '$R112_WUN/bin/corral-ui.bat' ] && [ -f '$R112_WUN/bin/corral-daemon.bat' ]"
+rm -f "$R112_WUN_LOG" "$R112_WUN_LOG.systemctl"
+R112_WUN_BEFORE=$(cd "$R112_WUN" && sha256sum bin/corral-daemon.bat .config/corral/daemon.env .config/corral/access .corral/corral-daemon-all.jar .config/systemd/user/corral.service | sort)
+env HOME="$R112_WUN" PATH="$R112_WUN_STUB:$STUB:$PATH" bash "$SRC/install.sh" \
+  --profile monitor --home "$R112_WUN" --uninstall >"$R112/win-coexist-unmon.log" 2>&1; rc_wunum=$?
+dump_on_fail "$rc_wunum" "$R112/win-coexist-unmon.log"
+R112_WUN_AFTER=$(cd "$R112_WUN" && sha256sum bin/corral-daemon.bat .config/corral/daemon.env .config/corral/access .corral/corral-daemon-all.jar .config/systemd/user/corral.service | sort)
+check "112 Windows profile-scoped uninstall: --profile monitor --uninstall removes the monitor launcher, leaves the host task/launcher/access/daemon.env/jar/unit byte-identical and makes no service call" bash -c \
+  "[ '$rc_wunum' -eq 0 ] && [ \"\$1\" = \"\$2\" ] && [ ! -e '$R112_WUN/bin/corral-ui.bat' ] && grep '^Removed:' '$R112/win-coexist-unmon.log' | grep -qF '~/bin/corral-ui.bat' && [ ! -s '$R112_WUN_LOG' ] && [ ! -s '$R112_WUN_LOG.systemctl' ]" _ "$R112_WUN_BEFORE" "$R112_WUN_AFTER"
+
+# --- bare uninstall cross-OS non-interference: each OS removes only its own artifacts -----------
+R112_FULL="$R112/posix-full"; profile_home "$R112_FULL"
+R112_FULL_STUB="$TMP/r112-stub-posix-full"; R112_FULL_LOG="$R112/posix-full.service"
+r112_posix_stub "$R112_FULL_STUB" "$R112_FULL_LOG" "$R112_FULL_LOG.snap" "$R112_FULL/.config/corral/access"
+env HOME="$R112_FULL" PATH="$R112_FULL_STUB:$STUB:$PATH" bash "$SRC/install.sh" \
+  --profile both --no-ui --java "$FAKE_JAVA" --adb "$R112_FULL/Android/Sdk/platform-tools/adb" \
+  --jar "$JAR" --home "$R112_FULL" >"$R112/posix-full-install.log" 2>&1; rc_full_i=$?
+dump_on_fail "$rc_full_i" "$R112/posix-full-install.log"
+rm -f "$R112_FULL_LOG" "$R112_FULL_LOG.schtasks"
+env HOME="$R112_FULL" PATH="$R112_FULL_STUB:$STUB:$PATH" bash "$SRC/install.sh" \
+  --home "$R112_FULL" --uninstall >"$R112/posix-full-uninstall.log" 2>&1; rc_full_u=$?
+dump_on_fail "$rc_full_u" "$R112/posix-full-uninstall.log"
+check "112 POSIX bare uninstall: stops/disables and reloads the unit, removes it, and makes no schtasks call" bash -c \
+  "[ '$rc_full_u' -eq 0 ] && grep -q 'disable --now corral' '$R112_FULL_LOG' && grep -q 'daemon-reload' '$R112_FULL_LOG' && [ ! -s '$R112_FULL_LOG.schtasks' ] && [ ! -e '$R112_FULL/.config/systemd/user/corral.service' ] && [ ! -e '$R112_FULL/.config/corral/daemon.env' ] && [ ! -e '$R112_FULL/bin/corral-daemon.bat' ]"
+
+R112_WFULL="$R112/win-full"; profile_home "$R112_WFULL"
+R112_WFULL_STUB="$TMP/r112-stub-win-full"; R112_WFULL_LOG="$R112/win-full.schtasks"
+r112_win_stub "$R112_WFULL_STUB" "$R112_WFULL_LOG" "$R112_WFULL_LOG.snap" "$R112_WFULL/.config/corral/access"
+env HOME="$R112_WFULL" PATH="$R112_WFULL_STUB:$STUB:$PATH" bash "$SRC/install.sh" \
+  --profile both --no-ui --java "$FAKE_JAVA" --adb "$R112_WFULL/Android/Sdk/platform-tools/adb" \
+  --jar "$JAR" --home "$R112_WFULL" >"$R112/win-full-install.log" 2>&1; rc_wfull_i=$?
+dump_on_fail "$rc_wfull_i" "$R112/win-full-install.log"
+mkdir -p "$R112_WFULL/.config/systemd/user"
+printf 'SENTINEL-UNIT\n' > "$R112_WFULL/.config/systemd/user/corral.service"
+rm -f "$R112_WFULL_LOG" "$R112_WFULL_LOG.systemctl"
+env HOME="$R112_WFULL" PATH="$R112_WFULL_STUB:$STUB:$PATH" bash "$SRC/install.sh" \
+  --home "$R112_WFULL" --uninstall >"$R112/win-full-uninstall.log" 2>&1; rc_wfull_u=$?
+dump_on_fail "$rc_wfull_u" "$R112/win-full-uninstall.log"
+check "112 Windows bare uninstall: ends/deletes our task, removes our launcher, never invokes systemctl and never removes a systemd unit" bash -c \
+  "[ '$rc_wfull_u' -eq 0 ] && grep -qF -- '/end /tn CorralDaemon' '$R112_WFULL_LOG' && grep -qF -- '/delete /tn CorralDaemon /f' '$R112_WFULL_LOG' && [ ! -s '$R112_WFULL_LOG.systemctl' ] && [ ! -e '$R112_WFULL/bin/corral-daemon.bat' ] && [ \"\$(cat '$R112_WFULL/.config/systemd/user/corral.service')\" = 'SENTINEL-UNIT' ]"
+check "112 Windows bare uninstall: summary names the Scheduled Task and the launcher as removed" bash -c \
+  "line=\$(grep '^Removed:' '$R112/win-full-uninstall.log'); printf '%s' \"\$line\" | grep -qF 'Scheduled Task CorralDaemon' && printf '%s' \"\$line\" | grep -qF '~/bin/corral-daemon.bat'"
+
+# --- CORRAL_REMOTE_ENABLE tripwire still refuses before service activation on both paths --------
+R112_RP="$R112/posix-remote"; profile_home "$R112_RP"
+mkdir -p "$R112_RP/.config/corral" "$R112_RP/.config/corral/access"
+printf 'CORRAL_REMOTE_ENABLE=on\n' > "$R112_RP/.config/corral/daemon.env"
+R112_RP_STUB="$TMP/r112-stub-posix-remote"; R112_RP_LOG="$R112/posix-remote.service"
+r112_posix_stub "$R112_RP_STUB" "$R112_RP_LOG" "$R112_RP_LOG.snap" "$R112_RP/.config/corral/access"
+env HOME="$R112_RP" PATH="$R112_RP_STUB:$STUB:$PATH" bash "$SRC/install.sh" \
+  --profile both --no-ui --java "$FAKE_JAVA" --adb "$R112_RP/Android/Sdk/platform-tools/adb" \
+  --jar "$JAR" --home "$R112_RP" >"$R112/posix-remote.log" 2>&1; rc_rp=$?
+check "112 POSIX CORRAL_REMOTE_ENABLE: refuses with an unusable access file before the service is written or activated" bash -c \
+  "[ '$rc_rp' -ne 0 ] && grep -q 'CORRAL_REMOTE_ENABLE is set in daemon.env but the access file has no usable tokens' '$R112/posix-remote.log' && [ ! -e '$R112_RP/.config/systemd/user/corral.service' ] && [ ! -s '$R112_RP_LOG' ]"
+
+R112_RW="$R112/win-remote"; profile_home "$R112_RW"
+mkdir -p "$R112_RW/.config/corral" "$R112_RW/.config/corral/access"
+printf 'CORRAL_REMOTE_ENABLE=on\n' > "$R112_RW/.config/corral/daemon.env"
+R112_RW_STUB="$TMP/r112-stub-win-remote"; R112_RW_LOG="$R112/win-remote.schtasks"
+r112_win_stub "$R112_RW_STUB" "$R112_RW_LOG" "$R112_RW_LOG.snap" "$R112_RW/.config/corral/access"
+env HOME="$R112_RW" PATH="$R112_RW_STUB:$STUB:$PATH" bash "$SRC/install.sh" \
+  --profile both --no-ui --java "$FAKE_JAVA" --adb "$R112_RW/Android/Sdk/platform-tools/adb" \
+  --jar "$JAR" --home "$R112_RW" >"$R112/win-remote.log" 2>&1; rc_rw=$?
+check "112 Windows CORRAL_REMOTE_ENABLE: refuses with an unusable access file before the task is created (no /create)" bash -c \
+  "[ '$rc_rw' -ne 0 ] && grep -q 'CORRAL_REMOTE_ENABLE is set in daemon.env but the access file has no usable tokens' '$R112/win-remote.log' && ! grep -qF -- '/create /tn CorralDaemon' '$R112_RW_LOG' && [ ! -e '$R112_RW/bin/corral-daemon.bat' ]"
+# ===== ROW 114: Windows console launcher (~/bin/corral-ui.bat) ===============================
+# A Windows monitor or both install with the UI generates ~/bin/corral-ui.bat: CRLF batch text
+# that runs the detected absolute JDK through start "" with -jar on the installed
+# ~/.corral/corral-ui-all.jar, forwards %* arguments, and exits 0 at once so the console closes.
+# Piped stdin is not forwarded by start: the monitor-token handoff pipes directly into the pinned
+# javaw binary in the installer summary. It carries the MARKER_UI_BAT marker, is never rewritten
+# when the bytes are unchanged (row 31), refuses cmd_unspellable paths, and uninstall removes it
+# only with the marker. It bakes no token and no URL -- the console resolves the URL from the
+# record. The emitted launcher is simulated (uname stub); the direct handoff has a runtime row.
+R114="$TMP/row114"; mkdir -p "$R114"
+R114_TOKEN=$(printf 'T%.0s' $(seq 1 43))
+R114_URL="http://corral-lab:8798"
+
+r114_install() { # r114_install <stub-dir> <home> <log> <java> [args...]
+  local stub="$1" home="$2" log="$3" java="$4"; shift 4
+  env HOME="$home" PATH="$stub:$STUB:$PATH" CORRAL_UI_JAR="$UI_JAR" \
+    bash "$SRC/install.sh" --java "$java" --jar "$JAR" --home "$home" "$@" </dev/null >"$log" 2>&1
+}
+r114_uninstall() { # r114_uninstall <stub-dir> <home> <log> [args...]
+  local stub="$1" home="$2" log="$3"; shift 3
+  env HOME="$home" PATH="$stub:$STUB:$PATH" \
+    bash "$SRC/install.sh" --home "$home" --uninstall "$@" </dev/null >"$log" 2>&1
+}
+r114_bat_crlf() { # <bat>: every line ends CRLF and the first line is exactly `@echo off\r\n`
+  local bat="$1"
+  [ "$(wc -l < "$bat" | tr -d ' ')" -gt 0 ] && \
+    [ "$(grep -c $'\r$' "$bat")" = "$(wc -l < "$bat" | tr -d ' ')" ] && \
+    [ "$(head -1 "$bat" | od -An -tx1 | tr -d ' \n')" = "406563686f206f66660d0a" ]
+}
+R114_STUB="$TMP/r114-stub-win"
+rm -rf "$R114_STUB"
+r112_win_stub "$R114_STUB" "$R114/win.schtasks" "$R114/win.access-snap" "$R114/no-access"
+
+# --- monitor (console-only): launcher content, no POSIX/desktop/daemon artifacts ----------------
+R114_MON="$R114/home-mon"; profile_home "$R114_MON"
+: > "$R114/win.schtasks"; : > "$R114/win.schtasks.systemctl"
+r114_install "$R114_STUB" "$R114_MON" "$R114/mon.log" "$FAKE_JAVA" --profile monitor --ui; rc_r114_m=$?
+dump_on_fail "$rc_r114_m" "$R114/mon.log"
+R114_MON_JAVA_WIN="$(winp "$FAKE_JAVA")"
+R114_MON_JAR_WIN="$(winp "$R114_MON/.corral/corral-ui-all.jar")"
+check "114 monitor win: --profile monitor --ui exits 0" test "$rc_r114_m" -eq 0
+check "114 monitor win: creates ~/bin/corral-ui.bat and the console jar" bash -c \
+  "[ -f '$R114_MON/bin/corral-ui.bat' ] && [ -f '$R114_MON/.corral/corral-ui-all.jar' ]"
+check "114 monitor win: launcher is CRLF batch text starting with @echo off" r114_bat_crlf "$R114_MON/bin/corral-ui.bat"
+check "114 monitor win: launcher carries the marker and setlocal" bash -c \
+  "grep -qF 'rem corral ui launcher' '$R114_MON/bin/corral-ui.bat' && grep -qF 'setlocal' '$R114_MON/bin/corral-ui.bat' && grep -qF 'rem start returns immediately and masks a bad javaw (no console error); exit /b 0 is intentional' '$R114_MON/bin/corral-ui.bat'"
+check "114 monitor win: launcher starts the ABSOLUTE detected JDK with -jar on the ABSOLUTE installed jar and forwards %*" \
+  grep -qF "start \"\" \"$R114_MON_JAVA_WIN\" -jar \"$R114_MON_JAR_WIN\" %*" "$R114_MON/bin/corral-ui.bat"
+check "114 monitor win: the launcher invocation begins with start \"\" so the console closes immediately" \
+  grep -qE '^start "" "' "$R114_MON/bin/corral-ui.bat"
+check "114 monitor win: launcher has no PATH/JAVA_HOME java lookup, no daemon jar and exits 0 after start" bash -c \
+  "! grep -qE '^[[:space:]]*(java|javaw)(\\.exe)?[[:space:]]|%JAVA_HOME%|%CORRAL_JAVA%|:find_java|CORRAL_ADB|corral-daemon-all\\.jar' '$R114_MON/bin/corral-ui.bat' && grep -qF 'exit /b 0' '$R114_MON/bin/corral-ui.bat' && ! grep -qF 'exit /b %errorlevel%' '$R114_MON/bin/corral-ui.bat'"
+check "114 monitor win: no POSIX shim, desktop launcher, daemon artifacts, Start Menu artifact or temp file" bash -c \
+  "[ ! -e '$R114_MON/bin/corral-ui' ] && [ ! -e '$R114_MON/.local/share/applications/corral-ui.desktop' ] && [ ! -e '$R114_MON/.corral/corral-daemon-all.jar' ] && [ ! -e '$R114_MON/bin/corral-daemon.bat' ] && [ ! -e '$R114_MON/bin/corral.bat' ] && [ ! -e '$R114_MON/.config/corral/access' ] && [ ! -e '$R114_MON/.config/corral/daemon.env' ] && [ ! -e '$R114_MON/AppData/Roaming/Microsoft/Windows/Start Menu' ] && ! ls '$R114_MON/bin' | grep -q 'corral-ui\\.bat\\.tmp'"
+check "114 monitor win: summary names ~/bin/corral-ui.bat and no stale no-launcher text" bash -c \
+  "grep -qF '~/bin/corral-ui.bat' '$R114/mon.log' && ! grep -q 'no corral-ui shim' '$R114/mon.log' && ! grep -qF 'app-grid launcher' '$R114/mon.log'"
+check "114 monitor win: makes no schtasks or systemctl call" bash -c \
+  "[ ! -s '$R114/win.schtasks' ] && [ ! -s '$R114/win.schtasks.systemctl' ]"
+
+# --- console launcher javaw preference: use javaw.exe beside java.exe, fall back to java.exe ------
+R114_JAVAW_JDK="$TMP/r114-jdk-javaw/bin"; mkdir -p "$R114_JAVAW_JDK"
+cp "$FAKE_JAVA" "$R114_JAVAW_JDK/java.exe"; cp "$FAKE_JAVA" "$R114_JAVAW_JDK/javaw.exe"
+chmod +x "$R114_JAVAW_JDK/java.exe" "$R114_JAVAW_JDK/javaw.exe"
+R114_JAVAW="$R114/home-javaw-ui"; profile_home "$R114_JAVAW"
+: > "$R114/win.schtasks"; : > "$R114/win.schtasks.systemctl"
+r114_install "$R114_STUB" "$R114_JAVAW" "$R114/javaw-ui.log" "$R114_JAVAW_JDK/java.exe" --profile monitor --ui; rc_r114_jw=$?
+dump_on_fail "$rc_r114_jw" "$R114/javaw-ui.log"
+R114_JAVAW_EXE_WIN="$(winp "$R114_JAVAW_JDK/javaw.exe")"
+R114_JAVAW_JAVA_WIN="$(winp "$R114_JAVAW_JDK/java.exe")"
+R114_JAVAW_JAR_WIN="$(winp "$R114_JAVAW/.corral/corral-ui-all.jar")"
+check "114 javaw win: monitor install exits 0 and writes corral-ui.bat" bash -c \
+  "[ '$rc_r114_jw' -eq 0 ] && [ -f '$R114_JAVAW/bin/corral-ui.bat' ]"
+check "114 javaw win: launcher starts javaw.exe beside the detected java.exe against the absolute jar" bash -c \
+  "grep -qF 'start \"\" \"$R114_JAVAW_EXE_WIN\" -jar \"$R114_JAVAW_JAR_WIN\" %*' '$R114_JAVAW/bin/corral-ui.bat' && ! grep -qF '\"$R114_JAVAW_JAVA_WIN\"' '$R114_JAVAW/bin/corral-ui.bat'"
+check "114 javaw win: UI launcher has no daemon.log redirect" bash -c \
+  "! grep -q 'daemon.log' '$R114_JAVAW/bin/corral-ui.bat' && ! grep -q '>>' '$R114_JAVAW/bin/corral-ui.bat'"
+check "114 javaw win: generated launcher text is ASCII-only" bash -c \
+  "[ -z \"\$(LC_ALL=C tr -d '\\000-\\177' < '$R114_JAVAW/bin/corral-ui.bat')\" ]"
+
+R114_JAVAONLY_JDK="$TMP/r114-jdk-javaonly/bin"; mkdir -p "$R114_JAVAONLY_JDK"
+cp "$FAKE_JAVA" "$R114_JAVAONLY_JDK/java.exe"; chmod +x "$R114_JAVAONLY_JDK/java.exe"
+R114_JAVAONLY="$R114/home-javaonly-ui"; profile_home "$R114_JAVAONLY"
+: > "$R114/win.schtasks"; : > "$R114/win.schtasks.systemctl"
+r114_install "$R114_STUB" "$R114_JAVAONLY" "$R114/javaonly-ui.log" "$R114_JAVAONLY_JDK/java.exe" --profile monitor --ui; rc_r114_jo=$?
+dump_on_fail "$rc_r114_jo" "$R114/javaonly-ui.log"
+R114_JAVAONLY_EXE_WIN="$(winp "$R114_JAVAONLY_JDK/java.exe")"
+R114_JAVAONLY_JAR_WIN="$(winp "$R114_JAVAONLY/.corral/corral-ui-all.jar")"
+check "114 javaw win: without javaw.exe the launcher falls back to the detected java.exe" bash -c \
+  "[ '$rc_r114_jo' -eq 0 ] && grep -qF 'start \"\" \"$R114_JAVAONLY_EXE_WIN\" -jar \"$R114_JAVAONLY_JAR_WIN\" %*' '$R114_JAVAONLY/bin/corral-ui.bat' && ! grep -q 'javaw.exe' '$R114_JAVAONLY/bin/corral-ui.bat'"
+
+# --- monitor preset (row 110): record URL, transient token, launcher handoff, token absence -----
+R114_MW="$R114/home-mon-preset"; profile_home "$R114_MW"
+: > "$R114/win.schtasks"; : > "$R114/win.schtasks.systemctl"
+r114_install "$R114_STUB" "$R114_MW" "$R114/mon-preset.log" "$FAKE_JAVA" \
+  --profile monitor --url "$R114_URL" --monitor-token "$R114_TOKEN" --ui; rc_r114_mp=$?
+dump_on_fail "$rc_r114_mp" "$R114/mon-preset.log"
+R114_MW_JAVA_WIN="$(winp "$FAKE_JAVA")"
+R114_MW_JAR_WIN="$(winp "$R114_MW/.corral/corral-ui-all.jar")"
+check "114 monitor preset win: exits 0 and writes the two-line ~/.config/corral/url record" bash -c \
+  "[ '$rc_r114_mp' -eq 0 ] && printf 'CORRAL_URL=$R114_URL\nADB_SERVER_SOCKET=tcp:corral-lab:5037\n' | cmp -s - '$R114_MW/.config/corral/url'"
+check "114 monitor preset win: installs the console jar and the corral-ui.bat launcher" bash -c \
+  "[ -f '$R114_MW/.corral/corral-ui-all.jar' ] && [ -f '$R114_MW/bin/corral-ui.bat' ]"
+check "114 monitor preset win: launcher runs the detected JDK/jar and bakes NO token or URL" bash -c \
+  "grep -qF 'start \"\" \"$R114_MW_JAVA_WIN\" -jar \"$R114_MW_JAR_WIN\" %*' '$R114_MW/bin/corral-ui.bat' && ! grep -qF '$R114_URL' '$R114_MW/bin/corral-ui.bat' && ! grep -q '$R114_TOKEN' '$R114_MW/bin/corral-ui.bat' && ! grep -q 'TOKEN' '$R114_MW/bin/corral-ui.bat'"
+check "114 monitor preset win: the supplied monitor token appears nowhere on disk or in the log" bash -c \
+  "! grep -Rq '$R114_TOKEN' '$R114_MW' 2>/dev/null && ! grep -q '$R114_TOKEN' '$R114/mon-preset.log'"
+check "114 monitor preset win: summary names the direct javaw --monitor-token-stdin handoff" bash -c \
+  "grep -qF '\"$R114_MW_JAVA_WIN\" -jar \"$R114_MW_JAR_WIN\" --monitor-token-stdin' '$R114/mon-preset.log' && grep -qF 'NOT persisted' '$R114/mon-preset.log' && ! grep -qF 'corral-ui.bat --monitor-token-stdin' '$R114/mon-preset.log'"
+check "114 monitor preset win: no daemon jar/task/unit/access/daemon.env" bash -c \
+  "[ ! -e '$R114_MW/.corral/corral-daemon-all.jar' ] && [ ! -e '$R114_MW/.config/corral/access' ] && [ ! -e '$R114_MW/.config/corral/daemon.env' ] && [ ! -e '$R114_MW/.config/systemd/user/corral.service' ] && [ ! -s '$R114/win.schtasks' ] && [ ! -s '$R114/win.schtasks.systemctl' ]"
+
+# --- runtime pin: the direct javaw monitor-token handoff really receives piped stdin ----------
+# Text greps cannot see stdin semantics; this runs the summary's direct javaw command (and the
+# same command through cmd /c) against a stub UI jar whose main class reads System.in. Needs a
+# real Windows cmd.exe plus a JDK with javac/jar/javaw; skipped loudly elsewhere.
+R114_RT="$R114/handoff-runtime"
+RUNTIME_JDK_BIN="${REAL_JAVA%/*}"
+if [ "$HOST_OS" = windows ] && [ -n "$REAL_JAVA" ] && [ -n "$REAL_CMD" ] \
+   && [ -x "$RUNTIME_JDK_BIN/javac" ] && [ -x "$RUNTIME_JDK_BIN/jar" ] && [ -f "$RUNTIME_JDK_BIN/javaw.exe" ]; then
+  mkdir -p "$R114_RT/src" "$R114_RT/classes"
+  cat > "$R114_RT/src/StubUi.java" <<'JAVA'
+import java.io.*;
+import java.nio.file.*;
+public class StubUi {
+  public static void main(String[] args) throws Exception {
+    String line = new BufferedReader(new InputStreamReader(System.in)).readLine();
+    String out = System.getenv("CORRAL_HANDOFF_CAPTURE");
+    if (out != null) Files.writeString(Path.of(out), line == null ? "" : line);
+  }
+}
+JAVA
+  R114_RT_BUILD_OK=0
+  if "$RUNTIME_JDK_BIN/javac" -d "$R114_RT/classes" "$R114_RT/src/StubUi.java" >"$R114_RT/javac.log" 2>&1 \
+     && "$RUNTIME_JDK_BIN/jar" --create --file "$R114_RT/stub-ui.jar" --main-class StubUi \
+          -C "$R114_RT/classes" . >"$R114_RT/jar.log" 2>&1; then
+    R114_RT_BUILD_OK=1
+  fi
+  check "114 runtime handoff: stub UI jar builds (javac + jar)" test "$R114_RT_BUILD_OK" -eq 1
+  R114_RT_HOME="$R114_RT/home"; profile_home "$R114_RT_HOME"
+  : > "$R114/win.schtasks"; : > "$R114/win.schtasks.systemctl"
+  env HOME="$R114_RT_HOME" PATH="$R114_STUB:$STUB:$PATH" CORRAL_UI_JAR="$R114_RT/stub-ui.jar" \
+    bash "$SRC/install.sh" --java "$REAL_JAVA" --jar "$JAR" --home "$R114_RT_HOME" \
+    --profile monitor --url "$R114_URL" </dev/null > "$R114_RT/install.log" 2>&1; rc_rt_install=$?
+  dump_on_fail "$rc_rt_install" "$R114_RT/install.log"
+  R114_RT_JAR_WIN="$(winp "$R114_RT_HOME/.corral/corral-ui-all.jar")"
+  grep -F ' --monitor-token-stdin' "$R114_RT/install.log" | grep -F 'printf' | tail -1 \
+    | sed 's/^  //' > "$R114_RT/summary-handoff.txt"
+  check "114 runtime handoff: monitor install with stub UI jar exits 0" test "$rc_rt_install" -eq 0
+  check "114 runtime handoff: summary teaches the direct javaw invocation, not the bat" bash -c \
+    "[ -s '$R114_RT/summary-handoff.txt' ] && grep -qF '\"$R114_RT_JAR_WIN\" --monitor-token-stdin' '$R114_RT/summary-handoff.txt' && ! grep -qF 'corral-ui.bat' '$R114_RT/summary-handoff.txt'"
+  R114_RT_PAYLOAD="handoff-bash-$$"
+  rm -f "$R114_RT/captured-bash.txt"
+  TOKEN="$R114_RT_PAYLOAD" CORRAL_HANDOFF_CAPTURE="$(winp "$R114_RT/captured-bash.txt")" \
+    bash -c "$(cat "$R114_RT/summary-handoff.txt")" > "$R114_RT/bash-run.log" 2>&1; rc_rt_bash=$?
+  for _i in $(seq 1 100); do [ -s "$R114_RT/captured-bash.txt" ] && break; sleep 0.1; done
+  check "114 runtime handoff: the printed direct javaw command delivers the piped token to the child" bash -c \
+    "[ '$rc_rt_bash' -eq 0 ] && [ \"\$(cat '$R114_RT/captured-bash.txt' 2>/dev/null)\" = '$R114_RT_PAYLOAD' ]"
+  R114_RT_INVOCATION="$(sed 's/^.* | //' "$R114_RT/summary-handoff.txt")"
+  printf '@echo off\r\n%s\r\n' "$R114_RT_INVOCATION" > "$R114_RT/handoff-cmd.bat"
+  R114_RT_CMD_PAYLOAD="handoff-cmd-$$"
+  rm -f "$R114_RT/captured-cmd.txt"
+  printf '%s\n' "$R114_RT_CMD_PAYLOAD" \
+    | CORRAL_HANDOFF_CAPTURE="$(winp "$R114_RT/captured-cmd.txt")" \
+      "$REAL_CMD" //c "$(winp "$R114_RT/handoff-cmd.bat")" > "$R114_RT/cmd-run.log" 2>&1; rc_rt_cmd=${PIPESTATUS[1]}
+  for _i in $(seq 1 100); do [ -s "$R114_RT/captured-cmd.txt" ] && break; sleep 0.1; done
+  check "114 runtime handoff: printf payload | cmd /c javaw also delivers the token to the child" bash -c \
+    "[ '$rc_rt_cmd' -eq 0 ] && [ \"\$(cat '$R114_RT/captured-cmd.txt' 2>/dev/null)\" = '$R114_RT_CMD_PAYLOAD' ]"
+else
+  echo "skip 114 runtime handoff (host-conditioned): needs Windows cmd.exe and a JDK with javac/jar/javaw; the stdin-delivery row has no case on this host" >&2
+fi
+
+# --- both with the UI: launcher alongside the daemon task; row 31 freeze; changed bytes --------
+R114_B="$R114/home-both"; profile_home "$R114_B"
+: > "$R114/win.schtasks"; : > "$R114/win.schtasks.systemctl"
+r114_install "$R114_STUB" "$R114_B" "$R114/both.log" "$FAKE_JAVA" --profile both --ui; rc_r114_b=$?
+dump_on_fail "$rc_r114_b" "$R114/both.log"
+R114_B_JAVA_WIN="$(winp "$FAKE_JAVA")"
+R114_B_JAR_WIN="$(winp "$R114_B/.corral/corral-ui-all.jar")"
+check "114 both win: --profile both --ui exits 0 and writes corral-ui.bat alongside corral-daemon.bat and the task" bash -c \
+  "[ '$rc_r114_b' -eq 0 ] && [ -f '$R114_B/bin/corral-ui.bat' ] && [ -f '$R114_B/bin/corral-daemon.bat' ] && grep -qF -- '/create /tn CorralDaemon' '$R114/win.schtasks'"
+check "114 both win: launcher starts the ABSOLUTE detected JDK with -jar on the ABSOLUTE installed jar and forwards %*" \
+  grep -qF "start \"\" \"$R114_B_JAVA_WIN\" -jar \"$R114_B_JAR_WIN\" %*" "$R114_B/bin/corral-ui.bat"
+check "114 both win: launcher runs no PATH java, no daemon jar and no CORRAL_ADB" bash -c \
+  "! grep -qE '^[[:space:]]*(java|javaw)(\\.exe)?[[:space:]]|%JAVA_HOME%|find_java|CORRAL_ADB|corral-daemon-all\\.jar' '$R114_B/bin/corral-ui.bat'"
+check "114 both win: summary names the Windows console launcher and drops the false no-launcher claim" bash -c \
+  "grep -qF '~/bin/corral-ui.bat' '$R114/both.log' && ! grep -q 'no corral-ui shim' '$R114/both.log' && ! grep -qF 'the bundle ships no corral-ui.bat' '$R114/both.log'"
+check "114 both win: no Start Menu or desktop entry is created" bash -c \
+  "[ ! -e '$R114_B/AppData/Roaming/Microsoft/Windows/Start Menu' ] && [ ! -e '$R114_B/.local/share/applications/corral-ui.desktop' ]"
+R114_B_STAT=$(stat_bat "$R114_B/bin/corral-ui.bat")
+sleep 1
+r114_install "$R114_STUB" "$R114_B" "$R114/both-re.log" "$FAKE_JAVA" --profile both --ui; rc_r114_br=$?
+dump_on_fail "$rc_r114_br" "$R114/both-re.log"
+check "114 freeze: unchanged re-install exits 0 and does NOT rewrite corral-ui.bat (same inode + mtime)" bash -c \
+  "[ '$rc_r114_br' -eq 0 ] && [ \"\$(stat -c '%i %Y' '$R114_B/bin/corral-ui.bat')\" = '$R114_B_STAT' ]"
+check "114 freeze: the re-install reports corral-ui.bat as Unchanged, never Installed/Refreshed" bash -c \
+  "grep -qF 'Unchanged: corral-ui.bat' '$R114/both-re.log' && ! grep -qE '^(Installed|Refreshed): corral-ui\\.bat' '$R114/both-re.log'"
+check "114 freeze: row-31 reporting for corral.bat/adb-wrapper.bat is unchanged and corral-ui.bat is not in the BAT_* lists" bash -c \
+  "grep -q '^Unchanged: corral.bat, adb-wrapper.bat (' '$R114/both-re.log' && grep -q '^Unchanged Windows shims: corral.bat, adb-wrapper.bat (' '$R114/both-re.log' && ! grep -q 'corral.bat, adb-wrapper.bat, corral-ui.bat' '$R114/both-re.log'"
+check "114 freeze: no temp file is left beside the unchanged launcher" bash -c \
+  "! ls '$R114_B/bin' | grep -q 'corral-ui\\.bat\\.tmp'"
+R114_JAVA2="$R114/java2/java"; mkdir -p "$R114/java2"
+cp "$FAKE_JAVA" "$R114_JAVA2"; chmod +x "$R114_JAVA2"
+R114_B_STAT2=$(stat_bat "$R114_B/bin/corral-ui.bat")
+sleep 1
+r114_install "$R114_STUB" "$R114_B" "$R114/both-changed.log" "$R114_JAVA2" --profile both --ui; rc_r114_bc=$?
+dump_on_fail "$rc_r114_bc" "$R114/both-changed.log"
+R114_JAVA2_WIN="$(winp "$R114_JAVA2")"
+R114_B_JAR_WIN="$(winp "$R114_B/.corral/corral-ui-all.jar")"
+check "114 changed: a different --java rewrites corral-ui.bat with the new absolute JDK and reports Refreshed" bash -c \
+  "[ '$rc_r114_bc' -eq 0 ] && grep -qF 'start \"\" \"$R114_JAVA2_WIN\" -jar \"$R114_B_JAR_WIN\" %*' '$R114_B/bin/corral-ui.bat' && ! grep -qF '$R114_B_JAVA_WIN' '$R114_B/bin/corral-ui.bat' && grep -qF 'Refreshed: corral-ui.bat' '$R114/both-changed.log' && ! grep -qE '^(Installed|Unchanged): corral-ui\\.bat' '$R114/both-changed.log'"
+check "114 changed: the rewrite landed (mtime moved) and left no temp file" bash -c \
+  "[ \"\$(stat -c '%i %Y' '$R114_B/bin/corral-ui.bat')\" != '$R114_B_STAT2' ] && ! ls '$R114_B/bin' | grep -q 'corral-ui\\.bat\\.tmp'"
+check "114 changed: row-31 twins that did not change are still reported Unchanged" \
+  grep -q '^Unchanged: corral.bat, adb-wrapper.bat (' "$R114/both-changed.log"
+
+# --- profile matrix: agent, --no-ui and a missing UI jar install no launcher ---------------------
+R114_NOUI="$R114/home-both-noui"; profile_home "$R114_NOUI"
+r114_install "$R114_STUB" "$R114_NOUI" "$R114/both-noui.log" "$FAKE_JAVA" --profile both --no-ui; rc_r114_noui=$?
+dump_on_fail "$rc_r114_noui" "$R114/both-noui.log"
+check "114 no-ui: both --no-ui exits 0, creates no corral-ui.bat or console jar, and says no console" bash -c \
+  "[ '$rc_r114_noui' -eq 0 ] && [ ! -e '$R114_NOUI/bin/corral-ui.bat' ] && [ ! -e '$R114_NOUI/.corral/corral-ui-all.jar' ] && grep -q 'no corral-ui console' '$R114/both-noui.log'"
+R114_MIS="$R114/home-mon-noui"; profile_home "$R114_MIS"
+env HOME="$R114_MIS" PATH="$R114_STUB:$STUB:$PATH" CORRAL_UI_JAR="$R114/no-such-ui.jar" \
+  bash "$SRC/install.sh" --java "$FAKE_JAVA" --jar "$JAR" --home "$R114_MIS" --profile monitor \
+  </dev/null >"$R114/mon-noui.log" 2>&1; rc_r114_mis=$?
+check "114 missing jar: monitor with no corral-ui-all.jar exits non-zero and writes no launcher" bash -c \
+  "[ '$rc_r114_mis' -ne 0 ] && [ ! -e '$R114_MIS/bin/corral-ui.bat' ] && [ ! -e '$R114_MIS/.corral/corral-ui-all.jar' ] && grep -q 'installs the console only' '$R114/mon-noui.log'"
+R114_AG="$R114/home-agent"; profile_home "$R114_AG"
+r114_install "$R114_STUB" "$R114_AG" "$R114/agent.log" "$FAKE_JAVA" --profile agent --url "$R114_URL"; rc_r114_ag=$?
+dump_on_fail "$rc_r114_ag" "$R114/agent.log"
+check "114 agent: --profile agent Windows exits 0 and installs no console jar or corral-ui.bat" bash -c \
+  "[ '$rc_r114_ag' -eq 0 ] && [ -f '$R114_AG/bin/corral.bat' ] && [ ! -e '$R114_AG/bin/corral-ui.bat' ] && [ ! -e '$R114_AG/.corral/corral-ui-all.jar' ] && [ ! -e '$R114_AG/.local/share/applications/corral-ui.desktop' ]"
+
+# --- unspellable paths: cmd.exe cannot spell %NAME%; no launcher, no temp, honest failure ------
+R114_BADJ="$R114/badj%NAME%"; mkdir -p "$R114_BADJ"
+cp "$FAKE_JAVA" "$R114_BADJ/java"; chmod +x "$R114_BADJ/java"
+R114_BAD="$R114/home-badjava"; profile_home "$R114_BAD"
+r114_install "$R114_STUB" "$R114_BAD" "$R114/badjava.log" "$R114_BADJ/java" --profile monitor --ui; rc_r114_bj=$?
+check "114 unspellable JDK: monitor exits non-zero, writes no launcher or temp, and names the reason" bash -c \
+  "[ '$rc_r114_bj' -ne 0 ] && [ ! -e '$R114_BAD/bin/corral-ui.bat' ] && ! ls '$R114_BAD/bin' 2>/dev/null | grep -q 'corral-ui\\.bat\\.tmp' && grep -q 'corral-ui.bat was NOT written' '$R114/badjava.log' && grep -q 'cmd.exe cannot spell' '$R114/badjava.log' && ! grep -q '==> Installed the corral monitor' '$R114/badjava.log'"
+R114_BADH="$R114/home-bad%NAME%"; profile_home "$R114_BADH"
+r114_install "$R114_STUB" "$R114_BADH" "$R114/badhome.log" "$FAKE_JAVA" --profile monitor --ui; rc_r114_bh=$?
+check "114 unspellable jar path: monitor exits non-zero, writes no launcher or temp, and names the reason" bash -c \
+  "[ '$rc_r114_bh' -ne 0 ] && [ ! -e '$R114_BADH/bin/corral-ui.bat' ] && ! ls '$R114_BADH/bin' 2>/dev/null | grep -q 'corral-ui\\.bat\\.tmp' && grep -q 'corral-ui.bat was NOT written' '$R114/badhome.log' && grep -q 'cmd.exe cannot spell' '$R114/badhome.log'"
+R114_BADB="$R114/home-badboth"; profile_home "$R114_BADB"
+r114_install "$R114_STUB" "$R114_BADB" "$R114/badboth.log" "$R114_BADJ/java" --profile both --ui; rc_r114_bb=$?
+check "114 unspellable (both): exits non-zero, launcher unwritten, summary reports the incomplete launcher" bash -c \
+  "[ '$rc_r114_bb' -ne 0 ] && [ ! -e '$R114_BADB/bin/corral-ui.bat' ] && grep -q 'corral-ui.bat' '$R114/badboth.log' && grep -q 'Install INCOMPLETE' '$R114/badboth.log' && ! grep -qF 'the Windows console launcher is ~/bin/corral-ui.bat' '$R114/badboth.log'"
+
+# --- monitor uninstall: marker-guarded removal; user-edited/foreign/agent preservation ----------
+R114_UN="$R114/home-mon-uninstall"; profile_home "$R114_UN"
+r114_install "$R114_STUB" "$R114_UN" "$R114/mon-un-inst.log" "$FAKE_JAVA" --profile monitor --ui; rc_r114_ui=$?
+check "114 monitor uninstall: setup install wrote ~/bin/corral-ui.bat" test -f "$R114_UN/bin/corral-ui.bat"
+: > "$R114/win.schtasks"; : > "$R114/win.schtasks.systemctl"
+r114_uninstall "$R114_STUB" "$R114_UN" "$R114/mon-un.log" --profile monitor; rc_r114_mu=$?
+dump_on_fail "$rc_r114_mu" "$R114/mon-un.log"
+check "114 monitor uninstall win: exits 0, removes our corral-ui.bat and the console jar" bash -c \
+  "[ '$rc_r114_mu' -eq 0 ] && [ ! -e '$R114_UN/bin/corral-ui.bat' ] && [ ! -e '$R114_UN/.corral/corral-ui-all.jar' ]"
+check "114 monitor uninstall win: Removed: names ~/bin/corral-ui.bat" bash -c \
+  "grep '^Removed:' '$R114/mon-un.log' | grep -qF '~/bin/corral-ui.bat'"
+check "114 monitor uninstall win: makes no service call" bash -c \
+  "[ ! -s '$R114/win.schtasks' ] && [ ! -s '$R114/win.schtasks.systemctl' ]"
+
+R114_EDIT="$R114/home-mon-edit"; profile_home "$R114_EDIT"
+r114_install "$R114_STUB" "$R114_EDIT" "$R114/mon-edit-inst.log" "$FAKE_JAVA" --profile monitor --ui
+printf '@echo off\r\necho my own launcher\r\n' > "$R114_EDIT/bin/corral-ui.bat"
+R114_EDIT_SHA=$(sha256sum "$R114_EDIT/bin/corral-ui.bat" | cut -d' ' -f1)
+r114_uninstall "$R114_STUB" "$R114_EDIT" "$R114/mon-edit-un.log" --profile monitor; rc_r114_me=$?
+check "114 monitor uninstall: a hand-edited corral-ui.bat without the marker survives byte-for-byte and is named Left alone" bash -c \
+  "[ '$rc_r114_me' -eq 0 ] && [ -f '$R114_EDIT/bin/corral-ui.bat' ] && [ \"\$(sha256sum '$R114_EDIT/bin/corral-ui.bat' | cut -d' ' -f1)\" = '$R114_EDIT_SHA' ] && grep -q 'Left alone' '$R114/mon-edit-un.log' && grep -qF '$R114_EDIT/bin/corral-ui.bat' '$R114/mon-edit-un.log' && ! grep '^Removed:' '$R114/mon-edit-un.log' | grep -qF '~/bin/corral-ui.bat'"
+
+R114_FOR="$R114/home-mon-foreign"; profile_home "$R114_FOR"
+mkdir -p "$R114_FOR/.corral" "$R114_FOR/bin"
+printf 'FOREIGN-UI-JAR\n' > "$R114_FOR/.corral/corral-ui-all.jar"
+printf '@echo off\r\necho foreign launcher\r\n' > "$R114_FOR/bin/corral-ui.bat"
+R114_FOR_SHA=$(sha256sum "$R114_FOR/bin/corral-ui.bat" | cut -d' ' -f1)
+r114_uninstall "$R114_STUB" "$R114_FOR" "$R114/mon-for-un.log" --profile monitor; rc_r114_mf=$?
+check "114 monitor uninstall: a foreign corral-ui.bat without our marker survives byte-for-byte" bash -c \
+  "[ '$rc_r114_mf' -eq 0 ] && [ -f '$R114_FOR/bin/corral-ui.bat' ] && [ \"\$(sha256sum '$R114_FOR/bin/corral-ui.bat' | cut -d' ' -f1)\" = '$R114_FOR_SHA' ]"
+
+R114_AGU="$R114/home-agent-untouched"; profile_home "$R114_AGU"
+mkdir -p "$R114_AGU/bin"
+printf '@echo off\r\nrem corral ui launcher\r\n' > "$R114_AGU/bin/corral-ui.bat"
+R114_AGU_SHA=$(sha256sum "$R114_AGU/bin/corral-ui.bat" | cut -d' ' -f1)
+r114_uninstall "$R114_STUB" "$R114_AGU" "$R114/agent-un.log" --profile agent; rc_r114_au=$?
+check "114 agent uninstall: never touches a corral-ui.bat even when it carries our marker" bash -c \
+  "[ '$rc_r114_au' -eq 0 ] && [ -f '$R114_AGU/bin/corral-ui.bat' ] && [ \"\$(sha256sum '$R114_AGU/bin/corral-ui.bat' | cut -d' ' -f1)\" = '$R114_AGU_SHA' ]"
+
+# --- full uninstall: Windows removes our launcher, keeps an edited one; POSIX never touches a .bat
+R114_FU="$R114/home-full-uninstall"; profile_home "$R114_FU"
+r114_install "$R114_STUB" "$R114_FU" "$R114/full-inst.log" "$FAKE_JAVA" --profile both --ui
+check "114 full uninstall: setup install wrote ~/bin/corral-ui.bat" test -f "$R114_FU/bin/corral-ui.bat"
+: > "$R114/win.schtasks"; : > "$R114/win.schtasks.systemctl"
+r114_uninstall "$R114_STUB" "$R114_FU" "$R114/full-un.log"; rc_r114_fu=$?
+dump_on_fail "$rc_r114_fu" "$R114/full-un.log"
+check "114 full uninstall win: removes our marker-guarded corral-ui.bat and names it in Removed:" bash -c \
+  "[ '$rc_r114_fu' -eq 0 ] && [ ! -e '$R114_FU/bin/corral-ui.bat' ] && grep '^Removed:' '$R114/full-un.log' | grep -qF '~/bin/corral-ui.bat'"
+
+R114_FUE="$R114/home-full-edit"; profile_home "$R114_FUE"
+r114_install "$R114_STUB" "$R114_FUE" "$R114/full-edit-inst.log" "$FAKE_JAVA" --profile both --ui
+printf '@echo off\r\necho edited launcher\r\n' > "$R114_FUE/bin/corral-ui.bat"
+R114_FUE_SHA=$(sha256sum "$R114_FUE/bin/corral-ui.bat" | cut -d' ' -f1)
+r114_uninstall "$R114_STUB" "$R114_FUE" "$R114/full-edit-un.log"; rc_r114_fue=$?
+check "114 full uninstall win: a hand-edited corral-ui.bat without the marker survives and is named Left alone" bash -c \
+  "[ '$rc_r114_fue' -eq 0 ] && [ -f '$R114_FUE/bin/corral-ui.bat' ] && [ \"\$(sha256sum '$R114_FUE/bin/corral-ui.bat' | cut -d' ' -f1)\" = '$R114_FUE_SHA' ] && grep -q 'Left alone' '$R114/full-edit-un.log' && grep -qF '$R114_FUE/bin/corral-ui.bat' '$R114/full-edit-un.log'"
+
+R114_POS="$R114/home-posix-bat"; profile_home "$R114_POS"
+env HOME="$R114_POS" PATH="$STUB:$PATH" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
+  --adb "$R114_POS/Android/Sdk/platform-tools/adb" --jar "$JAR" --no-ui --home "$R114_POS" \
+  </dev/null >"$R114/posix-bat-inst.log" 2>&1; rc_r114_pi=$?
+dump_on_fail "$rc_r114_pi" "$R114/posix-bat-inst.log"
+printf 'rem corral ui launcher\r\n@echo off\r\n' > "$R114_POS/bin/corral-ui.bat"
+R114_POS_SHA=$(sha256sum "$R114_POS/bin/corral-ui.bat" | cut -d' ' -f1)
+env HOME="$R114_POS" PATH="$STUB:$PATH" bash "$SRC/install.sh" \
+  --home "$R114_POS" --uninstall </dev/null >"$R114/posix-bat-un.log" 2>&1; rc_r114_pu=$?
+check "114 POSIX full uninstall: never touches a planted corral-ui.bat (no Windows file on POSIX)" bash -c \
+  "[ '$rc_r114_pu' -eq 0 ] && [ -f '$R114_POS/bin/corral-ui.bat' ] && [ \"\$(sha256sum '$R114_POS/bin/corral-ui.bat' | cut -d' ' -f1)\" = '$R114_POS_SHA' ]"
+check "114 POSIX monitor: still prints the ~/bin/corral-ui handoff and creates no Windows launcher" bash -c \
+  "grep -qF '$R110_MONH/bin/corral-ui --monitor-token-stdin' '$R110/monitor.log' && [ ! -e '$R110_MONH/bin/corral-ui.bat' ]"
+
 # ===== review 43 §3: the README's cutover links must resolve where the README is =====
 # README.md is shipped verbatim in the bundle, so its [CUTOVER.md](CUTOVER.md#updates) link has to
 # resolve in the extracted bundle AND in a checkout — with that exact case (the bundle used to ship
@@ -3408,7 +5383,7 @@ check "80 docs: the README says when the SDK shim heals and that reinstall is th
 check "F1 docs: the README's install section prints the one-line PATH export" bash -c \
   "grep -qF 'export PATH=\"\$HOME/bin:\$PATH\"' '$DOCDIR/README.md'"
 check "F1 docs: the README still says the wrapper has to precede the SDK on PATH" bash -c \
-  "grep -qF 'ahead of the Android SDK on `PATH`' '$DOCDIR/README.md'"
+  "grep -qF 'ahead of the Android SDK on \`PATH\`' '$DOCDIR/README.md'"
 # A8 F4: a refusal a README reader can avoid — an adb outside the SDK stops the install before any
 # write, and the no-adb path points at the demo pool rather than leaving an empty daemon.
 check "F4 docs: the README says an adb outside the SDK is refused before anything is written" bash -c \
@@ -3457,6 +5432,10 @@ check "docs: the installer's closing hint points at the adoption guide, not a ch
 check "docs: SECURITY.md ships beside the guide the link is in" test -f "$DOCDIR/SECURITY.md"
 check "docs: the guide's SECURITY.md link resolves" bash -c \
   "grep -q '](SECURITY.md)' '$DOCDIR/CUTOVER.md'"
+check "row59 docs: SECURITY says the monitor token does not gate adb traffic off the devices" bash -c \
+  "grep -qF 'The monitor token does not keep a machine with network' '$DOCDIR/SECURITY.md' && grep -qF 'reach to the adb server off the devices' '$DOCDIR/SECURITY.md' && grep -qF 'adb traffic is not token-gated' '$DOCDIR/SECURITY.md'"
+check "row59 docs: CUTOVER tells lab branches to set CORRAL_UPDATE_CHECK=off until rebased" bash -c \
+  "grep -qF 'Lab/test machines built from a lab branch' '$DOCDIR/CUTOVER.md' && grep -qF 'CORRAL_UPDATE_CHECK=off' '$DOCDIR/CUTOVER.md' && grep -qF 'offers a downgrade' '$DOCDIR/CUTOVER.md'"
 doc_anchors=$(grep -E '^#+ ' "$DOCDIR/CUTOVER.md" | tr 'A-Z' 'a-z' \
   | sed -E 's/^#+ //; s/[^a-z0-9]+/-/g; s/^-+//; s/-+$//')
 doc_frags=$(grep -oE '\]\(CUTOVER\.md#[a-z0-9-]+\)' "$DOCDIR/README.md" | sed -E 's/^\]\(CUTOVER\.md#//; s/\)$//')
@@ -3464,6 +5443,63 @@ check "docs: the README links to at least one cutover section" test -n "$doc_fra
 for frag in $doc_frags; do
   check "docs: README's CUTOVER.md#$frag names a real section" grep -qxF "$frag" <<<"$doc_anchors"
 done
+# Row 114: the shipped docs describe the Windows console launcher and its scope truthfully.
+check "114 docs: README names the Windows console launcher and the direct javaw monitor handoff" bash -c \
+  "grep -qF '~/bin/corral-ui.bat' '$DOCDIR/README.md' && grep -qF '\"<javaw-path>\" -jar \"<ui-jar>\" --monitor-token-stdin' '$DOCDIR/README.md' && ! grep -qF 'corral-ui.bat --monitor-token-stdin' '$DOCDIR/README.md'"
+check "114 docs: CUTOVER names the Windows console launcher, Start Menu deferral, marker-guarded uninstall and direct javaw handoff" bash -c \
+  "grep -qF '~/bin/corral-ui.bat' '$DOCDIR/CUTOVER.md' && grep -qF '\"<javaw-path>\" -jar \"<ui-jar>\" --monitor-token-stdin' '$DOCDIR/CUTOVER.md' && ! grep -qF 'corral-ui.bat --monitor-token-stdin' '$DOCDIR/CUTOVER.md' && grep -qF 'Start Menu' '$DOCDIR/CUTOVER.md' && grep -qF 'marker-guarded' '$DOCDIR/CUTOVER.md'"
+check "114 docs: SECURITY states the Windows launcher carries no token or URL and the direct javaw handoff" bash -c \
+  "grep -qF '~/bin/corral-ui.bat' '$DOCDIR/SECURITY.md' && grep -qF '\"<javaw-path>\" -jar \"<ui-jar>\" --monitor-token-stdin' '$DOCDIR/SECURITY.md' && ! grep -qF 'corral-ui.bat --monitor-token-stdin' '$DOCDIR/SECURITY.md' && grep -qF 'carries no token and no URL' '$DOCDIR/SECURITY.md'"
+check "114 docs: no shipped doc or installer still claims Windows has no corral-ui launcher" bash -c \
+  "! grep -qF 'no corral-ui shim or app-grid launcher on Windows' '$DOCDIR/README.md' '$DOCDIR/CUTOVER.md' '$DOCDIR/SECURITY.md' '$SRC/install.sh' && ! grep -qF 'the bundle ships no corral-ui.bat' '$DOCDIR/CUTOVER.md' '$DOCDIR/README.md' '$DOCDIR/SECURITY.md' '$SRC/install.sh'"
+# Review 61: tokens off the installer command line as the documented channel, no 404 per-OS
+# download link, the monitor .desktop tokenless note, and the agent never-mints wording.
+check "61 docs: README preset example leads with --answers-file and marks the value flags ps-visible" bash -c \
+  "grep -qF '# preferred: a 0600 answers file keeps tokens off install.sh' '$DOCDIR/README.md' && grep -qF 'visible in ps / /proc/<pid>/cmdline' '$DOCDIR/README.md' && grep -qF 'weaker channel' '$DOCDIR/SECURITY.md' && grep -qF '/proc/<pid>/cmdline' '$DOCDIR/SECURITY.md' && grep -qF 'shell history' '$DOCDIR/SECURITY.md' && grep -qF 'the documented channel' '$DOCDIR/SECURITY.md' && grep -qF 'internal helper' '$DOCDIR/SECURITY.md' && grep -qF 'internal helper-tool' '$DOCDIR/README.md'"
+check "61 docs: README's download block uses a version placeholder, not the 404 v0.1.9 per-OS asset" bash -c \
+  "grep -qF 'releases/download/v<version>/corral-<version>-linux.zip' '$DOCDIR/README.md' && ! grep -qF 'v0.1.9/corral-0.1.9-linux.zip' '$DOCDIR/README.md' && ! grep -qF 'corral-0.1.9-linux.zip' '$DOCDIR/README.md' && grep -qF 'release version number you are installing' '$DOCDIR/README.md'"
+check "61 docs: README and CUTOVER note a monitor install ships no app-grid launcher (launch from a terminal)" bash -c \
+  "grep -qF 'a \`monitor\` install ships no app-grid launcher' '$DOCDIR/README.md' && grep -qF 'A \`monitor\` box gets no app-grid launcher' '$DOCDIR/CUTOVER.md' && grep -qF 'there is no token prompt' '$DOCDIR/README.md' && grep -qF 'the console never prompts for a token' '$DOCDIR/CUTOVER.md'"
+check "61 docs: README and CUTOVER say an agent never mints a token and the monitor token is optional" bash -c \
+  "grep -qF 'never mints a token' '$DOCDIR/README.md' && grep -qF 'never mints a token' '$DOCDIR/CUTOVER.md' && grep -qF 'a monitor token is optional at' '$DOCDIR/README.md' && grep -qF 'a monitor token is' '$DOCDIR/CUTOVER.md'"
+# Network reachability and firewall responsibility (v0.2.0): README and SECURITY point at the
+# CUTOVER section, which pins the CORRAL_BIND forms, scoped firewall examples and troubleshooting.
+check "docs: README links the Reaching the daemon from other machines CUTOVER section" \
+  grep -qF '](CUTOVER.md#reaching-the-daemon-from-other-machines)' "$DOCDIR/README.md"
+check "docs: CUTOVER has the Reaching the daemon from other machines section" \
+  grep -qxF '## Reaching the daemon from other machines' "$DOCDIR/CUTOVER.md"
+check "docs: CUTOVER gives CORRAL_BIND forms, owner-managed daemon.env and never-via-API" bash -c \
+  "grep -qF 'owner-managed' '$DOCDIR/CUTOVER.md' && grep -qF 'PUT /api/config' '$DOCDIR/CUTOVER.md' && grep -qF 'dual connector' '$DOCDIR/CUTOVER.md' && grep -qF 'all-interfaces listener' '$DOCDIR/CUTOVER.md' && grep -qF 'specific interface address' '$DOCDIR/CUTOVER.md' && grep -qF 'local processes' '$DOCDIR/CUTOVER.md'"
+check "docs: CUTOVER says Corral never opens firewall holes and Windows drops without a rule" bash -c \
+  "grep -qF 'Corral never opens firewall holes' '$DOCDIR/CUTOVER.md' && grep -qF 'operator' '$DOCDIR/CUTOVER.md' && grep -qF 'Windows silently drops the connection' '$DOCDIR/CUTOVER.md'"
+check "docs: CUTOVER gives the scoped Windows firewall example" \
+  grep -qF "New-NetFirewallRule -DisplayName 'Corral from my laptop' -Direction Inbound -Protocol TCP -LocalPort 8798 -RemoteAddress <client-ip> -Action Allow" "$DOCDIR/CUTOVER.md"
+check "docs: CUTOVER gives the Linux firewall state note, Fedora/RHEL zone case and scoped ufw/firewalld examples" bash -c \
+  "grep -qF 'Ubuntu ships ufw inactive by default, while Fedora and the RHEL' '$DOCDIR/CUTOVER.md' && grep -qF 'family ship firewalld active' '$DOCDIR/CUTOVER.md' && grep -qF 'FedoraWorkstation' '$DOCDIR/CUTOVER.md' && grep -qF '1025-65535/tcp' '$DOCDIR/CUTOVER.md' && grep -qF 'firewall-cmd --get-zone-of-interface=<iface>' '$DOCDIR/CUTOVER.md' && grep -qF 'firewall-cmd --zone=<zone> --list-ports' '$DOCDIR/CUTOVER.md' && grep -qF 'ufw status' '$DOCDIR/CUTOVER.md' && grep -qF 'firewall-cmd --state' '$DOCDIR/CUTOVER.md' && grep -qF 'ufw allow proto tcp from <client-ip> to any port 8798' '$DOCDIR/CUTOVER.md' && grep -qF 'firewall-cmd --reload' '$DOCDIR/CUTOVER.md' && grep -qF 'nftables' '$DOCDIR/CUTOVER.md' && grep -qF 'cloud security groups' '$DOCDIR/CUTOVER.md'"
+check "docs: CUTOVER gives the zone-aware firewalld rich-rule example and broad-range scoping steps" bash -c \
+  "grep -qF \"firewall-cmd --zone=<zone> --permanent --add-rich-rule='rule family=ipv4 source address=<client-ip> port port=8798 protocol=tcp accept'\" '$DOCDIR/CUTOVER.md' && grep -qF 'remove that broad port or range from the zone' '$DOCDIR/CUTOVER.md' && grep -qF 'default is \`FedoraWorkstation\`' '$DOCDIR/CUTOVER.md' && grep -qF -- '--change-interface=<iface>' '$DOCDIR/CUTOVER.md'"
+check "docs: CUTOVER/SECURITY document profile-state warnings, default-allow, info-not-ok, zone-open/catch-all and Internet" bash -c \
+  "grep -qF 'firewall off: the daemon is reachable from any source' '$DOCDIR/CUTOVER.md' && grep -qF 'default inbound allow: the daemon is reachable from any source' '$DOCDIR/CUTOVER.md' && grep -qF 'block all inbound: remote clients time out' '$DOCDIR/CUTOVER.md' && grep -qF '(not in effect while' '$DOCDIR/CUTOVER.md' && grep -qF 'accepts all traffic from any source' '$DOCDIR/CUTOVER.md' && grep -qF 'catch-all reject/drop' '$DOCDIR/CUTOVER.md' && grep -qF 'Internet' '$DOCDIR/CUTOVER.md' && grep -qF 'FirewallEnabled' '$DOCDIR/CUTOVER.md' && grep -qF 'default inbound allow: the daemon is reachable from any source' '$DOCDIR/SECURITY.md' && grep -qF 'accepts all traffic from any source' '$DOCDIR/SECURITY.md' && grep -qF 'catch-all reject/drop' '$DOCDIR/SECURITY.md' && grep -qF 'not in effect while' '$DOCDIR/SECURITY.md' && grep -qF 'FirewallEnabled' '$DOCDIR/SECURITY.md' && grep -qF 'Internet' '$DOCDIR/SECURITY.md'"
+check "docs: CUTOVER/SECURITY document block-rule state semantics, ordered default-action fix, catch-all elements and bind-profile attribution" bash -c \
+  "grep -qF 'Block rules follow the same state logic' '$DOCDIR/CUTOVER.md' && grep -qF 'Set-NetFirewallProfile -Profile <profile> -DefaultInboundAction Block' '$DOCDIR/CUTOVER.md' && grep -qF 'remove or disable the block rule only once' '$DOCDIR/CUTOVER.md' && grep -qF 'scoped allow rule' '$DOCDIR/CUTOVER.md' && grep -qF 'RemoteAddress' '$DOCDIR/CUTOVER.md' && grep -qF 'Get-NetConnectionProfile' '$DOCDIR/CUTOVER.md' && grep -qF 'failed mapping' '$DOCDIR/CUTOVER.md' && grep -qF 'type=...' '$DOCDIR/CUTOVER.md' && grep -qF 'limit value=...' '$DOCDIR/CUTOVER.md' && grep -qF 'family=' '$DOCDIR/CUTOVER.md' && grep -qF 'Block rules follow the state logic too' '$DOCDIR/SECURITY.md' && grep -qF 'Set-NetFirewallProfile -Profile <profile> -DefaultInboundAction Block' '$DOCDIR/SECURITY.md' && grep -qF 'remove or disable the' '$DOCDIR/SECURITY.md' && grep -qF 'scoped allow rule' '$DOCDIR/SECURITY.md' && grep -qF 'RemoteAddress' '$DOCDIR/SECURITY.md' && grep -qF 'Get-NetConnectionProfile' '$DOCDIR/SECURITY.md' && grep -qF 'failed mapping' '$DOCDIR/SECURITY.md' && grep -qF 'type=...' '$DOCDIR/SECURITY.md' && grep -qF 'family=' '$DOCDIR/SECURITY.md'"
+check "docs: the old keep-a-block fix wording is gone from CUTOVER and SECURITY" bash -c \
+  "! grep -qi 'keep a block' '$DOCDIR/CUTOVER.md' '$DOCDIR/SECURITY.md' && ! grep -qi 'keeping a block' '$DOCDIR/CUTOVER.md' '$DOCDIR/SECURITY.md'"
+check "docs: SECURITY names Fedora/RHEL firewalld and --zone scoping" bash -c \
+  "grep -qF 'Fedora and the RHEL family ship firewalld active' '$DOCDIR/SECURITY.md' && grep -qF 'FedoraWorkstation' '$DOCDIR/SECURITY.md' && grep -qF '1025-65535/tcp' '$DOCDIR/SECURITY.md' && grep -qF 'rule with \`--zone=<zone>\`' '$DOCDIR/SECURITY.md'"
+check "docs: CUTOVER/README/SECURITY document Windows daemon.log, javaw, RDP disconnect and PT0S" bash -c \
+  "for f in '$DOCDIR/CUTOVER.md' '$DOCDIR/README.md' '$DOCDIR/SECURITY.md'; do grep -qF 'daemon.log' \"\$f\" && grep -qF 'javaw.exe' \"\$f\" && grep -qF 'RDP' \"\$f\" && grep -qF 'PT0S' \"\$f\" && grep -qF 'ExecutionTimeLimit' \"\$f\" || exit 1; done"
+check "docs: CUTOVER troubleshooting notes a 401 in token mode still proves the daemon is up" \
+  grep -qF 'answers `401` in token mode, which still proves the daemon is up' "$DOCDIR/CUTOVER.md"
+check "docs/install: stop instructions name javaw.exe (or java.exe) and note /end stops only cmd.exe" bash -c \
+  "grep -qF 'stop the javaw.exe' '$SRC/install.sh' && grep -qF '(or java.exe)' '$SRC/install.sh' && ! grep -qF 'stop the java.exe' '$SRC/install.sh' && ! grep -qF 'stop its java.exe' '$SRC/install.sh' && ! grep -qF 'the java.exe whose' '$SRC/install.sh' && grep -qF '\`javaw.exe\` (or \`java.exe\`) running the jar' '$DOCDIR/CUTOVER.md' && grep -qF '\`schtasks /end\` stops only the task' '$DOCDIR/CUTOVER.md'"
+check "docs: CUTOVER says the client targets the bound address and recommends local, Tailscale and LAN postures" bash -c \
+  "grep -qF 'must target the bound address' '$DOCDIR/CUTOVER.md' && grep -qF 'Local only (default)' '$DOCDIR/CUTOVER.md' && grep -qF 'One remote operator over Tailscale' '$DOCDIR/CUTOVER.md' && grep -qF 'LAN:' '$DOCDIR/CUTOVER.md' && grep -qF 'allow-any rule' '$DOCDIR/CUTOVER.md'"
+check "docs: CUTOVER gives the troubleshooting order and refused-vs-timeout meaning" bash -c \
+  "grep -qF 'corral doctor' '$DOCDIR/CUTOVER.md' && grep -qF 'check the firewall rule last' '$DOCDIR/CUTOVER.md' && grep -qF 'Connection refused' '$DOCDIR/CUTOVER.md' && grep -qF 'timeout' '$DOCDIR/CUTOVER.md'"
+check "docs: SECURITY links the reachability section and scopes firewall rules to the minimum client set" bash -c \
+  "grep -qF '](CUTOVER.md#reaching-the-daemon-from-other-machines)' '$DOCDIR/SECURITY.md' && grep -qF 'minimum client set' '$DOCDIR/SECURITY.md' && grep -qF 'least-exposure' '$DOCDIR/SECURITY.md' && grep -qF 'never opens a host firewall hole' '$DOCDIR/SECURITY.md'"
+check "docs: SECURITY's CUTOVER reachability link names a real section" \
+  grep -qxF 'reaching-the-daemon-from-other-machines' <<< "$doc_anchors"
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 exit "$fail"

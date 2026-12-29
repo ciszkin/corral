@@ -4,7 +4,9 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.PrintStream
 import java.net.ConnectException
+import java.net.ServerSocket
 import java.nio.file.Files
+import java.nio.file.Path
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -179,6 +181,36 @@ class CorralCliExecTest {
         assertEquals(EMPTY_POOL_HINT, emptyPoolHint(emptyList()))
     }
 
+    @Test fun parseAdbServerSocketUnderstandsTcpAndBracketedIpv6() {
+        assertEquals(AdbServerTarget("127.0.0.1", 15037), parseAdbServerSocket("tcp:127.0.0.1:15037"))
+        assertEquals(AdbServerTarget("::1", 15037), parseAdbServerSocket("tcp:[::1]:15037"))
+        assertEquals(AdbServerTarget("localhost", 5037), parseAdbServerSocket("localhost:5037"))
+        assertNull(parseAdbServerSocket(null))
+        assertNull(parseAdbServerSocket(""))
+        assertNull(parseAdbServerSocket("tcp:127.0.0.1"))
+        assertNull(parseAdbServerSocket("tcp:127.0.0.1:0"))
+    }
+
+    @Test fun adbServerVersionReadsTheRawHostVersionReply() {
+        ServerSocket(0).use { server ->
+            val responder = Thread {
+                server.accept().use { s ->
+                    val input = s.getInputStream()
+                    val length = input.readNBytes(4).decodeToString().toInt(16)
+                    input.readNBytes(length)
+                    val out = s.getOutputStream()
+                    out.write("OKAY".toByteArray())
+                    out.write("0004".toByteArray())
+                    out.write("0029".toByteArray())
+                    out.flush()
+                }
+            }
+            responder.start()
+            assertEquals(41, adbServerVersion(AdbServerTarget("127.0.0.1", server.localPort)))
+            responder.join(2_000)
+        }
+    }
+
     // --- the lease is handed back however the wrapped command ends ---
 
     @Test fun leaseReleasedWhenChildFailsToStart() {
@@ -336,6 +368,98 @@ class CorralCliExecTest {
         assertEquals(28_800_000, heartbeatMillis(MAX_LEASE_TTL_SECONDS))
     }
 
+    @Test fun aDeviceHostHoldsAShortRenewableTtl() {
+        // A remote CLI cannot free a SIGKILLed lease, so a device host's child hold is shortened to
+        // 5 minutes and beaten every minute. A local host install keeps the requested TTL.
+        assertEquals(REMOTE_HOLDING_TTL_SECONDS, holdingTtlSeconds(1800, deviceHost = true))
+        assertEquals(120, holdingTtlSeconds(120, deviceHost = true))
+        assertEquals(1800, holdingTtlSeconds(1800, deviceHost = false))
+        assertEquals(REMOTE_HOLDING_HEARTBEAT_MILLIS, holdingHeartbeatMillis(300, deviceHost = true))
+        assertEquals(60_000, holdingHeartbeatMillis(180, deviceHost = true))
+        assertEquals(600_000, holdingHeartbeatMillis(1800, deviceHost = false))
+    }
+
+    @Test fun theDeviceHostHoldClampIsAnnouncedOnceAndOnlyWhenItBites() {
+        // A requested 1800 s hold is cut to 300 s on a device host: say so, with the beat, instead
+        // of silently shortening what the operator asked for.
+        assertEquals(
+            "corral: device-host hold clamped to 300s; renewed every 60s while the command runs",
+            holdingTtlNotice(1800, holdingTtlSeconds(1800, deviceHost = true),
+                holdingHeartbeatMillis(300, deviceHost = true)))
+        // Nothing is cut: no line. The host-install path never clamps.
+        assertNull(holdingTtlNotice(300, holdingTtlSeconds(300, deviceHost = true),
+            holdingHeartbeatMillis(300, deviceHost = true)))
+        assertNull(holdingTtlNotice(120, holdingTtlSeconds(120, deviceHost = true),
+            holdingHeartbeatMillis(120, deviceHost = true)))
+        assertNull(holdingTtlNotice(1800, holdingTtlSeconds(1800, deviceHost = false),
+            holdingHeartbeatMillis(1800, deviceHost = false)))
+    }
+
+    @Test fun doctorAgreesWithTheGateOnADeviceHost() {
+        val record = "/home/agent/.config/corral/url"
+        // Loopback record, no socket: the gate refuses (fix A) and doctor must fail too.
+        val refused = doctorAdbVerdict(
+            decide("http://127.0.0.1:8798", null, clientMode = true, recordPath = record), null, record)
+        assertTrue(refused.fail, "loopback record with no socket must fail like the gate")
+        assertTrue(refused.line!!.startsWith("adb server: FAIL"), refused.line!!)
+        assertNull(refused.probe)
+
+        // Remote record, no socket: the gate DERIVES, so doctor must not fail — it probes the same
+        // derived socket (this was the review's "doctor stricter than gate" case).
+        val derived = doctorAdbVerdict(
+            decide("http://corral-lab:8798", null, clientMode = true), null, record)
+        assertFalse(derived.fail, "a remote record with no socket is derived by the gate")
+        assertEquals("tcp:corral-lab:5037", derived.probe)
+
+        // Wrong socket against a remote URL: the gate refuses, doctor fails with the same sentence.
+        val wrong = doctorAdbVerdict(
+            decide("http://corral-lab:8798", "tcp:other:5037", clientMode = true), "tcp:other:5037", record)
+        assertTrue(wrong.fail)
+        assertTrue("does not point at the daemon host" in wrong.line!!, wrong.line!!)
+
+        // Tunnel record with a non-tcp socket: the gate uses it verbatim, so doctor only warns.
+        val used = doctorAdbVerdict(
+            decide("http://127.0.0.1:8798", "localabstract:adb", clientMode = true), "localabstract:adb", record)
+        assertFalse(used.fail, "the gate passes this socket through, so doctor may not fail it")
+        assertNull(used.probe)
+        // Both unparseable-socket paths now print the same shared sentence.
+        assertEquals(unparseableSocketWarning("localabstract:adb"), used.line)
+        assertEquals(
+            unparseableSocketWarning("tcp:not-a-port"),
+            "adb server: warning - ADB_SERVER_SOCKET (tcp:not-a-port) is not a tcp:host:port socket; adb will try it verbatim")
+
+        // Review 56: an env URL equal to the loopback record carries the record's socket, so doctor
+        // probes the tunnel instead of printing nothing.
+        val envEqual = doctorAdbVerdict(
+            decide("http://127.0.0.1:18798", "tcp:127.0.0.1:15037", clientMode = true),
+            "tcp:127.0.0.1:15037", record)
+        assertFalse(envEqual.fail, "the equal env URL must use the record's socket like the record alone")
+        assertEquals("tcp:127.0.0.1:15037", envEqual.probe)
+        // ...while an env loopback URL differing from the record has no socket and FAILs. The gate's
+        // refusal names the override (review 57); doctor keeps its compact no-socket verdict.
+        val mismatchDecision = decide("http://127.0.0.1:18999", null, clientMode = true,
+            recordPath = record, recordUrl = "http://127.0.0.1:18798")
+        val mismatch = doctorAdbVerdict(mismatchDecision, null, record)
+        assertTrue(mismatch.fail, "a mismatched loopback env URL must fail like the record-only case")
+        assertTrue(mismatch.line!!.startsWith("adb server: FAIL"), mismatch.line!!)
+        assertEquals(deviceHostSocketMissingLine(record), mismatch.line)
+        assertTrue("CORRAL_URL (http://127.0.0.1:18999) differs from the record's " +
+            "(http://127.0.0.1:18798)" in (mismatchDecision as AdbServerDecision.Refuse).message)
+        assertNull(mismatch.probe)
+    }
+
+    @Test fun doctorDeviceHostMessagesDoNotPointAtADaemon() {
+        // (i) no local shim: say where adb actually goes, never "fix CORRAL_ADB"
+        val shim = deviceHostShimMissingLine("tcp:127.0.0.1:15037")
+        assertTrue("no local SDK platform-tools/adb" in shim, shim)
+        assertTrue("ADB_SERVER_SOCKET=tcp:127.0.0.1:15037" in shim, shim)
+        assertFalse("CORRAL_ADB" in shim, shim)
+        // (ii) no socket anywhere is a FAIL: the CLI and wrapper refuse in the same state
+        val socket = deviceHostSocketMissingLine("/home/agent/.config/corral/url")
+        assertTrue(socket.startsWith("adb server: FAIL"), socket)
+        assertTrue("/home/agent/.config/corral/url" in socket, socket)
+    }
+
     @Test fun stopReturnsPromptlyEvenWhenAnInterruptedBeatClearsTheFlag() {
         // Model the real renew: renewLease's own runCatching swallows InterruptedException, so the
         // interrupt flag is cleared and only the stopped state can end the loop. A stop that relies
@@ -480,7 +604,36 @@ class CorralCliExecTest {
         val win = daemonDownHint(windows = true)
         assertTrue("schtasks /query /tn CorralDaemon" in win, win)
         assertTrue("CorralDaemon" in win, win)
+        assertTrue("daemon.log" in win, "Windows hint must name the daemon log: $win")
         assertFalse("systemctl" in win, "Windows hint must not name systemd: $win")
+    }
+
+    @Test fun daemonDownHintWindowsDerivesTheLogPathFromTheDaemonHome() {
+        val home = Path.of(System.getProperty("java.io.tmpdir"), "corral-home-hint-test")
+        val hint = daemonDownHint(windows = true, home = home)
+        val expected = home.resolve(".corral").resolve("daemon.log").toString()
+        assertTrue(expected in hint, "custom --home install must name its own log path: $hint")
+        assertFalse("%USERPROFILE%" in hint, "the hint must not hardcode %USERPROFILE%: $hint")
+        val defaultHint = daemonDownHint(windows = true)
+        val defaultExpected = Path.of(System.getProperty("user.home"), ".corral", "daemon.log").toString()
+        assertTrue(defaultExpected in defaultHint, defaultHint)
+        assertFalse("%USERPROFILE%" in defaultHint, defaultHint)
+    }
+
+    @Test fun daemonDownHintOnADeviceHostPointsAtTheTunnel() {
+        // no daemon runs on a device host: naming systemd/schtasks is a dead end there. The daemon
+        // lives on the DAEMON host (CUTOVER.md's term), so the hint must not call this machine the
+        // daemon's home.
+        val hint = daemonDownHint(windows = false, deviceHost = true)
+        assertTrue("daemon host" in hint, hint)
+        assertTrue("not this device host" in hint, hint)
+        assertTrue("tunnel/transport" in hint, hint)
+        assertFalse("the daemon runs on the device host" in hint, hint)
+        assertFalse("systemctl" in hint, "a device-host hint must not name systemd: $hint")
+        assertFalse("schtasks" in hint, "a device-host hint must not name the Windows task: $hint")
+        // the device-host hint wins on either platform; host installs keep their platform hint
+        assertEquals(hint, daemonDownHint(windows = true, deviceHost = true))
+        assertEquals(daemonDownHint(windows = false), daemonDownHint(windows = false, deviceHost = false))
     }
 
     // --- A8 row 92: a just-restarted daemon refuses connections for ~2 s; the first call waits,

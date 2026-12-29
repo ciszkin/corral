@@ -46,7 +46,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.Role as SemanticsRole
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import dev.corral.UpdateInfo
 import dev.corral.UpdateState
 import dev.corral.ui.config.ConfigEffect
@@ -55,6 +57,8 @@ import dev.corral.ui.config.ConfigViewModel
 import dev.corral.ui.config.RulesSection
 import dev.corral.ui.config.SettingsSection
 import dev.corral.ui.components.CorralPill
+import dev.corral.ui.data.LinkSource
+import dev.corral.ui.data.clientLinkFailed
 import dev.corral.ui.icons.AppIcon
 import dev.corral.ui.icons.Icons
 import dev.corral.ui.pool.DevicesSection
@@ -76,6 +80,11 @@ import dev.corral.ui.resources.force_free_body
 import dev.corral.ui.resources.force_free_failed
 import dev.corral.ui.resources.force_free_nobody
 import dev.corral.ui.resources.force_free_title
+import dev.corral.ui.resources.link_source_arg
+import dev.corral.ui.resources.link_source_default
+import dev.corral.ui.resources.link_source_env
+import dev.corral.ui.resources.link_source_prefs
+import dev.corral.ui.resources.link_source_record
 import dev.corral.ui.resources.menu_quit
 import dev.corral.ui.resources.quit_body
 import dev.corral.ui.resources.quit_confirm
@@ -83,10 +92,19 @@ import dev.corral.ui.resources.quit_title
 import dev.corral.ui.resources.rail_devices
 import dev.corral.ui.resources.rail_doctor
 import dev.corral.ui.resources.rail_emulators
+import dev.corral.ui.resources.rail_needs_attention
 import dev.corral.ui.resources.rail_queue
 import dev.corral.ui.resources.rail_rules
 import dev.corral.ui.resources.rail_settings
 import dev.corral.ui.resources.retry
+import dev.corral.ui.resources.role_daemon_refused
+import dev.corral.ui.resources.role_monitor_banner
+import dev.corral.ui.resources.role_monitor_banner_enforced
+import dev.corral.ui.resources.role_pill_host
+import dev.corral.ui.resources.role_pill_monitor
+import dev.corral.ui.resources.role_source_daemon
+import dev.corral.ui.resources.role_source_default
+import dev.corral.ui.resources.role_source_env
 import dev.corral.ui.resources.status_connected
 import dev.corral.ui.resources.status_connecting
 import dev.corral.ui.resources.status_disconnected
@@ -130,14 +148,55 @@ internal val AppSections: List<AppSection> = AppSection.entries
 internal fun deniedBannerText(base: String, reason: String?): String =
     if (reason.isNullOrBlank()) base else "$base\n$reason"
 
+/** The bundle string naming the role source. */
+internal fun roleSourceRes(source: RoleSource): StringResource = when (source) {
+    RoleSource.DAEMON_CAPABILITY -> Res.string.role_source_daemon
+    RoleSource.ENV_OVERRIDE -> Res.string.role_source_env
+    RoleSource.DEFAULT_NO_CAPABILITY -> Res.string.role_source_default
+}
+
 /**
- * The status-bar caption: the connection line plus the daemon's version when it is known. A blank
- * version is omitted; an untagged build reports `0.0.0-dev` and is shown as-is, because a real
- * placeholder beats a hidden version — the daemon jar governs device behaviour, so a stale number
- * would be worse than none.
+ * The English mirror of [roleSourceRes] for the pure text helpers and their tests. The bundle strings
+ * in both languages are kept equal to these literals by ComposeResourcesTest.
  */
-internal fun statusBarText(status: String, url: String, version: String): String =
-    if (version.isBlank()) "$status — $url" else "$status — $url · v$version"
+internal fun roleSourceText(source: RoleSource): String = when (source) {
+    RoleSource.DAEMON_CAPABILITY -> "daemon capability"
+    RoleSource.ENV_OVERRIDE -> "CORRAL_UI_ROLE"
+    RoleSource.DEFAULT_NO_CAPABILITY -> "no daemon capability (fail-closed default)"
+}
+
+/**
+ * The persistent MONITOR banner: what the role hides, the honest limitation, and which input produced
+ * the role. The limitation is stated by the localized base; the source tail is appended here so both
+ * pieces are one banner, never two.
+ */
+internal fun monitorBannerText(base: String, source: String): String = "$base Role source: $source."
+
+/**
+ * The daemon's refusal text plus its reason on its own line. The status is substituted into the
+ * localized template's `%1$d` so a caller can pass the raw bundle string, and it is also stated when
+ * the caller passes an already-formatted base (the placeholder is simply absent then).
+ */
+internal fun daemonRefusedBannerText(base: String, status: Int, reason: String?): String =
+    deniedBannerText(base.replace("%1\$d", status.toString()), reason)
+
+/**
+ * The status-bar caption: the connection line, the resolved daemon URL with the source that won
+ * the precedence chain, and the daemon's version when it is known. A blank version is omitted; an
+ * untagged build reports `0.0.0-dev` and is shown as-is, because a real placeholder beats a hidden
+ * version — the daemon jar governs device behaviour, so a stale number would be worse than none.
+ */
+internal fun statusBarText(status: String, url: String, version: String, sourceLabel: String): String =
+    if (version.isBlank()) "$status — $url [$sourceLabel]" else "$status — $url [$sourceLabel] · v$version"
+
+/** The bundle string naming the winning link source. */
+internal fun sourceLabelRes(source: LinkSource): StringResource = when (source) {
+    LinkSource.ARG -> Res.string.link_source_arg
+    LinkSource.ENV -> Res.string.link_source_env
+    LinkSource.RECORD -> Res.string.link_source_record
+    LinkSource.PREFS -> Res.string.link_source_prefs
+    LinkSource.DEFAULT -> Res.string.link_source_default
+}
 
 /**
  * The latest version to show in the status-bar pill, or null when no pill belongs there. Only an
@@ -198,6 +257,7 @@ fun AppScreen(
     var emulatorError by remember { mutableStateOf<String?>(null) }
     var configSaveFailed by remember { mutableStateOf(false) }
     var confirmQuit by remember { mutableStateOf(false) }
+    var connectionOpen by remember { mutableStateOf(false) }
     val expandedSections = remember { mutableStateMapOf<AppSection, Boolean>() }
 
     LaunchedEffect(Unit) {
@@ -245,7 +305,8 @@ fun AppScreen(
             scope.launch { listState.animateScrollToItem(target.sectionIndex, target.offsetPx) }
         }
     }
-    val doctorFailed = poolState.doctor?.layers?.any { it.status == "fail" } == true
+    val doctorFailed = poolState.doctor?.layers?.any { it.status == "fail" } == true ||
+        clientLinkFailed(poolState.clientLink)
     val updatedAt = remember(state.lastUpdatedMs) {
         Instant.ofEpochMilli(state.lastUpdatedMs).atZone(ZoneId.systemDefault())
             .format(DateTimeFormatter.ofPattern("HH:mm"))
@@ -290,6 +351,7 @@ fun AppScreen(
                     demo = state.demo,
                     onTheme = { mode -> app.onIntent(AppIntent.SetTheme(mode)) },
                     onOpenUpdate = openUpdateBlock,
+                    onOpenConnection = { connectionOpen = true },
                 )
                 // The persistent DEMO banner: top of the content area, above every other banner, so
                 // no screen of a simulated pool can be read as a real one (I7).
@@ -300,6 +362,35 @@ fun AppScreen(
                         text = stringResource(Res.string.demo_banner),
                         container = colors.warningContainer,
                         content = colors.onWarningContainer,
+                    )
+                }
+                // Role identity sits directly below provenance and above every failure: it is true in
+                // every connection state and cannot be dismissed, because hiding a control is not a
+                // security boundary and the banner must say so where the controls would have been.
+                if (state.role == Role.MONITOR) {
+                    val colors = LocalExtendedColors.current
+                    val bannerRes = if (state.roleSource == RoleSource.DAEMON_CAPABILITY)
+                        Res.string.role_monitor_banner_enforced else Res.string.role_monitor_banner
+                    Banner(
+                        icon = Icons.AlertTriangle,
+                        text = monitorBannerText(
+                            stringResource(bannerRes),
+                            stringResource(roleSourceRes(state.roleSource)),
+                        ),
+                        container = colors.warningContainer,
+                        content = colors.onWarningContainer,
+                    )
+                }
+                val refusedStatus = state.refusedStatus
+                if (state.refused && refusedStatus != null) {
+                    val colors = LocalExtendedColors.current
+                    Banner(
+                        icon = Icons.XCircle,
+                        text = daemonRefusedBannerText(
+                            stringResource(Res.string.role_daemon_refused), refusedStatus, state.refusedReason,
+                        ),
+                        container = colors.errorContainer,
+                        content = colors.onErrorContainer,
                     )
                 }
                 if (poolState.denied) {
@@ -345,41 +436,51 @@ fun AppScreen(
                 val spacerPx = (viewportPx - lastSectionHeightPx).coerceAtLeast(0)
                 LazyColumn(
                     state = listState,
-                    modifier = Modifier.weight(1f).fillMaxWidth().alpha(if (stale) 0.6f else 1f),
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
                     contentPadding = PaddingValues(Dimens.space24),
                     verticalArrangement = Arrangement.spacedBy(Dimens.space24),
                 ) {
                     items(AppSections, key = { it.name }) { section ->
                         val expanded = expandedSections[section] ?: true
                         val toggle = { expandedSections[section] = !expanded }
-                        when (section) {
-                            AppSection.Devices -> DevicesSection(
-                                state = poolState,
-                                scrcpyFailure = scrcpyFailure,
-                                onIntent = pool::onIntent,
-                                onDismissScrcpy = { scrcpyFailure = null },
-                                expanded = expanded,
-                                onToggle = toggle,
-                            ) { serial ->
-                                scope.launch {
-                                    runCatching { scrcpy(serial) }.onFailure { e ->
-                                        pool.scrcpyFailed(serial, e.message.orEmpty())
+                        // The stale view dims the last known daemon state as shipped. Doctor carves
+                        // out the local client-link rows (freshly gathered, D4) by dimming only its
+                        // daemon-side block; every other section dims whole.
+                        Box(Modifier.alpha(if (stale && section != AppSection.Doctor) 0.6f else 1f)) {
+                            when (section) {
+                                AppSection.Devices -> DevicesSection(
+                                    state = poolState,
+                                    scrcpyFailure = scrcpyFailure,
+                                    onIntent = pool::onIntent,
+                                    onDismissScrcpy = { scrcpyFailure = null },
+                                    expanded = expanded,
+                                    onToggle = toggle,
+                                ) { serial ->
+                                    scope.launch {
+                                        runCatching { scrcpy(serial) }.onFailure { e ->
+                                            pool.scrcpyFailed(serial, e.message.orEmpty())
+                                        }
                                     }
                                 }
-                            }
-                            AppSection.Queue -> QueueSection(poolState, expanded, toggle)
-                            AppSection.Doctor -> DoctorSection(poolState, state.seq, pool::onIntent, expanded, toggle)
-                            AppSection.Emulators -> EmulatorsSection(poolState, pool::onIntent, expanded, toggle)
-                            AppSection.Rules -> RulesSection(configState, config::onIntent, expanded, toggle)
-                            AppSection.Settings -> Box(
-                                Modifier.onSizeChanged { lastSectionHeightPx = it.height },
-                            ) {
-                                // The update block is this section's last body block, which is what
-                                // lets the status-bar pill scroll to it (updatePillScroll). Keep the
-                                // update group last in SettingsSection.
-                                SettingsSection(
-                                    configState, state, config::onIntent, app::onIntent, expanded, toggle,
+                                AppSection.Queue -> QueueSection(poolState, expanded, toggle)
+                                AppSection.Doctor -> DoctorSection(
+                                    poolState, state.seq, pool::onIntent, expanded, toggle, stale,
                                 )
+                                AppSection.Emulators -> EmulatorsSection(
+                                    poolState, pool::onIntent, poolState.capabilities.canControlEmulators,
+                                    expanded, toggle,
+                                )
+                                AppSection.Rules -> RulesSection(configState, config::onIntent, expanded, toggle)
+                                AppSection.Settings -> Box(
+                                    Modifier.onSizeChanged { lastSectionHeightPx = it.height },
+                                ) {
+                                    // The update block is this section's last body block, which is what
+                                    // lets the status-bar pill scroll to it (updatePillScroll). Keep the
+                                    // update group last in SettingsSection.
+                                    SettingsSection(
+                                        configState, state, config::onIntent, app::onIntent, expanded, toggle,
+                                    )
+                                }
                             }
                         }
                     }
@@ -431,6 +532,13 @@ fun AppScreen(
                 onQuit()
             },
             onCancel = { confirmQuit = false },
+        )
+    }
+    if (connectionOpen) {
+        ConnectionDialog(
+            state = state,
+            onIntent = app::onIntent,
+            onDismiss = { connectionOpen = false },
         )
     }
 }
@@ -530,6 +638,7 @@ private fun RailItem(
     val colors = LocalExtendedColors.current
     val background = if (active) colors.primaryContainer else Color.Transparent
     val tint = if (active) colors.onPrimaryContainer else MaterialTheme.colors.onSurface
+    val attention = stringResource(Res.string.rail_needs_attention)
     Column(
         Modifier.fillMaxWidth()
             .padding(vertical = Dimens.space4)
@@ -538,7 +647,7 @@ private fun RailItem(
             .padding(Dimens.space8),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Box {
+        Box(Modifier.semantics { if (badge) contentDescription = attention }) {
             AppIcon(icon, contentDescription = null, tint = tint)
             if (badge) {
                 Box(
@@ -564,6 +673,7 @@ private fun StatusBar(
     demo: Boolean,
     onTheme: (ThemeMode) -> Unit,
     onOpenUpdate: () -> Unit,
+    onOpenConnection: () -> Unit,
 ) {
     val colors = LocalExtendedColors.current
     val status = when (val connection = state.connection) {
@@ -577,11 +687,23 @@ private fun StatusBar(
             .padding(horizontal = Dimens.space12, vertical = Dimens.space4),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(
-            statusBarText(status, state.url, state.daemonVersion),
-            style = MaterialTheme.typography.caption,
-            modifier = Modifier.weight(1f),
-        )
+        // The endpoint text is the entry point: the caption stays byte-identical, only its hit
+        // area changes (no new rail item, no startup modal).
+        Box(
+            Modifier.weight(1f)
+                .clip(RoundedCornerShape(Dimens.radiusSm))
+                .clickable(
+                    role = SemanticsRole.Button,
+                    onClickLabel = editEndpointLabel(state.url),
+                    onClick = onOpenConnection,
+                )
+                .padding(vertical = Dimens.space6),
+        ) {
+            Text(
+                statusBarText(status, state.url, state.daemonVersion, stringResource(sourceLabelRes(state.urlSource))),
+                style = MaterialTheme.typography.caption,
+            )
+        }
         // The status-bar half of the DEMO marking: visible on every section, at every scroll
         // position, including when the top banner has been scrolled past (I7).
         if (demo) {
@@ -593,6 +715,18 @@ private fun StatusBar(
                 modifier = Modifier.padding(end = Dimens.space8),
             )
         }
+        // The always-visible half of role identity: the banner scrolls away, this does not. Both
+        // roles share the neutral muted recipe — colour carries no role meaning, the words do.
+        CorralPill(
+            text = stringResource(
+                if (state.role == Role.HOST) Res.string.role_pill_host else Res.string.role_pill_monitor,
+                stringResource(roleSourceRes(state.roleSource)),
+            ),
+            container = colors.mutedContainer,
+            content = colors.onMutedContainer,
+            icon = if (state.role == Role.HOST) Icons.Server else Icons.Monitor,
+            modifier = Modifier.padding(end = Dimens.space8),
+        )
         UpdatePill(update, onOpenUpdate)
         Row(
             Modifier.clip(RoundedCornerShape(Dimens.radiusPill))
@@ -625,7 +759,7 @@ private fun UpdatePill(update: UpdateInfo?, onOpen: () -> Unit) {
     Box(
         Modifier.padding(end = Dimens.space8)
             .clip(RoundedCornerShape(Dimens.radiusPill))
-            .clickable(role = Role.Button, onClick = onOpen),
+            .clickable(role = SemanticsRole.Button, onClick = onOpen),
     ) {
         CorralPill(
             text = stringResource(Res.string.update_pill, version),

@@ -16,6 +16,14 @@ class LeaseManagerTest {
         devices = { listOf(Device("dev1", "device"), Device("dev2", "device")) },
         db = null, clock = { now })
 
+    /** A PID that was real and is now gone: the liveness signal a dead local holder leaves behind. */
+    private fun deadPid(): Long {
+        val java = ProcessHandle.current().info().command().orElse("java")
+        val p = ProcessBuilder(java, "-version").start()
+        p.waitFor()
+        return p.pid()
+    }
+
     @Test fun concurrentClaimsSingleWinner() = runBlocking(Dispatchers.Default) {
         val mgr = freshMgr()
         val start = CountDownLatch(1)
@@ -48,6 +56,53 @@ class LeaseManagerTest {
         mgr.free("dev1", "agentA", force = true)
         mgr.claim("dev1", "agentA2", pid = deadPid, ttl = 99999)
         assertEquals("dev1", mgr.claim("dev1", "agentB")?.serial)
+    }
+
+    // Review 54 §5: a remote claimant's PID is invisible to this daemon, so it must not be looked up
+    // as a liveness signal. The lease lives until its TTL; the same dead PID on THIS host still dies.
+    @Test fun remoteLeaseWithAnUnknownPidIsNotReclaimed() = runTest {
+        val mgr = LeaseManager({ listOf(Device("dev1", "device")) }, null, { now }, hostId = "daemon-host")
+        mgr.claim("dev1", "remote", pid = deadPid(), ttl = 100, hostId = "device-host")
+        assertTrue(runCatching { mgr.claim("dev1", "agentB") }.exceptionOrNull() is LeaseBusyException,
+            "a remote PID that does not exist here must not free the lease")
+        now += 101
+        assertEquals("dev1", mgr.claim("dev1", "agentB")?.serial, "the TTL still bounds a remote lease")
+    }
+
+    @Test fun localLeaseWithADeadPidIsStillReclaimed() = runTest {
+        val mgr = LeaseManager({ listOf(Device("dev1", "device")) }, null, { now }, hostId = "daemon-host")
+        mgr.claim("dev1", "local", pid = deadPid(), ttl = 99999, hostId = "daemon-host")
+        assertEquals("dev1", mgr.claim("dev1", "agentB")?.serial)
+    }
+
+    // Review 55 E: the short device-host TTL plus renewal. A foreign lease with no renewal expires
+    // within the short hold; a renewal before it lapses keeps the device, and the same TTL bounds it
+    // after the renewals stop (the SIGKILLed remote CLI's honest end).
+    @Test fun aShortRemoteHoldExpiresUnlessRenewed() = runTest {
+        val mgr = LeaseManager({ listOf(Device("dev1", "device")) }, null, { now }, hostId = "daemon-host")
+        mgr.claim("dev1", "remote", pid = 0, ttl = 300, hostId = "device-host")
+        now += 200
+        mgr.renew("dev1", "remote", ttl = 300)
+        now += 200   // 400 s after the claim, 200 s after the renewal: still held
+        assertTrue(runCatching { mgr.claim("dev1", "agentB") }.exceptionOrNull() is LeaseBusyException)
+        now += 101   // 501 s after the claim, 301 s after the last renewal: expired
+        assertEquals("dev1", mgr.claim("dev1", "agentB")?.serial)
+    }
+
+    @Test fun remoteTicketWithAnUnknownPidSurvivesSweep() = runTest {
+        val mgr = LeaseManager({ listOf(Device("dev2", "device")) }, null, { now }, hostId = "daemon-host")
+        mgr.enqueue(Selector(serial = "dev2"), "remote", deadPid(), ttl = 100, waitSeconds = 100,
+            hostId = "device-host")
+        mgr.sweep()
+        assertEquals(1, mgr.queueSnapshot().size)
+    }
+
+    @Test fun localTicketWithADeadPidIsDroppedBySweep() = runTest {
+        val mgr = LeaseManager({ listOf(Device("dev2", "device")) }, null, { now }, hostId = "daemon-host")
+        mgr.enqueue(Selector(serial = "dev2"), "local", deadPid(), ttl = 100, waitSeconds = 100,
+            hostId = "daemon-host")
+        mgr.sweep()
+        assertTrue(mgr.queueSnapshot().isEmpty())
     }
 
     @Test fun freeRefusesForeigner() = runTest {

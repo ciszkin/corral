@@ -33,6 +33,7 @@ class Screenshotter(
     private val devices: () -> List<Device>,
     private val adbPath: String?,
     private val now: () -> Long = { System.currentTimeMillis() },
+    private val argvFor: (List<String>) -> List<String> = { commandArgv(it) },
 ) : ScreenshotSource {
     private val state = Mutex()
     private val inFlight = ConcurrentHashMap<String, CompletableDeferred<ByteArray>>()
@@ -65,7 +66,7 @@ class Screenshotter(
     }
 
     private suspend fun execScreencap(serial: String): ByteArray = withContext(Dispatchers.IO) {
-        val p = ProcessBuilder(adbPath ?: "adb", "-s", serial, "exec-out", "screencap", "-p").start()
+        val p = ProcessBuilder(argvFor(listOf(adbPath ?: "adb", "-s", serial, "exec-out", "screencap", "-p"))).start()
         val out = suspendCancellableCoroutine { cont ->
             cont.invokeOnCancellation { p.destroy() }
             cont.resumeWith(Result.success(p.inputStream.readBytes()))

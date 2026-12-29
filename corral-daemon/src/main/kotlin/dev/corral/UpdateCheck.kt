@@ -115,10 +115,27 @@ private fun comparePre(a: String, b: String): Int {
     return 0
 }
 
+/**
+ * A `git describe` dev build: `0.1.9-5-g8f3c002` — the release it was built on, the commit count,
+ * and the abbreviated hash. Its pre-release suffix sorts BELOW that release in SemVer, so a naive
+ * comparison offers a "downgrade" from a dev build to the tag it was built from.
+ */
+private val GIT_DESCRIBE_DEV = Regex("""^\d+\.\d+\.\d+-\d+-g[0-9a-f]+$""", RegexOption.IGNORE_CASE)
+
+/** True when [current] is a dev build of the same release [latest] names. */
+private fun isSameTagDevBuild(current: String, latest: String): Boolean {
+    val rawCurrent = current.trim().removePrefix("v").removePrefix("V").substringBefore('+')
+    if (!GIT_DESCRIBE_DEV.matches(rawCurrent)) return false
+    val currentCore = rawCurrent.substringBefore('-')
+    val latestCore = latest.trim().removePrefix("v").removePrefix("V").substringBefore('+').substringBefore('-')
+    return currentCore == latestCore
+}
+
 /** True when [latest] is a strictly newer SemVer than [current]; null when either side is not comparable. */
 internal fun updateVerdict(current: String, latest: String): Boolean? {
     val c = parseSemver(current) ?: return null
     val l = parseSemver(latest) ?: return null
+    if (isSameTagDevBuild(current, latest)) return false
     return compareSemver(l, c) > 0
 }
 

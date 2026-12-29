@@ -1,0 +1,55 @@
+Using adb: /c/Users/ciszk/AppData/Local/Android/Sdk/platform-tools/adb.exe
+==> Installing to /c/Users/ciszk
+mv: cannot move '/c/Users/ciszk/.corral/corral-daemon-all.jar.new.63304' to '/c/Users/ciszk/.corral/corral-daemon-all.jar': Device or resource busy
+ERROR: cannot rename /c/Users/ciszk/.corral/corral-daemon-all.jar.new.63304 over /c/Users/ciszk/.corral/corral-daemon-all.jar; corral-daemon-all.jar was NOT replaced (the file still there is the old one).
+       A running JVM on Windows keeps its jar open. The daemon is still running the OLD jar
+       and still serving the previous version; the jar was NOT replaced. This run CONTINUES:
+       the Windows shims, the gradle gate and the Scheduled Task are still refreshed. Stop the
+       daemon and re-run to finish:
+       schtasks /end /tn CorralDaemon, then stop the java.exe whose command line runs
+       corral-daemon-all.jar (Task Manager, or Stop-Process on its PID).
+Unchanged: corral.bat, adb-wrapper.bat (/c/Users/ciszk/bin) — already byte-identical to the bundle, so NOT rewritten (a call in flight keeps the file it started)
+Refreshed the corral agent skill (~/.agents/skills/corral/SKILL.md; Claude Code reads ~/.claude/skills/corral/)
+Installed: corral-ui jar (/c/Users/ciszk/.corral/corral-ui-all.jar) — no corral-ui shim or app-grid launcher on Windows
+Installed gradle gate (~/.gradle/init.d/corral-gate.gradle.kts); edit ~/.config/corral/gradle-tasks to change gated tasks
+Installed gate rules (~/.config/corral/rules); edit to customize read-only commands and flags
+Access file: ~/.config/corral/access (0600, rule + monitor tokens; mint/rotate with 'corral access token')
+
+==> Installed to /c/Users/ciszk (platform: Windows, uname: MINGW64_NT-10.0-26100)
+Unchanged Windows shims: corral.bat, adb-wrapper.bat (/c/Users/ciszk/bin) — byte-identical to the bundle, NOT rewritten, so a call already running keeps its file
+Installed gradle gate (~/.gradle/init.d/corral-gate.gradle.kts -> /c/Users/ciszk/bin/corral.bat)
+Daemon:
+  Scheduled Task CorralDaemon refreshed but NOT running and NOT auto-starting (the onlogon
+  trigger needs elevation). It was not started because the running daemon holds the OLD jar
+  and the port; stop that daemon and re-run (see the summary below).
+  Run this from an elevated prompt to auto-start at logon:
+  schtasks /create /tn CorralDaemon /tr "C:\Users\ciszk\bin\corral-daemon.bat" /sc onlogon /rl LIMITED /f
+NOT done on Windows:
+  - no POSIX corral/adb shim (an extensionless 'adb' on the Windows PATH would shadow the real adb.exe)
+  - no systemd unit and no systemctl call (a per-user Scheduled Task runs the daemon instead)
+  - no corral-ui shim and no app-grid launcher (the bundle ships no corral-ui.bat)
+    start the console instead: "C:/Users/ciszk/AppData/Local/Temp/temurin17/jdk-17.0.21.1+2/bin/java.exe" -jar "/c/Users/ciszk/.corral/corral-ui-all.jar"
+
+Start the daemon in the foreground (CORRAL_ADB is what lets it see devices — pick your shell):
+  cmd.exe     set "CORRAL_ADB=C:\Users\ciszk\AppData\Local\Android\Sdk\platform-tools\adb.exe" && "C:\Users\ciszk\AppData\Local\Temp\temurin17\jdk-17.0.21.1+2\bin\java.exe" -Xms24m -Xmx64m -XX:+UseSerialGC -XX:MaxMetaspaceSize=64m -XX:ReservedCodeCacheSize=64m -XX:TieredStopAtLevel=1 -jar "C:\Users\ciszk\.corral\corral-daemon-all.jar"
+  PowerShell  $env:CORRAL_ADB='C:\Users\ciszk\AppData\Local\Android\Sdk\platform-tools\adb.exe'; & 'C:\Users\ciszk\AppData\Local\Temp\temurin17\jdk-17.0.21.1+2\bin\java.exe' -Xms24m -Xmx64m -XX:+UseSerialGC -XX:MaxMetaspaceSize=64m -XX:ReservedCodeCacheSize=64m -XX:TieredStopAtLevel=1 -jar 'C:\Users\ciszk\.corral\corral-daemon-all.jar'
+
+Smoke-test from cmd.exe/PowerShell — add %USERPROFILE%\bin to your PATH first (the PATH and
+  CORRAL_REAL_ADB exports this install wrote went to .bashrc/.zshrc only; cmd.exe/PowerShell never read them).
+  The daemon's configured port is 8798:
+  curl -s http://127.0.0.1:8798/api/devices
+  corral devices
+
+SDK adb shim is NOT installed on Windows — adb is NOT lease-gated by this install.
+
+==> Install INCOMPLETE — corral-daemon-all.jar was NOT refreshed
+Refreshed by this run: the Windows shims above (/c/Users/ciszk/bin), the gradle init.d gate
+  and the CorralDaemon Scheduled Task (definition refreshed; NOT started — the running daemon holds the port).
+NOT refreshed:
+  /c/Users/ciszk/.corral/corral-daemon-all.jar — the running daemon holds it open, so this file is
+  still the OLD jar and the daemon is still serving the previous version.
+Everything else is current. To finish:
+  - from an elevated prompt: schtasks /end /tn CorralDaemon, then stop the java.exe whose
+    command line runs corral-daemon-all.jar
+  then re-run install.sh.
+This run exits non-zero so a caller cannot read it as a completed upgrade.

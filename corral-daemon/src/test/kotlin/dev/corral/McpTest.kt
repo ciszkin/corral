@@ -34,7 +34,6 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
-import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
@@ -65,9 +64,7 @@ class McpTest {
 
     private fun fakeScreenshotter(devices: List<Device>): Screenshotter {
         val dir = createTempDirectory("mcp-shot")
-        val fakeAdb = dir.resolve("fake-adb")
-        Files.writeString(fakeAdb, "#!/usr/bin/env bash\nprintf 'fake-screen'\n")
-        fakeAdb.toFile().setExecutable(true)
+        val fakeAdb = TestBinaries.screenAdb(dir)
         return Screenshotter({ devices }, fakeAdb.toString())
     }
 
@@ -84,17 +81,7 @@ class McpTest {
     }
 
     private fun fakeEmulator(dir: Path, avds: String = "Pixel6AVD\nSmallAVD\n"): Path =
-        dir.resolve("emulator").also {
-            Files.writeString(it, """
-                #!/usr/bin/env bash
-                case "${'$'}1" in
-                  -list-avds) printf '$avds' ;;
-                  -avd) exec sleep 2 ;;
-                  *) exit 0 ;;
-                esac
-            """.trimIndent())
-            it.toFile().setExecutable(true)
-        }
+        TestBinaries.emulator(dir, listAvds = avds, avd = TestBinaries.AvdBehavior.STAY_ALIVE)
 
     private class RecordingLauncher : EmulatorLauncher {
         val stopped = mutableListOf<String>()
@@ -112,10 +99,7 @@ class McpTest {
     ): Pair<Server, LeaseManager> {
         val dir = createTempDirectory("mcp-emu")
         val emu = if (binary) fakeEmulator(dir) else null
-        val adb = dir.resolve("fake-adb").also {
-            Files.writeString(it, "#!/usr/bin/env bash\nexit 0\n")
-            it.toFile().setExecutable(true)
-        }
+        val adb = TestBinaries.noop(dir)
         val devs = { devices }
         val leases = LeaseManager(devs, null)
         val emulators = Emulators(adb.toString(), { emu?.toString() }, launcher)
@@ -271,7 +255,8 @@ class McpTest {
     @Test
     fun startReturnsStartedAndTeachesBootGate() = runBlocking {
         val sessions = ConcurrentHashMap<String, ServerSession>()
-        val (s, _) = emulatorServer(sessions, devices = emptyList())
+        val launcher = DefaultLauncher()
+        val (s, _) = emulatorServer(sessions, devices = emptyList(), launcher = launcher)
         val client = harness(sessions, s, "emu-harness")
         val home = createTempDirectory("home")
         val previous = System.getProperty("user.home")
@@ -280,6 +265,7 @@ class McpTest {
             client.tool("start_emulator", obj("avd" to "Pixel6AVD"))
         } finally {
             System.setProperty("user.home", previous)
+            launcher.destroyAll()
         }
 
         assertFalse(res.isError == true)

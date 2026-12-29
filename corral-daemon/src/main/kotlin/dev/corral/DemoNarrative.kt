@@ -68,7 +68,7 @@ internal class DemoConsole(private val out: PrintStream, val plain: Boolean = fa
 
     fun beat(atSeconds: Double, title: String) {
         beatNo++
-        val head = "-- beat $beatNo · t=${oneDecimal(atSeconds)}s · $title"
+        val head = "-- beat $beatNo - t=${oneDecimal(atSeconds)}s - $title"
         out.println(if (plain) head else "$BOLD$CYAN$head$RESET")
     }
 
@@ -175,7 +175,7 @@ internal class DemoNarrative(
         pool.forEach { console.verbatim(demoDeviceLine(it)) }
         val ready = pool.count { it.usable() }
         val booting = pool.count { it.transport == "emulator" && !it.booted }
-        console.line("${plural(pool.size, "device")}: $ready ready, $booting booting — " +
+        console.line("${plural(pool.size, "device")}: $ready ready, $booting booting - " +
             "a booting emulator is listed but cannot be claimed")
     }
 
@@ -185,7 +185,7 @@ internal class DemoNarrative(
         leases++
         claimedAt = now()
         val lease = decode<Lease>(response.body)
-        console.line("${lease.owner} holds ${lease.serial} — ttl " +
+        console.line("${lease.owner} holds ${lease.serial} - ttl " +
             "${(lease.expiresAt - wall()).coerceAtLeast(0)}s of ${script.ttlSeconds}s left; " +
             "corral status names the holder")
         note(beat)
@@ -227,7 +227,7 @@ internal class DemoNarrative(
         val servedIn = awaitServed(id, script.agentB, script.queueSeconds * 1000)
         handoffs++
         leases++
-        console.line("served to ${script.agentB} in $servedIn ms — the queued ticket's own poll, not a re-claim")
+        console.line("served to ${script.agentB} in $servedIn ms - the queued ticket's own poll, not a re-claim")
         note(beat)
     }
 
@@ -247,17 +247,17 @@ internal class DemoNarrative(
         if (response.code != 202) fail("queueing for an emulator", response, expected = 202)
         val id = decode<TicketResponse>(response.body).ticket
         val position = queueEntries().firstOrNull()?.position ?: 1
-        console.line("${script.agentC} queued --type emulator — position $position")
+        console.line("${script.agentC} queued --type emulator - position $position")
         val started = client.exchange("POST", "/api/emulators/${script.avd}/start", "{}")
         if (started.code != 202 && started.code != 200) fail("avd start ${script.avd}", started)
-        console.line("avd start ${script.avd}: accepted — the console would show it booting")
+        console.line("avd start ${script.avd}: accepted - the console would show it booting")
 
         val waitingSince = now()
         var flippedAt: Long? = null
         while (true) {
             if (flippedAt == null && poolHasBootedEmulator()) {
                 flippedAt = now()
-                console.line("boot flip after ${oneDecimal((flippedAt - waitingSince) / 1000.0)}s — " +
+                console.line("boot flip after ${oneDecimal((flippedAt - waitingSince) / 1000.0)}s - " +
                     "the emulator is claimable now")
             }
             val polled = pollTicket(id, script.agentC)
@@ -281,10 +281,10 @@ internal class DemoNarrative(
             listOf(
                 plural(leases, "lease"), plural(denials, "denial"),
                 plural(handoffs, "queue handoff"), "0 real devices touched",
-            ).joinToString(" · "),
+            ).joinToString(" | "),
             listOf(
                 "this was a simulation: no phones, no adb, no SDK, no gates, no network",
-                "for real: README.md — install the daemon, then `corral doctor`",
+                "for real: README.md - install the daemon, then `corral doctor`",
                 "point an agent at this pool while it runs: " +
                     "claude mcp add --transport http corral-demo $url/mcp",
                 "the script is done and the daemon stops here; `--no-script` leaves a pool to poke at, " +

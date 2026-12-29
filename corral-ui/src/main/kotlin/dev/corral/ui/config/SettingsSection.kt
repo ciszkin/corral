@@ -13,10 +13,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.Button
 import androidx.compose.material.ButtonDefaults
+import androidx.compose.material.IconButton
 import androidx.compose.material.MaterialTheme
 import androidx.compose.material.OutlinedTextField
+import androidx.compose.material.Switch
 import androidx.compose.material.Text
 import androidx.compose.material.TextButton
 import androidx.compose.runtime.Composable
@@ -28,7 +31,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import dev.corral.UpdateInfo
 import dev.corral.UpdateReason
@@ -36,16 +42,27 @@ import dev.corral.UpdateState
 import dev.corral.ui.UiVersionSource
 import dev.corral.ui.app.AppIntent
 import dev.corral.ui.app.AppState
+import dev.corral.ui.app.Role
+import dev.corral.ui.app.ConnectionApplyToggle
+import dev.corral.ui.app.ConnectionEnvBanner
+import dev.corral.ui.app.ConnectionErrorLine
+import dev.corral.ui.app.ConnectionPreviewBlock
+import dev.corral.ui.app.ConnectionProbeRows
 import dev.corral.ui.components.CorralPill
 import dev.corral.ui.components.SectionHeader
 import dev.corral.ui.data.ConfigResponse
 import dev.corral.ui.data.ConfigSetting
 import dev.corral.ui.data.Prefs
+import dev.corral.ui.data.connectionLinesPreview
 import dev.corral.ui.icons.AppIcon
 import dev.corral.ui.icons.Icons
 import dev.corral.ui.resources.Res
 import dev.corral.ui.resources.config_loading
+import dev.corral.ui.resources.connection_socket
+import dev.corral.ui.resources.connection_socket_desc
+import dev.corral.ui.resources.connection_test
 import dev.corral.ui.resources.demo_update_disabled
+import dev.corral.ui.resources.field_browse
 import dev.corral.ui.resources.rail_settings
 import dev.corral.ui.resources.rules_discard
 import dev.corral.ui.resources.rules_dirty
@@ -58,12 +75,16 @@ import dev.corral.ui.resources.settings_default
 import dev.corral.ui.resources.settings_default_empty
 import dev.corral.ui.resources.settings_emulator_desc
 import dev.corral.ui.resources.settings_gradle_tasks_desc
+import dev.corral.ui.resources.settings_launcher_auto
 import dev.corral.ui.resources.settings_launcher_desc
+import dev.corral.ui.resources.settings_launcher_direct
+import dev.corral.ui.resources.settings_launcher_systemd
 import dev.corral.ui.resources.settings_load_error
 import dev.corral.ui.resources.settings_observers_desc
 import dev.corral.ui.resources.settings_owner_desc
 import dev.corral.ui.resources.settings_paths
 import dev.corral.ui.resources.settings_port_desc
+import dev.corral.ui.resources.settings_readonly_monitor
 import dev.corral.ui.resources.settings_reset_defaults
 import dev.corral.ui.resources.settings_restart_hint
 import dev.corral.ui.resources.settings_saved
@@ -71,12 +92,14 @@ import dev.corral.ui.resources.settings_screenshots_desc
 import dev.corral.ui.resources.settings_screenshots_open
 import dev.corral.ui.resources.settings_screenshots_strict
 import dev.corral.ui.resources.settings_scrcpy_desc
+import dev.corral.ui.resources.settings_switch_off
+import dev.corral.ui.resources.settings_switch_on
 import dev.corral.ui.resources.settings_theme
 import dev.corral.ui.resources.settings_theme_desc
+import dev.corral.ui.resources.settings_update_check_desc
 import dev.corral.ui.resources.settings_url
 import dev.corral.ui.resources.settings_url_desc
 import dev.corral.ui.resources.settings_version
-import dev.corral.ui.resources.settings_version_mismatch
 import dev.corral.ui.resources.settings_version_unknown
 import dev.corral.ui.resources.theme_dark
 import dev.corral.ui.resources.theme_light
@@ -115,15 +138,21 @@ internal fun versionText(version: String, unknown: String): String = version.ifB
 
 /**
  * Null when there is nothing to explain; otherwise a short sentence naming both versions. A console
- * left running across a CLI apply is old while the jar on disk is new.
+ * left running across a CLI apply is old while the jar on disk is new. A MONITOR cannot fix a daemon
+ * on another machine by restarting its own console, so its sentence says where the update lands
+ * instead of prescribing a local restart.
  */
-internal fun versionMismatchHint(consoleVersion: String, daemonVersion: String): String? {
+internal fun versionMismatchHint(consoleVersion: String, daemonVersion: String, role: Role): String? {
     val console = consoleVersion.trim()
     val daemon = daemonVersion.trim()
     if (console.isBlank() || daemon.isBlank()) return null
     if (console == DEV_VERSION || daemon == DEV_VERSION) return null
     if (console == daemon) return null
-    return "console v$console differs from daemon v$daemon — restart the console to load the installed version"
+    return when (role) {
+        Role.HOST -> "console v$console differs from daemon v$daemon — restart the console to load the installed version"
+        Role.MONITOR -> "console v$console differs from daemon v$daemon — the daemon runs on another machine; " +
+            "its update is applied there, not by restarting this console"
+    }
 }
 
 /** The update-source row's value: the daemon's repo, or a placeholder for a daemon that predates it. */
@@ -136,6 +165,16 @@ internal fun updateRepoText(loaded: ConfigResponse, unknown: String): String =
  * refuse. A real daemon keeps both controls, disabled while an action runs.
  */
 internal fun updateControlsAvailable(demo: Boolean): Boolean = !demo
+
+/**
+ * Whether the update check is on for a stored `CORRAL_UPDATE_CHECK` [value]. The daemon's flag is
+ * on by default and only an explicit `off` disables it — `UpdateCheck` reads `!= "off"` — so unset,
+ * blank and any value its config layer rejects all read as ON here, exactly what the daemon runs.
+ */
+internal fun updateCheckEnabled(value: String): Boolean = value.trim().lowercase() != "off"
+
+/** What a flipped switch stores: the config API accepts only the literal `on` or `off`. */
+internal fun updateCheckValue(enabled: Boolean): String = if (enabled) "on" else "off"
 
 /**
  * The update row's pill tone. [POSITIVE] is an up-to-date console (green); [PATCH], [MINOR] and
@@ -200,25 +239,41 @@ fun SettingsSection(
 ) {
     var url by remember(app.url) { mutableStateOf(app.url) }
     var owner by remember(app.prefs.owner) { mutableStateOf(app.prefs.owner) }
+    var socket by remember(app.adbSocket) { mutableStateOf(app.adbSocket) }
     var scrcpy by remember(app.prefs.scrcpyPath) { mutableStateOf(app.prefs.scrcpyPath) }
-    val clientDirty = url != app.url || owner != app.prefs.owner || scrcpy != app.prefs.scrcpyPath
+    val clientDirty = url != app.url || owner != app.prefs.owner || socket != app.adbSocket ||
+        scrcpy != app.prefs.scrcpyPath || app.applyToGates
     val dirty = clientDirty || state.dirty
+    // One validation state for every editable draft: client fields plus loaded daemon settings.
+    val inputs = remember(url, owner, socket, scrcpy, state.settings, state.loaded) {
+        ConsoleInputState(buildMap {
+            put(ConsoleInputRules.CLIENT_URL, url)
+            put(ConsoleInputRules.CLIENT_OWNER, owner)
+            put(ConsoleInputRules.CLIENT_SOCKET, socket)
+            put(ConsoleInputRules.SCRCPY, scrcpy)
+            state.loaded?.settings?.forEach { put(it.key, state.settings[it.key] ?: it.value) }
+            state.settings.forEach { (key, value) -> put(key, value) }
+        })
+    }
 
     Column(Modifier.fillMaxWidth()) {
         SectionHeader(Icons.Settings, stringResource(Res.string.rail_settings), expanded, onToggle)
         if (expanded) {
             BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val canSaveConfig = state.capabilities.canSaveConfig
                 val stacked = maxWidth < Dimens.layoutBreakpoint
                 if (stacked) {
                     Column(verticalArrangement = Arrangement.spacedBy(Dimens.space16)) {
-                        ClientGroup(url, owner, scrcpy, app, onAppIntent, { url = it }, { owner = it }, { scrcpy = it })
-                        DaemonGroup(state, app.daemonVersion, onConfigIntent)
+                        ClientGroup(url, owner, socket, scrcpy, app, canSaveConfig, inputs, onAppIntent,
+                            { url = it }, { owner = it }, { socket = it }, { scrcpy = it })
+                        DaemonGroup(state, app.daemonVersion, canSaveConfig, inputs, onConfigIntent)
                     }
                 } else {
                     Row(horizontalArrangement = Arrangement.spacedBy(Dimens.space16)) {
-                        ClientGroup(url, owner, scrcpy, app, onAppIntent, { url = it }, { owner = it }, { scrcpy = it },
+                        ClientGroup(url, owner, socket, scrcpy, app, canSaveConfig, inputs, onAppIntent,
+                            { url = it }, { owner = it }, { socket = it }, { scrcpy = it },
                             Modifier.weight(1f))
-                        DaemonGroup(state, app.daemonVersion, onConfigIntent, Modifier.weight(1f))
+                        DaemonGroup(state, app.daemonVersion, canSaveConfig, inputs, onConfigIntent, Modifier.weight(1f))
                     }
                 }
             }
@@ -226,29 +281,40 @@ fun SettingsSection(
             UpdateGroup(state, app.demo, onConfigIntent)
             Spacer(Modifier.size(Dimens.space12))
         }
-        SettingsFooter(
-            dirty = dirty,
-            saving = state.saving,
-            onDiscard = {
-                url = app.url
-                owner = app.prefs.owner
-                scrcpy = app.prefs.scrcpyPath
-                onConfigIntent(ConfigIntent.Discard)
-            },
-            onReset = {
-                val defaults = Prefs()
-                url = defaults.url
-                owner = defaults.owner
-                scrcpy = defaults.scrcpyPath
-                onAppIntent(AppIntent.SetTheme(ThemeMode.SYSTEM))
-                onConfigIntent(ConfigIntent.ResetToDefaults)
-            },
-            onSave = {
-                if (url != app.url || owner != app.prefs.owner) onAppIntent(AppIntent.Connect(url, owner))
-                if (scrcpy != app.prefs.scrcpyPath) onAppIntent(AppIntent.SetScrcpy(scrcpy))
-                onConfigIntent(ConfigIntent.Save)
-            },
-        )
+        // The footer is the only daemon-mutating surface here; a MONITOR loses it entirely, and
+        // the ViewModel refuses the same intents if one is invoked anyway.
+        if (state.capabilities.canSaveConfig) {
+            SettingsFooter(
+                dirty = dirty,
+                saving = state.saving,
+                fieldsValid = inputs.valid,
+                onDiscard = {
+                    url = app.url
+                    owner = app.prefs.owner
+                    socket = app.adbSocket
+                    scrcpy = app.prefs.scrcpyPath
+                    onAppIntent(AppIntent.SetApplyToGates(false))
+                    onConfigIntent(ConfigIntent.Discard)
+                },
+                onReset = {
+                    val defaults = Prefs()
+                    url = defaults.url
+                    owner = defaults.owner
+                    socket = defaults.adbSocket
+                    scrcpy = defaults.scrcpyPath
+                    onAppIntent(AppIntent.SetTheme(ThemeMode.SYSTEM))
+                    onAppIntent(AppIntent.SetApplyToGates(false))
+                    onConfigIntent(ConfigIntent.ResetToDefaults)
+                },
+                onSave = {
+                    if (url != app.url || owner != app.prefs.owner || socket != app.adbSocket || app.applyToGates) {
+                        onAppIntent(AppIntent.Connect(url, owner, socket, app.applyToGates))
+                    }
+                    if (scrcpy != app.prefs.scrcpyPath) onAppIntent(AppIntent.SetScrcpy(scrcpy))
+                    onConfigIntent(ConfigIntent.Save)
+                },
+            )
+        }
     }
 }
 
@@ -256,21 +322,28 @@ fun SettingsSection(
 private fun ClientGroup(
     url: String,
     owner: String,
+    socket: String,
     scrcpy: String,
     app: AppState,
+    canSaveConfig: Boolean,
+    validation: ConsoleInputState,
     onAppIntent: (AppIntent) -> Unit,
     onUrl: (String) -> Unit,
     onOwner: (String) -> Unit,
+    onSocket: (String) -> Unit,
     onScrcpy: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     SectionGroup(stringResource(Res.string.settings_client), Icons.Monitor, modifier) {
+        if (!canSaveConfig) ReadOnlyNotice()
         FieldBlock(stringResource(Res.string.settings_version)) {
             Text(versionText(UiVersionSource.version, stringResource(Res.string.settings_version_unknown)),
                 fontFamily = LocalMonoFont.current, style = MaterialTheme.typography.body2)
-            if (versionMismatchHint(UiVersionSource.version, app.daemonVersion) != null) {
+            // The role decides the sentence: a MONITOR must not be told to restart its own console
+            // to pick up an update that belongs to the daemon's machine.
+            versionMismatchHint(UiVersionSource.version, app.daemonVersion, app.role)?.let { hint ->
                 Text(
-                    stringResource(Res.string.settings_version_mismatch, UiVersionSource.version, app.daemonVersion),
+                    hint,
                     style = MaterialTheme.typography.caption,
                     color = LocalExtendedColors.current.onSurfaceVariant,
                 )
@@ -278,14 +351,43 @@ private fun ClientGroup(
         }
         SettingField(url, stringResource(Res.string.settings_url),
             desc = stringResource(Res.string.settings_url_desc),
-            default = stringResource(Res.string.settings_default, Prefs().url), onChange = onUrl)
+            default = stringResource(Res.string.settings_default, Prefs().url),
+            enabled = canSaveConfig, onChange = onUrl)
+        SettingField(socket, stringResource(Res.string.connection_socket),
+            desc = stringResource(Res.string.connection_socket_desc),
+            enabled = canSaveConfig, onChange = onSocket)
         SettingField(owner, "CORRAL_OWNER",
             desc = stringResource(Res.string.settings_owner_desc),
-            default = stringResource(Res.string.settings_default, Prefs().owner), onChange = onOwner)
+            default = stringResource(Res.string.settings_default, Prefs().owner),
+            enabled = canSaveConfig, onChange = onOwner)
         SettingField(scrcpy, "CORRAL_SCRCPY",
             desc = stringResource(Res.string.settings_scrcpy_desc),
             default = stringResource(Res.string.settings_default, stringResource(Res.string.settings_default_empty)),
-            onChange = onScrcpy)
+            error = validation.error(ConsoleInputRules.SCRCPY),
+            enabled = canSaveConfig, onChange = onScrcpy,
+            pickMode = ConsoleInputRules.pickMode(ConsoleInputRules.SCRCPY))
+        ConnectionEnvBanner(app.envShadow)
+        ConnectionPreviewBlock(app, connectionPreviewText(url, socket))
+        // The record consent is a write path of its own (row 103); the same role gate that hides
+        // the footer hides it here. A MONITOR keeps the preview and its probe row, never the write.
+        if (canSaveConfig) {
+            ConnectionApplyToggle(app.applyToGates) { onAppIntent(AppIntent.SetApplyToGates(it)) }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = { onAppIntent(AppIntent.TestConnection(url, socket)) }) {
+                AppIcon(Icons.Activity, contentDescription = null, modifier = Modifier.size(Dimens.iconMd))
+                Spacer(Modifier.width(Dimens.space8))
+                Text(stringResource(Res.string.connection_test))
+            }
+        }
+        ConnectionProbeRows(app.probe)
+        if (canSaveConfig) app.applyError?.let { error ->
+            ConnectionErrorLine(
+                error = error,
+                onRetry = { onAppIntent(AppIntent.Connect(url, owner, socket, app.applyToGates)) },
+                onDismiss = { onAppIntent(AppIntent.DismissConnectionError) },
+            )
+        }
         FieldBlock(stringResource(Res.string.settings_theme), stringResource(Res.string.settings_theme_desc)) {
             Segmented(
                 options = listOf(ThemeMode.SYSTEM, ThemeMode.LIGHT, ThemeMode.DARK),
@@ -313,12 +415,15 @@ private fun ClientGroup(
 private fun DaemonGroup(
     state: ConfigState,
     daemonVersion: String,
+    canSaveConfig: Boolean,
+    validation: ConsoleInputState,
     onConfigIntent: (ConfigIntent) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalExtendedColors.current
     val loaded = state.loaded
     SectionGroup(stringResource(Res.string.settings_daemon), Icons.Server, modifier) {
+        if (!canSaveConfig) ReadOnlyNotice()
         FieldBlock(stringResource(Res.string.settings_version)) {
             Text(versionText(daemonVersion, stringResource(Res.string.settings_version_unknown)),
                 fontFamily = LocalMonoFont.current, style = MaterialTheme.typography.body2)
@@ -347,8 +452,10 @@ private fun DaemonGroup(
             !error.isRulesMessage() && settings.none { error.contains(it.key) }
         })
         settings.forEach { setting ->
-            SettingRow(setting, state.settings[setting.key] ?: setting.value,
-                state.errors.firstOrNull { it.contains(setting.key) && !it.isRulesMessage() }, onConfigIntent)
+            val current = state.settings[setting.key] ?: setting.value
+            val serverError = state.errors.firstOrNull { it.contains(setting.key) && !it.isRulesMessage() }
+            SettingRow(setting, current, validation.error(setting.key) ?: serverError,
+                canSaveConfig, onConfigIntent)
         }
         FieldBlock(
             stringResource(Res.string.update_source),
@@ -418,15 +525,20 @@ private fun UpdateGroup(
                 TextButton(onClick = { onConfigIntent(ConfigIntent.CheckUpdate) }, enabled = idle) {
                     Text(stringResource(Res.string.update_check_now))
                 }
-                // The one destructive action here: error colours, never wired into ordinary Save.
-                Button(
-                    onClick = { onConfigIntent(ConfigIntent.AskInstall) },
-                    enabled = available && idle,
-                    colors = ButtonDefaults.buttonColors(
-                        backgroundColor = MaterialTheme.colors.error,
-                        contentColor = MaterialTheme.colors.onError,
-                    ),
-                ) { Text(stringResource(Res.string.update_install)) }
+                // Install changes the daemon's machine, so it is absent for a MONITOR; Check now
+                // stays because reading the feed mutates nothing. The confirm dialog is unreachable
+                // with the trigger gone, and the ViewModel refuses ConfirmInstall as well.
+                if (state.capabilities.canInstallUpdate) {
+                    // The one destructive action here: error colours, never wired into ordinary Save.
+                    Button(
+                        onClick = { onConfigIntent(ConfigIntent.AskInstall) },
+                        enabled = available && idle,
+                        colors = ButtonDefaults.buttonColors(
+                            backgroundColor = MaterialTheme.colors.error,
+                            contentColor = MaterialTheme.colors.onError,
+                        ),
+                    ) { Text(stringResource(Res.string.update_install)) }
+                }
             }
         }
         when {
@@ -497,19 +609,39 @@ private fun updateStateText(info: UpdateInfo?): String = when (info?.state) {
 }
 
 @Composable
+private fun ReadOnlyNotice() {
+    Text(
+        stringResource(Res.string.settings_readonly_monitor),
+        style = MaterialTheme.typography.caption,
+        color = LocalExtendedColors.current.onSurfaceVariant,
+    )
+}
+
+@Composable
 private fun SettingRow(
     setting: ConfigSetting,
     value: String,
     error: String?,
+    enabled: Boolean,
     onConfigIntent: (ConfigIntent) -> Unit,
 ) {
     val default = setting.default.ifBlank { stringResource(Res.string.settings_default_empty) }
     val desc = descriptionOf(setting.key)?.let { stringResource(it) } ?: ""
-    if (setting.key == "CORRAL_SCREENSHOTS") {
-        FieldBlock(setting.key, desc, stringResource(Res.string.settings_default, default), error) {
+    when (setting.key) {
+        "CORRAL_UPDATE_CHECK" -> FieldBlock(
+            setting.key, desc, stringResource(Res.string.settings_default, default), error,
+        ) {
+            UpdateCheckSwitch(setting.key, updateCheckEnabled(value), enabled) { on ->
+                onConfigIntent(ConfigIntent.EditSetting(setting.key, updateCheckValue(on)))
+            }
+        }
+        "CORRAL_SCREENSHOTS" -> FieldBlock(
+            setting.key, desc, stringResource(Res.string.settings_default, default), error,
+        ) {
             Segmented(
                 options = listOf("strict", "open"),
                 selected = value,
+                interactive = enabled,
                 onSelect = { choice -> onConfigIntent(ConfigIntent.EditSetting(setting.key, choice)) },
             ) { choice ->
                 stringResource(
@@ -518,32 +650,149 @@ private fun SettingRow(
                 )
             }
         }
-    } else {
-        SettingField(value, setting.key, desc = desc,
-            default = stringResource(Res.string.settings_default, default), error = error) {
+        "CORRAL_EMULATOR_LAUNCHER" -> FieldBlock(
+            setting.key, desc, stringResource(Res.string.settings_default, default), error,
+        ) {
+            Segmented(
+                options = listOf("", "systemd", "direct"),
+                selected = value.trim().lowercase(),
+                interactive = enabled,
+                onSelect = { choice -> onConfigIntent(ConfigIntent.EditSetting(setting.key, choice)) },
+            ) { choice ->
+                stringResource(
+                    when (choice) {
+                        "" -> Res.string.settings_launcher_auto
+                        "systemd" -> Res.string.settings_launcher_systemd
+                        else -> Res.string.settings_launcher_direct
+                    },
+                )
+            }
+        }
+        "CORRAL_REMOTE_ENABLE" -> FieldBlock(
+            setting.key, desc, stringResource(Res.string.settings_default, default), error,
+        ) {
+            Segmented(
+                options = listOf("off", "on"),
+                selected = value.trim().lowercase(),
+                interactive = enabled,
+                onSelect = { choice -> onConfigIntent(ConfigIntent.EditSetting(setting.key, choice)) },
+            ) { choice ->
+                stringResource(
+                    if (choice == "on") Res.string.settings_switch_on else Res.string.settings_switch_off,
+                )
+            }
+        }
+        "CORRAL_PORT" -> FieldBlock(
+            setting.key, desc, stringResource(Res.string.settings_default, default), error,
+        ) {
+            PortField(value, isError = error != null, enabled = enabled) {
+                onConfigIntent(ConfigIntent.EditSetting(setting.key, it))
+            }
+        }
+        else -> SettingField(value, setting.key, desc = desc,
+            default = stringResource(Res.string.settings_default, default), error = error,
+            enabled = enabled, pickMode = ConsoleInputRules.pickMode(setting.key)) {
             onConfigIntent(ConfigIntent.EditSetting(setting.key, it))
         }
     }
 }
 
+/**
+ * The update check as a binary switch, not free text: the config API admits only `on`/`off`, and
+ * every other spelling it might have held only means "on" anyway. The switch writes the literal on
+ * a flip; the label next to it states the current value in words, and the control carries the key
+ * as its accessible name.
+ *
+ * [enabled] is the role gate. A MONITOR keeps the readable On/Off word — the state is not a secret —
+ * but the switch itself is absent, not disabled: disabled is the stale/disconnected vocabulary and
+ * must not be reused for a permanent role. The section's [ReadOnlyNotice] states why, and the
+ * ViewModel refuses [ConfigIntent.EditSetting] for the same role.
+ */
+@Composable
+private fun UpdateCheckSwitch(
+    label: String,
+    checked: Boolean,
+    enabled: Boolean,
+    onChange: (Boolean) -> Unit,
+) {
+    val colors = LocalExtendedColors.current
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        if (enabled) {
+            Switch(
+                checked = checked,
+                onCheckedChange = onChange,
+                modifier = Modifier.semantics { contentDescription = label },
+            )
+            Spacer(Modifier.width(Dimens.space8))
+        }
+        Text(
+            stringResource(if (checked) Res.string.settings_switch_on else Res.string.settings_switch_off),
+            style = MaterialTheme.typography.body2,
+            color = if (checked) MaterialTheme.colors.onSurface else colors.onSurfaceVariant,
+        )
+    }
+}
+
+/**
+ * [enabled] is the role gate: a MONITOR keeps the value legible and copyable (full-contrast text,
+ * no disabled alpha) but cannot change it. Disabled stays the stale/disconnected vocabulary.
+ */
 @Composable
 private fun SettingField(
     value: String,
     label: String,
     desc: String,
-    default: String,
+    default: String? = null,
     error: String? = null,
+    enabled: Boolean = true,
+    pickMode: PathPickMode? = null,
     onChange: (String) -> Unit,
 ) {
+    val pickPath = rememberPathPicker()
+    val browse: (@Composable () -> Unit)? = if (pickMode != null && enabled) {
+        {
+            TextButton(onClick = { pickPath(pickMode, label, value, onChange) }) {
+                Text(stringResource(Res.string.field_browse))
+            }
+        }
+    } else null
     FieldBlock(label, desc, default, error) {
         OutlinedTextField(
             value = value,
             onValueChange = onChange,
             singleLine = true,
+            readOnly = !enabled,
             isError = error != null,
             modifier = Modifier.fillMaxWidth(),
+            trailingIcon = browse,
         )
     }
+}
+
+@Composable
+private fun PortField(value: String, isError: Boolean, enabled: Boolean, onChange: (String) -> Unit) {
+    val step: (@Composable () -> Unit)? = if (enabled) {
+        {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = { onChange(ConsoleInputRules.stepPort(value, -1)) }) {
+                    AppIcon(Icons.MinusCircle, contentDescription = "decrease", modifier = Modifier.size(Dimens.iconMd))
+                }
+                IconButton(onClick = { onChange(ConsoleInputRules.stepPort(value, 1)) }) {
+                    AppIcon(Icons.Plus, contentDescription = "increase", modifier = Modifier.size(Dimens.iconMd))
+                }
+            }
+        }
+    } else null
+    OutlinedTextField(
+        value = value,
+        onValueChange = onChange,
+        singleLine = true,
+        readOnly = !enabled,
+        isError = isError,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+        modifier = Modifier.fillMaxWidth(),
+        trailingIcon = step,
+    )
 }
 
 @Composable
@@ -588,6 +837,7 @@ private fun <T> Segmented(
     options: List<T>,
     selected: T,
     onSelect: (T) -> Unit,
+    interactive: Boolean = true,
     icon: (T) -> DrawableResource? = { null },
     label: @Composable (T) -> String,
 ) {
@@ -603,7 +853,7 @@ private fun <T> Segmented(
             Row(
                 Modifier.clip(RoundedCornerShape(Dimens.radiusPill))
                     .background(if (on) colors.secondaryContainer else Color.Transparent)
-                    .clickable { onSelect(option) }
+                    .clickable(enabled = interactive) { onSelect(option) }
                     .padding(horizontal = Dimens.space16, vertical = Dimens.space8),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -642,6 +892,7 @@ private fun SectionGroup(title: String, icon: DrawableResource, modifier: Modifi
 private fun SettingsFooter(
     dirty: Boolean,
     saving: Boolean,
+    fieldsValid: Boolean,
     onDiscard: () -> Unit,
     onReset: () -> Unit,
     onSave: () -> Unit,
@@ -683,13 +934,22 @@ private fun SettingsFooter(
             Spacer(Modifier.width(Dimens.space8))
             Text(stringResource(Res.string.settings_reset_defaults), maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
         }
-        Button(onClick = onSave, enabled = dirty && !saving) {
+        Button(onClick = onSave, enabled = dirty && !saving && fieldsValid) {
             AppIcon(Icons.Save, contentDescription = null, modifier = Modifier.size(Dimens.iconMd))
             Spacer(Modifier.width(Dimens.space8))
             Text(stringResource(Res.string.rules_save), maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
         }
     }
 }
+
+/** The two record lines, in the installer's order — the preview's single source of copy. */
+internal fun connectionPreviewText(url: String, socket: String): String = connectionLinesPreview(url, socket)
+
+/** The env-shadow sentence, or blank when nothing shadows this console. */
+internal fun envShadowText(names: List<String>): String =
+    if (names.isEmpty()) "" else
+        "Environment override: ${names.joinToString(", ")} — this console reads it before either file. " +
+            "Saving here does not change the CLI, wrappers or your shells."
 
 private fun descriptionOf(key: String): StringResource? = when (key) {
     "CORRAL_PORT" -> Res.string.settings_port_desc
@@ -700,5 +960,6 @@ private fun descriptionOf(key: String): StringResource? = when (key) {
     "CORRAL_EMULATOR_LAUNCHER" -> Res.string.settings_launcher_desc
     "CORRAL_DB" -> Res.string.settings_db_desc
     "CORRAL_GRADLE_TASKS" -> Res.string.settings_gradle_tasks_desc
+    "CORRAL_UPDATE_CHECK" -> Res.string.settings_update_check_desc
     else -> null
 }

@@ -14,6 +14,14 @@ on:
         description: "Create the GitHub release (false = dry run: build and verify only)"
         type: boolean
         default: false
+      # TRANSITION-ONLY (item 65): the legacy flat corral-<version>.zip bridge exists only so
+      # pre-per-OS appliers (0.1.10 and older) can update automatically ONCE. Default false, so
+      # ordinary releases never build or upload it; only the next transition release's dispatch
+      # sets ship_bridge=true (with publish=true to publish it).
+      ship_bridge:
+        description: "TRANSITION-ONLY: also build/publish the legacy flat corral-<version>.zip bridge (older appliers); set true only for the next transition release"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -32,6 +40,9 @@ jobs:
       # A tag push STAGES only (build + verify + checksum, create nothing). PUBLISH is true ONLY for
       # an explicit dispatch with publish=true, run on the tag ref -- the deliberate second step.
       PUBLISH: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
+      # TRANSITION-ONLY bridge switch: false on tag pushes and ordinary dispatches; only a
+      # dispatch that explicitly sets ship_bridge=true builds/attaches corral-<version>.zip.
+      SHIP_BRIDGE: ${{ github.event_name == 'workflow_dispatch' && inputs.ship_bridge }}
     steps:
       # fetch-depth 0: a manual dispatch derives its tag from the repo's history, which a
       # depth-1 checkout would not carry.
@@ -120,9 +131,10 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           # Every later step sees the tag-stamped version, exactly as phase A intends.
           echo "CORRAL_VERSION=$VERSION" >> "$GITHUB_ENV"
-          # Every later step builds paths from $VERSION (dist/corral-$VERSION.zip and its .sha256);
-          # without this export those steps died on `set -u` with "VERSION: unbound variable", which
-          # is why the first staging run of a release produced no artifact at all.
+          # Every later step builds paths from $VERSION (the per-OS dist/corral-$VERSION-<os>.zip
+          # assets and their .sha256 sidecars); without this export those steps died on `set -u`
+          # with "VERSION: unbound variable", which is why the first staging run of a release
+          # produced no artifact at all.
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           echo "TAG=$TAG" >> "$GITHUB_ENV"
           echo "Resolved tag=$TAG version=$VERSION"
@@ -179,58 +191,123 @@ jobs:
       - name: Installer bundle drift check
         run: bash scripts/make-installer.sh --check
 
-      - name: Assemble release zip
+      # Row 111: one tag carries both OS legs. Each leg is built from the tagged commit, its jars
+      # must report the tag's version, and make-installer --check verifies the leg's native
+      # entries, stable jar names and .sha256 before anything is staged or published. The Windows
+      # runner question belongs to row 113; the Windows jar is cross-built here from Maven Skiko.
+      - name: Build and verify both OS packaging legs
         run: |
           set -euo pipefail
-          mkdir -p dist
-          ROOT="$PWD"
-          STAGE="$(mktemp -d)"
-          trap 'rm -rf "$STAGE"' EXIT
-          cp -a corral-installer/. "$STAGE/"
-          for f in LICENSE NOTICE; do
-            if [ -f "$f" ]; then cp "$f" "$STAGE/"; fi
+          for os in linux windows; do
+            ./gradlew :corral-ui:verifyOsNatives -Pcorral.targetOs="$os"
+            bash scripts/make-installer.sh --zip --os "$os"
+            bash scripts/make-installer.sh --check --os "$os"
+            for jar in corral-installer/corral-daemon-all.jar corral-installer/corral-ui-all.jar; do
+              jv="$(unzip -p "$jar" corral-version | tr -d '\r\n')"
+              if [ "$jv" != "$VERSION" ]; then
+                echo "::error::$jar reports '$jv' but the release tag is $VERSION; refusing to misname the artifact"
+                exit 1
+              fi
+            done
+            echo "Built and verified dist/corral-${VERSION}-${os}.zip"
           done
-          # A fixed mtime, -X (drop extra attributes) and a sorted entry order make the archive
-          # reproducible run-to-run. The bundle is flat, so every entry lands at the zip root --
-          # install.sh beside both jars, which is what the installer expects when unpacked.
-          find "$STAGE" -exec touch -h -t 198001010000.00 {} +
-          ZIP="dist/corral-${VERSION}.zip"
-          rm -f "$ZIP"
-          ( cd "$STAGE" && find . -type f -printf '%P\n' | LC_ALL=C sort | zip -X -9 -q "$ROOT/$ZIP" -@ )
-          echo "Built $ZIP"
-          unzip -l "$ZIP"
 
-      - name: Checksum the zip
+      # TRANSITION-ONLY (item 65): the bridge is a real cross-platform leg -- one UI jar carrying
+      # BOTH linux-x64 and windows-x64 Skiko natives -- emitted as the legacy-named flat
+      # dist/corral-<V>.zip + .sha256 that pre-per-OS appliers (0.1.10 and older) fetch. It is
+      # built only when the dispatch sets ship_bridge=true, so later releases never ship it; the
+      # per-OS loop above stays the normal release shape.
+      - name: Build and verify the transition bridge leg
+        if: env.SHIP_BRIDGE == 'true'
+        run: |
+          set -euo pipefail
+          ./gradlew :corral-ui:verifyOsNatives -Pcorral.targetOs=bridge
+          bash scripts/make-installer.sh --zip --os bridge
+          bash scripts/make-installer.sh --check --os bridge
+          for jar in corral-installer/corral-daemon-all.jar corral-installer/corral-ui-all.jar; do
+            jv="$(unzip -p "$jar" corral-version | tr -d '\r\n')"
+            if [ "$jv" != "$VERSION" ]; then
+              echo "::error::$jar reports '$jv' but the release tag is $VERSION; refusing to misname the bridge artifact"
+              exit 1
+            fi
+          done
+          echo "Built and verified dist/corral-${VERSION}.zip (legacy flat bridge)"
+
+      - name: Assert both OS assets and sidecars exist
+        run: |
+          set -euo pipefail
+          for os in linux windows; do
+            ZIP="dist/corral-${VERSION}-${os}.zip"
+            [ -f "$ZIP" ] || { echo "::error::missing release asset $ZIP"; exit 1; }
+            [ -f "$ZIP.sha256" ] || { echo "::error::missing checksum ${ZIP}.sha256"; exit 1; }
+            ( cd dist && sha256sum -c "corral-${VERSION}-${os}.zip.sha256" )
+          done
+
+      # TRANSITION-ONLY: verify the legacy-named flat bridge asset that only the next transition
+      # release ships (ship_bridge=true). Ordinary releases skip this step entirely.
+      - name: Assert the transition bridge asset and sidecar exist
+        if: env.SHIP_BRIDGE == 'true'
         run: |
           set -euo pipefail
           ZIP="dist/corral-${VERSION}.zip"
-          ( cd dist && sha256sum "corral-${VERSION}.zip" | tee "corral-${VERSION}.zip.sha256" )
-          echo "--- checksum file ---"
-          cat "$ZIP.sha256"
+          [ -f "$ZIP" ] || { echo "::error::missing transition bridge asset $ZIP"; exit 1; }
+          [ -f "$ZIP.sha256" ] || { echo "::error::missing transition bridge checksum $ZIP.sha256"; exit 1; }
+          ( cd dist && sha256sum -c "corral-${VERSION}.zip.sha256" )
+          entries="$(unzip -Z1 "$ZIP")"
+          for name in corral-daemon-all.jar corral-ui-all.jar install.sh; do
+            printf '%s\n' "$entries" | grep -qx "$name" \
+              || { echo "::error::bridge zip is missing root entry $name"; exit 1; }
+          done
 
       - name: Staged release summary
         if: env.PUBLISH != 'true'
         run: |
           set -euo pipefail
-          ZIP="dist/corral-${VERSION}.zip"
-          SIZE="$(du -h "$ZIP" | cut -f1)"
-          DIGEST="$(cut -d' ' -f1 "$ZIP.sha256")"
           echo "=========================================="
           echo " STAGED — no release created"
           echo "=========================================="
           echo "tag             : $TAG"
           echo "version stamped : $VERSION (CORRAL_VERSION)"
-          echo "asset           : $ZIP ($SIZE)"
-          echo "checksum        : $ZIP.sha256"
-          echo "sha256          : $DIGEST"
-          echo "--- files in the zip ---"
-          unzip -l "$ZIP"
-          echo "--- digest ---"
-          cat "$ZIP.sha256"
+          for os in linux windows; do
+            ZIP="dist/corral-${VERSION}-${os}.zip"
+            [ -f "$ZIP" ] || { echo "::error::missing staging asset $ZIP"; exit 1; }
+            [ -f "$ZIP.sha256" ] || { echo "::error::missing staging checksum $ZIP.sha256"; exit 1; }
+            SIZE="$(du -h "$ZIP" | cut -f1)"
+            DIGEST="$(cut -d' ' -f1 "$ZIP.sha256")"
+            echo "asset ($os)     : $ZIP ($SIZE)"
+            echo "checksum ($os)  : $ZIP.sha256"
+            echo "sha256 ($os)    : $DIGEST"
+            echo "--- files in $ZIP ---"
+            unzip -l "$ZIP"
+            echo "--- digest $ZIP.sha256 ---"
+            cat "$ZIP.sha256"
+          done
+          if [ "${SHIP_BRIDGE:-false}" = "true" ]; then
+            ZIP="dist/corral-${VERSION}.zip"
+            [ -f "$ZIP" ] || { echo "::error::missing staged transition bridge $ZIP"; exit 1; }
+            [ -f "$ZIP.sha256" ] || { echo "::error::missing staged transition bridge checksum $ZIP.sha256"; exit 1; }
+            SIZE="$(du -h "$ZIP" | cut -f1)"
+            DIGEST="$(cut -d' ' -f1 "$ZIP.sha256")"
+            echo "asset (bridge)  : $ZIP ($SIZE) [transition-only legacy flat name]"
+            echo "checksum(bridge): $ZIP.sha256"
+            echo "sha256 (bridge) : $DIGEST"
+            echo "--- files in $ZIP ---"
+            unzip -l "$ZIP"
+            echo "--- digest $ZIP.sha256 ---"
+            cat "$ZIP.sha256"
+          fi
           echo
-          echo "Pushing tag $TAG alone publishes NOTHING. This run only staged and verified the artifact."
+          echo "Both OS assets and both sidecars are staged from the one tag $TAG."
+          if [ "${SHIP_BRIDGE:-false}" = "true" ]; then
+            echo "The transition-only bridge asset dist/corral-${VERSION}.zip (+ .sha256) is staged too."
+          fi
+          echo "Pushing tag $TAG alone publishes NOTHING. This run only staged and verified the artifacts."
           echo "To publish this exact build, re-run this workflow on the tag ref with publish=true:"
           echo "  gh workflow run release.yml --ref $TAG -f publish=true"
+          if [ "${SHIP_BRIDGE:-false}" = "true" ]; then
+            echo "  gh workflow run release.yml --ref $TAG -f publish=true -f ship_bridge=true"
+            echo "  (ship_bridge=true is needed again on the publish dispatch to rebuild and attach the transition bridge)"
+          fi
           echo "That dispatch must run on the tag ref $TAG: it asserts HEAD is $TAG before publishing."
 
       # A tag can be force-moved server-side after checkout; our local ref never changes, so the
@@ -257,9 +334,27 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          ZIP="dist/corral-${VERSION}.zip"
+          LINUX_ZIP="dist/corral-${VERSION}-linux.zip"
+          WINDOWS_ZIP="dist/corral-${VERSION}-windows.zip"
+          for zip in "$LINUX_ZIP" "$WINDOWS_ZIP"; do
+            [ -f "$zip" ] || { echo "::error::missing release asset $zip"; exit 1; }
+            [ -f "$zip.sha256" ] || { echo "::error::missing checksum $zip.sha256"; exit 1; }
+            ( cd dist && sha256sum -c "$(basename "$zip").sha256" )
+          done
+          # Curated release notes from the repo (0a48e8c mechanism); the workflow refuses to
+          # stage without them. Bridge explanation lives in the curated notes when ship_bridge=true.
           NOTES="release-notes/v${VERSION}.md"
           [ -s "$NOTES" ] || { echo "::error::missing curated release notes: $NOTES"; exit 1; }
+          # TRANSITION-ONLY: the legacy flat corral-<version>.zip bridge is attached only on the
+          # dispatch that sets ship_bridge=true; later releases do not carry it.
+          BRIDGE_ASSETS=()
+          if [ "${SHIP_BRIDGE:-false}" = "true" ]; then
+            BRIDGE_ZIP="dist/corral-${VERSION}.zip"
+            [ -f "$BRIDGE_ZIP" ] || { echo "::error::missing transition bridge asset $BRIDGE_ZIP"; exit 1; }
+            [ -f "$BRIDGE_ZIP.sha256" ] || { echo "::error::missing transition bridge checksum $BRIDGE_ZIP.sha256"; exit 1; }
+            ( cd dist && sha256sum -c "corral-${VERSION}.zip.sha256" )
+            BRIDGE_ASSETS=("$BRIDGE_ZIP" "$BRIDGE_ZIP.sha256")
+          fi
           # A `-` in the version marks a pre-release (e.g. -rc1): a release candidate is not a
           # final release and must be labelled `--prerelease`. A plain x.y.z (even 0.x) is a
           # deliberate final cut, so it is not. Nothing else auto-classifies a release.
@@ -271,5 +366,7 @@ jobs:
             --title "Corral ${VERSION}" \
             --notes-file "$NOTES" \
             "${PRERELEASE[@]}" \
-            "$ZIP" "$ZIP.sha256"
+            "$LINUX_ZIP" "$LINUX_ZIP.sha256" \
+            "$WINDOWS_ZIP" "$WINDOWS_ZIP.sha256" \
+            "${BRIDGE_ASSETS[@]}"
           echo "Created release $TAG"

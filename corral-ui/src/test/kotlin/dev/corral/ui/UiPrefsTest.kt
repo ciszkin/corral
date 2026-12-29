@@ -63,6 +63,19 @@ class UiPrefsTest {
         assertTrue(loaded != Prefs(), "a legacy language key must not force the defaults")
     }
 
+    @Test fun adbSocketRoundTripsAndOldJsonLoads() {
+        val dir = createTempDirectory("prefs")
+        val path = dir.resolve("ui.conf")
+        val prefs = UiPrefs(path)
+        prefs.save(Prefs(url = "http://127.0.0.1:9123", adbSocket = "tcp:corral-lab:5037"))
+        assertEquals("tcp:corral-lab:5037", prefs.load().adbSocket)
+
+        Files.writeString(path, """{"url": "http://127.0.0.1:9123", "owner": "claude:abc"}""")
+        val old = UiPrefs(path).load()
+        assertEquals("http://127.0.0.1:9123", old.url)
+        assertEquals("", old.adbSocket, "a ui.conf written before row 103 loads without migration")
+    }
+
     @Test fun saveCreatesParentsAndLeavesNoTempFile() {
         val dir = createTempDirectory("prefs")
         val path = dir.resolve("nested").resolve("ui.conf")

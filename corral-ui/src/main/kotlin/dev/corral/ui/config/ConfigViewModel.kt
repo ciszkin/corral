@@ -4,9 +4,14 @@ import dev.corral.ApplyResult
 import dev.corral.UpdateInfo
 import dev.corral.UpdateReason
 import dev.corral.UpdateState
+import dev.corral.ui.Capabilities
 import dev.corral.ui.ConfigApiException
 import dev.corral.ui.CorralApi
+import dev.corral.ui.DaemonRefusedException
 import dev.corral.ui.UiVersionSource
+import dev.corral.ui.app.AppIntent
+import dev.corral.ui.app.AppViewModel
+import dev.corral.ui.app.effectiveCapabilities
 import dev.corral.ui.architecture.BaseMviViewModel
 import dev.corral.ui.data.ConfigResponse
 import dev.corral.ui.data.ConfigRules
@@ -27,6 +32,7 @@ private const val UPDATE_BACKGROUND_MESSAGE =
 
 class ConfigViewModel(
     private val apiFactory: () -> CorralApi?,
+    private val app: AppViewModel,
     vmScope: CoroutineScope,
     /** This process's own version, and the version of the jar the launcher would run next. */
     private val runningVersion: String = UiVersionSource.version,
@@ -48,10 +54,10 @@ class ConfigViewModel(
     override fun onIntent(intent: ConfigIntent) {
         when (intent) {
             ConfigIntent.Load -> load()
-            is ConfigIntent.EditRules -> reduceState {
+            is ConfigIntent.EditRules -> if (capabilitiesNow().canSaveConfig) reduceState {
                 copy(editing = intent.rules, dirty = true, errors = emptyList(), clearBlocked = false)
             }
-            is ConfigIntent.EditSetting -> reduceState {
+            is ConfigIntent.EditSetting -> if (capabilitiesNow().canSaveConfig) reduceState {
                 copy(
                     settings = settings + (intent.key to intent.value),
                     dirty = true,
@@ -59,18 +65,28 @@ class ConfigViewModel(
                     clearBlocked = false,
                 )
             }
-            ConfigIntent.Save -> save()
+            ConfigIntent.Save -> if (capabilitiesNow().canSaveConfig) save()
             ConfigIntent.Discard -> discard()
             ConfigIntent.ResetToDefaults -> resetToDefaults()
             ConfigIntent.ResetRules -> resetRules()
             ConfigIntent.CheckUpdate -> checkUpdate(force = true)
-            ConfigIntent.AskInstall -> reduceState { copy(confirmInstall = true, installError = null) }
+            ConfigIntent.AskInstall -> if (capabilitiesNow().canInstallUpdate) reduceState {
+                copy(confirmInstall = true, installError = null)
+            }
             ConfigIntent.CancelInstall -> reduceState { copy(confirmInstall = false) }
-            ConfigIntent.ConfirmInstall -> installUpdate()
+            ConfigIntent.ConfirmInstall -> if (capabilitiesNow().canInstallUpdate) installUpdate()
         }
     }
 
+    /**
+     * The role-intersected capabilities, read at intent time so a session that changed role cannot
+     * act on a stale object. Every mutating intent above checks this before any HTTP call or spawn.
+     */
+    private fun capabilitiesNow(): Capabilities =
+        effectiveCapabilities(app.state.value.role, apiFactory()?.capabilities() ?: Capabilities(false))
+
     private fun load() {
+        reduceState { copy(capabilities = capabilitiesNow()) }
         if (state.value.dirty) return
         vmScope.launch {
             val api = apiFactory() ?: return@launch
@@ -312,6 +328,11 @@ class ConfigViewModel(
                 sendEffect(ConfigEffect.Saved(response.restartRequired))
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: DaemonRefusedException) {
+                // A refusal is not "daemon unreachable" and never demotes the session: the daemon
+                // said who it is, it just would not mutate for this console.
+                reduceState { copy(saving = false, dirty = true) }
+                app.onIntent(AppIntent.DaemonRefused(e.status, e.reason))
             } catch (e: Exception) {
                 val errors = (e as? ConfigApiException)?.errors ?: emptyList()
                 reduceState { copy(saving = false, errors = errors, dirty = true) }

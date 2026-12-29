@@ -40,7 +40,7 @@ class EventsTest {
     }
 
     @Test fun aTerminatedEmulatorLeavesTheEventViewAtOnceAndStaysOutAcrossPolls() = runTest {
-        val emulators = Emulators("/bin/true", { null }, now = { 1_000_000L })
+        val emulators = Emulators(TestBinaries.noop().toString(), { null }, now = { 1_000_000L })
         val raw = mutableListOf(Device("emulator-5554", "device", booted = true))
         val (_, view) = wiredEvents(this, emulators, { raw })
         runCurrent()
@@ -58,7 +58,7 @@ class EventsTest {
     }
 
     @Test fun aSerialAdbDropsThenRelistsIsAnnouncedAgainThroughTheEventView() = runTest {
-        val emulators = Emulators("/bin/true", { null }, now = { 1_000_000L })
+        val emulators = Emulators(TestBinaries.noop().toString(), { null }, now = { 1_000_000L })
         val raw = mutableListOf(Device("emulator-5554", "device", booted = true))
         val (_, view) = wiredEvents(this, emulators, { raw })
         runCurrent()

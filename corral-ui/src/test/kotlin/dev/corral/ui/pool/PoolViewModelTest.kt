@@ -9,17 +9,27 @@ import dev.corral.StatusResponse
 import dev.corral.ui.AvdStatus
 import dev.corral.ui.Capabilities
 import dev.corral.ui.CorralApi
+import dev.corral.ui.DaemonRefusedException
 import dev.corral.ui.ScreenshotDeniedException
 import dev.corral.ui.app.AppIntent
 import dev.corral.ui.app.AppViewModel
+import dev.corral.ui.app.Role
+import dev.corral.ui.app.RoleSource
 import dev.corral.ui.components.SelectorPart
 import dev.corral.ui.components.selectorParts
 import dev.corral.ui.data.ConfigResponse
 import dev.corral.ui.data.ConfigRules
+import dev.corral.ui.data.ClientLinkCopy
+import dev.corral.ui.data.ClientLinkKey
+import dev.corral.ui.data.ClientLinkSource
+import dev.corral.ui.data.ClientLinkStatus
 import dev.corral.ui.data.DoctorLayer
 import dev.corral.ui.data.DoctorResponse
+import dev.corral.ui.data.LinkSource
 import dev.corral.ui.data.Prefs
+import dev.corral.ui.data.ProbeOutcome
 import dev.corral.ui.data.PutConfigResponse
+import dev.corral.ui.data.RecordFact
 import dev.corral.ui.data.UiPrefs
 import kotlin.io.path.createTempDirectory
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -32,6 +42,7 @@ import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -45,6 +56,7 @@ class PoolViewModelTest {
         var doctorResponse: DoctorResponse = DoctorResponse("/adb", emptyList()),
         var caps: Capabilities = Capabilities(true),
         var emulatorsResponse: List<AvdStatus> = emptyList(),
+        var doctorFail: Boolean = false,
     ) : CorralApi {
         var devicesCalls = 0
         var statusCalls = 0
@@ -60,12 +72,19 @@ class PoolViewModelTest {
         var forceFail = false
         var startFail = false
         var stopFail = false
+        var forceDenied: DaemonRefusedException? = null
+        var startDenied: DaemonRefusedException? = null
+        var stopDenied: DaemonRefusedException? = null
         var denialReason: String? = null
 
         override suspend fun devices(): List<Device> { devicesCalls++; return devicesResponse }
         override suspend fun status(): StatusResponse { statusCalls++; return statusResponse }
         override suspend fun queue(): List<QueueEntry> { queueCalls++; return queueResponse }
-        override suspend fun doctor(): DoctorResponse { doctorCalls++; return doctorResponse }
+        override suspend fun doctor(): DoctorResponse {
+            doctorCalls++
+            if (doctorFail) error("daemon down")
+            return doctorResponse
+        }
         override suspend fun screenshot(serial: String): ByteArray {
             screenshots += serial
             if (serial in failing) throw RuntimeException("connection reset")
@@ -73,15 +92,18 @@ class PoolViewModelTest {
             return byteArrayOf(1, 2)
         }
         override suspend fun forceFree(serial: String) {
+            forceDenied?.let { throw it }
             if (forceFail) throw RuntimeException("corral: refused")
             forced += serial
         }
         override suspend fun emulators(): List<AvdStatus> { emulatorsCalls++; return emulatorsResponse }
         override suspend fun emulatorStart(avd: String) {
+            startDenied?.let { throw it }
             if (startFail) throw RuntimeException("corral: emulator for $avd exited immediately: boom")
             started += avd
         }
         override suspend fun emulatorStop(avd: String, force: Boolean) {
+            stopDenied?.let { throw it }
             if (stopFail) throw RuntimeException("corral: $avd is leased by mcp:claude — free it first, or POST {\"force\":true}")
             stopped += avd to force
         }
@@ -92,11 +114,28 @@ class PoolViewModelTest {
         override fun capabilities(): Capabilities = caps
     }
 
-    private fun TestScope.newPool(api: FakeApi): Pair<PoolViewModel, AppViewModel> {
+    private fun TestScope.newPool(
+        api: FakeApi,
+        role: Role = Role.HOST,
+        clientLinkSource: ClientLinkSource? = null,
+        daemonLinkProbe: (suspend (CorralApi) -> ProbeOutcome)? = null,
+        recordFact: () -> RecordFact = { RecordFact.Absent },
+        urlSource: LinkSource = LinkSource.DEFAULT,
+    ): Pair<PoolViewModel, AppViewModel> {
         val app = AppViewModel(
-            { _, _ -> api }, tmpPrefs(), Prefs(), "http://x", "corral-ui", backgroundScope,
-        ) { testScheduler.currentTime }
-        return PoolViewModel({ api }, app, backgroundScope) { testScheduler.currentTime } to app
+            { _, _, _ -> api }, tmpPrefs(), Prefs(), "http://x", "corral-ui", urlSource, backgroundScope,
+            clock = { testScheduler.currentTime },
+        )
+        // The pre-row-104 suites describe a fully capable local console; state that role explicitly
+        // now that a fresh session is MONITOR until a daemon advertises authority.
+        app.onIntent(AppIntent.SetRole(role, RoleSource.DAEMON_CAPABILITY))
+        return PoolViewModel(
+            { api }, app, backgroundScope,
+            clientLinkSource = clientLinkSource,
+            daemonLinkProbe = daemonLinkProbe,
+            recordFact = recordFact,
+            clock = { testScheduler.currentTime },
+        ) to app
     }
 
     private fun tmpPrefs() = UiPrefs(createTempDirectory("poolvm").resolve("ui.conf"))
@@ -379,6 +418,77 @@ class PoolViewModelTest {
         assertNull(pool.state.value.confirmFree)
     }
 
+    @Test fun monitorRefusesForceFreeAndEmulators() = runTest {
+        val api = FakeApi(caps = Capabilities(true, true, true, true))
+        val (pool, _) = newPool(api, role = Role.MONITOR)
+        runCurrent()
+
+        pool.onIntent(PoolIntent.AskForceFree("dev1"))
+        assertNull(pool.state.value.confirmFree, "a MONITOR never even opens the force-free dialog")
+        pool.onIntent(PoolIntent.ConfirmForceFree)
+        pool.onIntent(PoolIntent.StartEmulator("Pixel6AVD"))
+        pool.onIntent(PoolIntent.StopEmulator("Pixel6AVD", force = true)); runCurrent()
+
+        assertTrue(api.forced.isEmpty(), "no force-free request left the console")
+        assertTrue(api.started.isEmpty(), "no emulator start request left the console")
+        assertTrue(api.stopped.isEmpty(), "no emulator stop request left the console")
+        assertTrue(pool.state.value.startingEmulators.isEmpty())
+        assertEquals(
+            Capabilities(false, false, false, false),
+            pool.state.value.capabilities,
+            "the state carries the role-intersected capabilities the composables hide by",
+        )
+    }
+
+    @Test fun hostWithFalseDaemonCapabilityStillRefusesThatControl() = runTest {
+        val api = FakeApi(
+            caps = Capabilities(
+                canForceFree = false, canSaveConfig = true, canControlEmulators = true, canInstallUpdate = true,
+            ),
+            emulatorsResponse = listOf(AvdStatus("Pixel6AVD", emptyList())),
+        )
+        val (pool, app) = newPool(api, role = Role.HOST)
+        runCurrent()
+
+        pool.onIntent(PoolIntent.AskForceFree("dev1"))
+        assertNull(pool.state.value.confirmFree, "HOST does not add a capability the daemon withheld")
+        pool.onIntent(PoolIntent.StartEmulator("Pixel6AVD")); runCurrent()
+        assertEquals(listOf("Pixel6AVD"), api.started, "a flag the daemon grants stays granted")
+        assertTrue(api.forced.isEmpty())
+        assertEquals(Role.HOST, app.state.value.role)
+    }
+
+    @Test fun screenshotDenialNeverDemotesOrRefuses() = runTest {
+        val api = FakeApi(
+            devicesResponse = devicesOf("dev1"),
+            statusResponse = StatusResponse(listOf(DeviceStatus("dev1", null)), "/adb"),
+        )
+        api.denied += "dev1"
+        api.denialReason = "corral: strict screenshots: dev1 is not leased by corral-ui"
+        val (pool, app) = newPool(api, role = Role.MONITOR)
+        runCurrent()
+        app.onIntent(AppIntent.Frame(hello)); runCurrent()
+
+        assertTrue(pool.state.value.denied, "the policy denial keeps its own state")
+        assertEquals(api.denialReason, pool.state.value.deniedReason)
+        assertEquals(Role.MONITOR, app.state.value.role)
+        assertFalse(app.state.value.refused, "a screenshot 403 is not a role refusal")
+    }
+
+    @Test fun forceFree403ForwardsDaemonRefusalWithoutDemoting() = runTest {
+        val api = FakeApi().apply { forceDenied = DaemonRefusedException(403, "corral: local only") }
+        val (pool, app) = newPool(api, role = Role.HOST)
+        runCurrent()
+        pool.onIntent(PoolIntent.AskForceFree("dev1"))
+        pool.onIntent(PoolIntent.ConfirmForceFree); runCurrent()
+
+        assertTrue(app.state.value.refused)
+        assertEquals(403, app.state.value.refusedStatus)
+        assertEquals("corral: local only", app.state.value.refusedReason)
+        assertEquals(Role.HOST, app.state.value.role, "the daemon's denial does not demote the console")
+        assertTrue(api.forced.isEmpty())
+    }
+
     @Test fun scrcpyFailureEmitsTheEffect() = runTest {
         val (pool, _) = newPool(FakeApi())
         pool.scrcpyFailed("dev1", "scrcpy not found (scrcpy)")
@@ -542,6 +652,58 @@ class PoolViewModelTest {
         runCurrent()
         app.onIntent(AppIntent.Frame(hello)); runCurrent()
         assertTrue(pool.state.value.doctor?.layers?.any { it.status == "fail" } == true)
+    }
+
+    @Test fun refreshDoctorFillsClientLinkEvenWhenTheDaemonDoctorIsDown() = runTest {
+        val api = FakeApi(doctorFail = true)
+        val source = ClientLinkSource {
+            Result.success(
+                "daemon: FAIL - unreachable at http://lab:8798 (the daemon runs on the daemon host)\n" +
+                    "adb server: FAIL - unreachable at tcp:127.0.0.1:15037 (Connection refused)",
+            )
+        }
+        val (pool, _) = newPool(
+            api,
+            clientLinkSource = source,
+            daemonLinkProbe = { ProbeOutcome.DaemonFailed("no answer within 1000 ms", timeout = true) },
+            recordFact = { RecordFact.Unusable },
+            urlSource = LinkSource.ENV,
+        )
+        runCurrent()
+        pool.onIntent(PoolIntent.RefreshDoctor); runCurrent()
+        val snapshot = pool.state.value.clientLink
+        assertNotNull(snapshot)
+        assertTrue(snapshot.available)
+        assertTrue(snapshot.lines.any { it.key == ClientLinkKey.RECORD && it.status == ClientLinkStatus.WARN })
+        assertTrue(snapshot.lines.any { it.key == ClientLinkKey.SOCKET_REACH && it.status == ClientLinkStatus.FAIL })
+        assertEquals(1, snapshot.lines.count { it.key == ClientLinkKey.DAEMON })
+        assertTrue(snapshot.lines.any { it.copy == ClientLinkCopy.DAEMON_TIMEOUT })
+        assertNull(pool.state.value.doctor, "the daemon-side fetch stays failed without touching the local facts")
+    }
+
+    @Test fun hostInstallLeavesTheClientLinkSurfaceOff() = runTest {
+        val api = FakeApi()
+        val (pool, _) = newPool(api, clientLinkSource = ClientLinkSource { Result.success("daemon: ok") })
+        runCurrent()
+        pool.onIntent(PoolIntent.RefreshDoctor); runCurrent()
+        assertNull(pool.state.value.clientLink, "no record and the default URL is a host install")
+    }
+
+    @Test fun aConnectedAgentMachineFillsClientLinkFromTheStatusPollWithoutASecondProbe() = runTest {
+        val api = FakeApi(statusResponse = StatusResponse(emptyList(), "/adb", version = "0.1.9"))
+        val source = ClientLinkSource { Result.success("adb server: ok (127.0.0.1:15037, version 41)") }
+        val (pool, app) = newPool(
+            api,
+            clientLinkSource = source,
+            recordFact = { RecordFact.Usable("lab:8798") },
+            urlSource = LinkSource.RECORD,
+        )
+        runCurrent()
+        app.onIntent(AppIntent.Frame(hello)); runCurrent()
+        val snapshot = pool.state.value.clientLink
+        assertNotNull(snapshot)
+        assertTrue(snapshot.lines.any { it.key == ClientLinkKey.DAEMON && it.copy == ClientLinkCopy.DAEMON_REACHABLE })
+        assertEquals(1, api.statusCalls, "the auto path reuses the status poll instead of probing again")
     }
 
     @Test fun theStatusPollCarriesTheDemoFlagIntoBothViewModels() = runTest {

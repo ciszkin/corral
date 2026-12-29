@@ -128,6 +128,30 @@ prompt (so the ancestry changes between calls), set `CORRAL_OWNER` to a stable n
 across commands — the gate only honours the lease of the owner that made it, so a drifting identity
 makes your own device read as someone else's.
 
+## On an agent machine (a device host)
+
+When the phone is on another machine, the client install points this one at that daemon:
+
+```sh
+./install.sh --client --url http://corral-lab:8798
+# loopback (SSH-tunnel) topology: name the forwarded adb port too
+./install.sh --client --url http://127.0.0.1:18798 --adb-socket tcp:127.0.0.1:15037
+```
+
+It writes `~/.config/corral/url` and, on POSIX, exports `CORRAL_URL` and `ADB_SERVER_SOCKET` in
+your shell rc; it installs the same `adb` wrapper, SDK shim (POSIX) and Gradle gate, and no
+daemon. The record carries **both** lines and everything reads them: the wrapper, the CLI,
+`corral doctor` and a leased child. So a headless process (Gradle daemon, IDE build, cron, a bare
+`ssh` command) works without sourcing an rc file. Precedence: a non-blank environment
+`CORRAL_URL`/`ADB_SERVER_SOCKET` wins, then the record, then `http://127.0.0.1:8798` with no
+socket override. A non-loopback host derives `ADB_SERVER_SOCKET=tcp:<host>:5037`. A loopback URL
+is a tunnel on a device host: its explicit `--adb-socket` value is used verbatim, and when no
+socket exists anywhere the wrapper and the CLI fail closed instead of quietly driving this
+machine's own adb server. The devices and leases are the host daemon's, and the gates
+still apply: a refused adb call is still a missing lease, not a reason to reach around the
+wrapper, the shim, `:5037` or `adb -H`. If `ADB_SERVER_SOCKET` names another host or port for a
+remote daemon, the CLI and the wrapper fail closed before adb runs.
+
 ## The gate — why an adb call can be refused
 
 Three independent layers enforce the lease on POSIX (two on Windows — there is no SDK `adb.exe`
@@ -177,8 +201,9 @@ model is cooperating agents, not a hostile local process:
 - `platform-tools/adb.real`, or any adb outside the SDK directory by absolute path: outside the
   shim, and outside the wrapper when it does not go through `PATH`.
 
-Identity is self-declared: a client states its owner and the daemon believes it. Corral is a rail
-against accidental collision, not an authentication boundary. Reaching for `adb.real` or `:5037` to
+On the local gate path identity is self-declared: a client states its owner and the daemon believes
+it. Corral's adb gates are a rail against accidental collision, not an authentication boundary (the
+HTTP/WS/MCP token boundary is separate — see `SECURITY.md`). Reaching for `adb.real` or `:5037` to
 get around a refusal breaks the one guarantee you are relying on — you may drive a device another
 session is mid-run on.
 

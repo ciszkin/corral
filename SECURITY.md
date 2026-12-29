@@ -9,17 +9,96 @@ issue for a security problem. There is no email address for reports.
 
 ## Threat model
 
-Identity in Corral is cooperative and self-declared: a client states who it is
-(`CORRAL_OWNER`, or a value derived from process ancestry) and the daemon
-believes it. It is a rail against accidental or unaware snooping on a shared
-host — keeping one agent session off another session's device — not an
+Corral has two modes, decided by one file. **Legacy-local mode** (no
+`~/.config/corral/access`) is the original cooperative world: identity is
+self-declared (`CORRAL_OWNER`, or a value derived from process ancestry) and the
+daemon believes it. That is a rail against accidental or unaware snooping on a
+shared host — keeping one agent session off another session's device — not an
 authentication mechanism, and it does not defend against a client that lies
-about its identity. Real separation would require issued tokens; that is
-recorded as future work and is not shipped.
+about its identity.
 
-The daemon binds `127.0.0.1` only, and the CLI talks to it over loopback. The daemon refuses any
-non-local `Host` header with `403`, so it is not reachable off-host and cannot
-be driven by DNS rebinding from a browser on the same machine.
+**Token mode** (the access file exists, which the installer creates) is
+Corral's authentication boundary: every HTTP route, the `/ws/events` upgrade
+and every `/mcp` call requires `Authorization: Bearer <token>`, including on
+loopback. Tokens are two daemon-generated 32-byte secrets in the 0600 file
+`~/.config/corral/access`:
+
+| principal | token key | what it may do |
+|---|---|---|
+| **rule** | `CORRAL_RULE_TOKEN` | everything a local owner does: leases, `PUT /api/config`, emulator control, `/mcp`, screenshots under the local policy |
+| **monitor** | `CORRAL_MONITOR_TOKEN` | read the eight-route monitor surface only (devices, status, doctor, queue, check, emulators-GET, update-GET, `/ws/events`); screenshots only with an explicit per-serial grant; no config, no leases, no emulator control, no `/mcp` |
+
+Authorisation is one deny-by-default interceptor over the application
+pipeline: authenticate first (`401`), then look the method+route up in an
+enumerated table (`403` for an unknown route or method even for rule), then
+check the principal's capability (`403`). `401` and `403` stay distinguishable.
+A monitor's screenshot decision is object-level: the requested serial must be
+listed in `CORRAL_MONITOR_SCREENSHOTS` (or `*`), and the cooperative `?owner=`
+query string is ignored for monitors — the installer-seeded `corral-ui`
+observer string grants a monitor nothing. Rotation is revocation:
+`corral access token rotate` rewrites one line, the daemon reloads it on the
+next request, tokens that vanished get `401`, and WS/MCP sessions bound to the
+old generation are closed.
+
+The mode itself is latched when the daemon starts, and only a restart changes
+it. An access file present at startup keeps the gate on for the life of the
+process: deleting the file at runtime does **not** fall back to legacy-local
+(the last loaded table stays in force, so existing tokens keep answering `401`
+or `403` exactly as before, and a fresh token only works once the file is back
+and the daemon has reloaded it). Starting with no access file is equally
+sticky — legacy-local until a restart — which is why a fresh install creates the
+file before the unit starts, and why enabling token mode on a running daemon
+means restarting it.
+
+The access file is the only persistent credential channel. Tokens are never persisted to
+`daemon.env`, `Environment=`, `corral-daemon.bat`, the Scheduled Task action or the daemon's or
+console's process environment; the Windows interactive console launcher `~/bin/corral-ui.bat`
+carries no token and no URL — it starts the detected absolute javaw with `start ""` and `-jar`
+on the installed `corral-ui-all.jar` and exits 0 at once (`start` masks a bad javaw path).
+Piped stdin for `--monitor-token-stdin` bypasses `start` and goes directly to that javaw binary,
+so the monitor token still reaches the console only transiently in memory. systemd's own `LoadCredential=` guidance is satisfied in
+substance by the 0600 home
+file (a credential-file bind mount is deferred hardening). The installer creates and fills the
+file (missing lines only) **before** activating the daemon service on both POSIX and Windows; on
+Windows it inherits the profile ACL rather than a POSIX `0600` mode bit, so restrict the profile
+as you would any profile-resident secret. A process that can read the file already has the
+daemon's full authority, which is why the two-role split matters: hand only the monitor token to
+a remote console. On the install command line the unattended value flags `--rule-token` and
+`--monitor-token` place the token in `install.sh`'s argv, which `ps`, `/proc/<pid>/cmdline` and
+shell history can observe — a weaker channel than the 0600 answers file (the documented channel)
+or the console's stdin handoff. The answers-file path keeps the token off the installer's command
+line and off internal helper-tool argv: internal helpers such as `awk` read it from the
+environment for that one invocation only while writing the 0600 file; the interactive
+`corral install` passes a prompted rule token to the child installer in its environment for that
+run only, not on the installer's command line.
+
+Only profile `both` (the device host) installs a daemon and therefore a service definition —
+the systemd user unit on POSIX or `corral-daemon.bat` plus the per-user `CorralDaemon` Scheduled
+Task on Windows; `agent` (`--client`) and `monitor` install no service, daemon or unit, and
+`--profile both --no-ui` is the daemon-only shape. On Windows the daemon runs as `javaw.exe`
+(falling back to `java.exe`) so an RDP session disconnect does not stop it, and its stdout and
+stderr (including startup refusals) append to `daemon.log` under the install home's `.corral`
+folder; the installer sets the task's `ExecutionTimeLimit` to `PT0S` (Windows' default 72 hours
+would stop the daemon). The log carries startup and SLF4J lines only, no tokens. The Windows console launcher `~/bin/corral-ui.bat`
+is installed for `monitor` and `both` with the UI only (no Start Menu or desktop entry in this
+release); `agent` installs no console or launcher. A platform-service interface inside the one
+installer engine owns install and uninstall for each OS, so POSIX never touches a Scheduled Task
+and Windows never touches a systemd unit or invokes `systemctl`.
+
+The console's role banner, hidden mutating controls and local `CORRAL_UI_ROLE`
+override are UX only, never a boundary: in token mode the daemon refuses the
+same mutating routes with `401`/`403` regardless of what the console shows. In
+legacy-local mode (no access file) those controls are a convention, as the
+console's "not enforced" banner says.
+
+The daemon binds `127.0.0.1` by default, and a local CLI talks to it over loopback.
+`CORRAL_BIND` can bind a trusted tailnet/LAN address instead (see CUTOVER.md,
+*Remote access over Tailscale (no SSH)*); the access-token gate stays mandatory there. The
+daemon's `Host` guard refuses with `403` any host that is not loopback, an IP literal assigned
+to one of the machine's interfaces, or the machine's own hostname (with or without domain
+suffix), so it cannot be driven by DNS rebinding from a browser. In token mode that guard is a
+second line: a tokenless request is `401` even from loopback, so a forwarding proxy cannot turn
+a monitor into a rule client.
 
 The lease gate is enforced in three independent layers on POSIX (two on Windows, where there is
 no SDK `adb.exe` shim), and each has a known bypass:
@@ -52,7 +131,128 @@ developer hits without meaning to:
 
 None of these layers — including the ones above — is a security boundary against
 a hostile local process; they are guardrails for cooperating agents and humans,
-and a client that goes around adb entirely is outside all of them.
+and a client that goes around adb entirely is outside all of them. The token
+gate described above is a different mechanism: it authenticates HTTP/WS/MCP
+callers, not adb traffic, and it does not change what a local process can do to
+the devices directly. The monitor token does not keep a machine with network
+reach to the adb server off the devices — the exec-time gates remain
+cooperative, and adb traffic is not token-gated.
+
+## A device host crosses the machine boundary
+
+A device host runs the gates and the CLI but no daemon; its agents reach a daemon on another
+machine over a transport the operator builds. The client install is cooperative in the same way
+the gates are: the `adb` wrapper and Gradle gate still run on the device host (and the SDK shim
+too on POSIX), and the CLI derives `ADB_SERVER_SOCKET` so adb talks to the host's adb server.
+
+In token mode the HTTP surface is a real boundary. The installer does **not** mint a client token:
+the daemon host generates the access file, and the operator copies its `CORRAL_RULE_TOKEN` to
+`~/.config/corral/access` (0600) on each trusted agent machine. The CLI, the `adb` wrapper, the
+console and MCP-over-HTTP all read that file and present the token. **Whoever holds the rule token
+is the rule boundary** — giving it to an untrusted machine re-creates the risks of remote device
+control without that model's protections. Grant only the monitor token where read-only is enough.
+
+Three paths cross the machine boundary without passing the client-side gates:
+
+- **direct `:5037` traffic** to the forwarded adb server — ddmlib clients, `adb -H`, a static adb
+  build, and scrcpy resolving its own adb. The `5037` forward is raw adb and carries no lease
+  check;
+- **an agent that ignores the wrapper, the shim and the Gradle gate**, for example an adb named
+  by an absolute path or another copy;
+- **a member of the VPN or tailnet who lies about their address or is compromised** — the ACL
+  trusts the network identity it is given.
+
+The daemon itself **has no built-in TLS listener**: the pinned Ktor CIO engine has no HTTPS
+(`CIOApplicationEngine` throws `UnsupportedOperationException: CIO Engine does not currently
+support HTTPS` for an SSL connector), so shipping a built-in TLS listener would mean either lying
+about transport or adding an engine dependency the plan did not budget. Remote access is either
+an operator TLS terminator — Caddy or nginx — in front of the loopback listener, or a direct
+`CORRAL_BIND` on a trusted private network (Tailscale/LAN) where the mesh supplies transport and
+ACLs; in both cases the bearer tokens gate every request, loopback included.
+`CORRAL_REMOTE_ENABLE=on` (the `daemon.env` / config key, default `off`)
+therefore fails fast at startup with an explanation rather than pretending a listener exists: with
+no usable rule+monitor tokens it refuses first and names the access file, and with both tokens
+present it still refuses because CIO has no HTTPS, naming the loopback-plus-terminator path. The
+supported deployments are:
+
+- Caddy automatic HTTPS (or nginx with an operator certificate) proxying to `127.0.0.1:8798`, with
+  `Authorization` forwarded untouched and the loopback `Host` preserved;
+- a direct tailnet bind: `CORRAL_BIND` set to the tailnet IP or host name (or `0.0.0.0` only on a
+  host whose every interface is a trusted private network). The `Host` guard still accepts only
+  loopback, local-interface IP literals, and the machine's own hostname; the token gate is
+  unchanged and mandatory. Never bind off-loopback without an access file (legacy-local mode);
+- the remote console connects to the proxy's `https://` name or the tailnet address and presents
+  the **monitor token**;
+- because tokenless loopback is `401` in token mode, a proxy that strips the header exposes
+  nothing. The residual risk is a proxy or an off-loopback `CORRAL_BIND` placed on a daemon with
+  **no access file** (legacy-local mode): that is exposed by construction, so run the installer
+  (it creates the file) before exposing it.
+
+Firewall rules are operator configuration and part of the exposure boundary:
+Corral never opens a host firewall hole. Scope any inbound allow rule to the minimum client set
+that needs the daemon (one operator's Tailscale IP, or a narrow LAN host range) on the daemon port
+(default
+`8798`), and bind `CORRAL_BIND` to the specific interface that network uses rather than
+`0.0.0.0`. The least-exposure example posture is one remote operator over Tailscale: bind the
+daemon's Tailscale IP and allow only that operator's Tailscale IP. Avoid combining a blanket
+`0.0.0.0` bind with an allow-any rule; see CUTOVER.md,
+[Reaching the daemon from other machines](CUTOVER.md#reaching-the-daemon-from-other-machines),
+for the commands and troubleshooting order. Check the host firewall's current default before
+relying on a scoped rule: Fedora and the RHEL family ship firewalld active, and Fedora
+Workstation's `FedoraWorkstation` zone already allows `1025-65535/tcp` from any source. On such a
+host remove the broad range or move the bound interface to a stricter zone, then add the rich
+rule with `--zone=<zone>`; the default zone may not be the interface's zone, and an unqualified
+rich rule lands in the default zone. A zone with `target: ACCEPT` and no catch-all reject/drop
+rich rule (`rule` with only optional `priority=...`, `log`/`audit`, and `reject`/`drop` with
+optional `type=...`/`limit value=...`, a `family=` matching the bind's address family, and no
+source, destination, port, service, protocol, ICMP, forward-port or masquerade element)
+accepts all traffic from any source; `corral doctor` warns
+`zone <zone> accepts all traffic from any source` and points to moving the interface to a
+stricter zone rather than a rich rule. A catch-all reject/drop rich rule (such as Fedora's
+`nm-shared` `rule priority="32767" reject`)
+closes the zone, so no target warning is printed. On Windows, `corral doctor` reports each
+active profile's `FirewallEnabled`, `BlockAllInboundTraffic` and `DefaultInboundAction` first
+and warns when the profile firewall is off, when `DefaultInboundAction` is allow (`1`), or when
+block all inbound is on; the default-allow warning reads
+`default inbound allow: the daemon is reachable from any source`. With a specific `CORRAL_BIND`
+only the bind interface's connection profile (`Get-NetConnectionProfile`) drives those warnings
+and their `(profile ...)` attribution; `0.0.0.0`/`::` and a failed mapping fall back to all
+active profiles. Allow-rule summaries in overridden states print as `info` with
+`(not in effect while ...)` instead of `ok`. Block rules follow the state logic too: firewall off
+makes them `info` with no fix, and under default-inbound allow a block rule decides for the
+port, so doctor suppresses the exposure warning. The fix then uses the default-action route in
+order: set the profile's default inbound action to Block (elevation needed:
+`Set-NetFirewallProfile -Profile <profile> -DefaultInboundAction Block`), remove or disable the
+block rule only after that, then add the scoped allow rule; alternatively narrow the block
+rule's RemoteAddress so it excludes the client. A rule remote scope of `Internet` counts as any
+source.
+
+Unattended installs (`install.sh --profile …, --answers-file`) keep the same credential boundary:
+the answers file is operator input at an explicit path, parsed (never sourced) and required to be
+mode `0600` on POSIX because it may carry tokens — delete it after the install. The rule token is
+supplied (or, on `both`, generated) and stored only in the 0600 access file; an `agent` install
+never mints a token and writes no access file unless one is supplied. The monitor token is never
+persisted (including on a monitor box) and is optional at install: a supplied one is shape-checked
+in memory only, no token reaches `daemon.env`, `Environment=`, a shim, the record or the process
+environment, and an unattended console launch supplies it on stdin via
+`--monitor-token-stdin`. Passing either token through the value flags instead of the answers file
+exposes it on `install.sh`'s argv (visible in `ps`, `/proc/<pid>/cmdline` and shell history), so
+the 0600 answers file is the documented channel (the answers-file path keeps the token off the
+installer's command line and off internal helper-tool argv, passing it to helpers such as `awk`
+only through the environment for that one invocation while writing the file). On Windows the same transient
+channel is `printf '%s\n' "$TOKEN" | "<javaw-path>" -jar "<ui-jar>" --monitor-token-stdin` (the
+javaw path pinned by the launcher; `<javaw-path>` and `<ui-jar>` are printed by the installer
+summary); the generated `corral-ui.bat` contains no token and no URL (the console reads the URL
+from the record), and uninstall removes it only while it carries the installer's marker.
+
+An optional `CORRAL_UDS_PATH` adds a POSIX-only Unix-socket listener locally; Windows keeps TCP
+loopback only and a Windows `daemon.env` carrying `CORRAL_UDS_PATH` is ignored with a named
+warning, falling back to the loopback TCP listener (no Unix-socket connector is ever created on
+Windows). The installer does not write `CORRAL_UDS_PATH` by default. `CORRAL_BIND` (default
+`127.0.0.1`) can bind a trusted tailnet/LAN address directly; run Corral on a
+Tailscale/WireGuard tailnet and treat the mesh as the host authenticator: the mesh authenticates
+machines and its ACLs restrict reach, the bearer token decides the role, and if neither a trusted
+tailnet/LAN nor TLS is acceptable, do not expose the daemon.
 
 ## The demo is a simulation
 

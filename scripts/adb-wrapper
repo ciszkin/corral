@@ -10,7 +10,95 @@ if [ "${BASH_VERSINFO:-0}" -lt 4 ]; then
   exit 1
 fi
 set -u
-CORRAL_URL=${CORRAL_URL:-http://127.0.0.1:8798}
+# Daemon URL precedence: env > ~/.config/corral/url (the installer-written record file) > loopback.
+# A blank env value counts as unset. The record file is scanned exactly as the CLI scans it: the
+# first CORRAL_URL= line with a usable value wins (blank and unparseable values are skipped, never
+# turned into a garbage host), a bare host:port gets http://, and comments are ignored.
+CORRAL_URL=${CORRAL_URL:-}
+# A record value is usable when it addresses a daemon host: a bracketed IPv6 literal ([::1],
+# [fd00::5]:8798) or a name that has no colon beyond an optional :port. Mirrors
+# CorralUrl.hasUsableAuthority, so both readers accept and skip the same lines.
+record_usable() {
+  local auth rest
+  [[ $1 == *://* ]] || return 1
+  auth=${1#*://}
+  auth=${auth%%/*}; auth=${auth%%\?*}; auth=${auth%%#*}   # cut path/query/fragment
+  auth=${auth##*@}                                        # cut userinfo
+  [[ -n $auth ]] || return 1
+  if [[ $auth == \[* ]]; then
+    rest=${auth#\[}
+    [[ $rest == *\]* && -n ${rest%%\]*} ]] || return 1    # a bracketed literal needs a host inside
+    rest=${auth#*\]}
+    [[ -z $rest || $rest == :* ]] || return 1             # ...and only an optional :port after it
+  else
+    rest=${auth#*:}
+    [[ $rest == "$auth" || $rest != *:* ]] || return 1    # more than one colon = bare IPv6 junk
+    [[ -n ${auth%%:*} ]] || return 1
+  fi
+}
+record_file="$HOME/.config/corral/url"
+record_present=0
+record_url=''
+record_socket=''
+if [[ -f "$record_file" && -r "$record_file" ]]; then
+  record_present=1
+  # A record path that exists but is a directory (or is unreadable) must be ignored silently: the
+  # regular-file guard keeps the loop from ever reading it, and the redirect's own failure (path
+  # removed between check and open) is silenced so a plain `adb` call never prints bash noise.
+  # Both lines are read with the CLI's rules: trim, skip comments/blank, scheme-default and
+  # usability-check the URL, take the first non-blank socket. They are retained even when the
+  # environment supplies the URL, but only a record-supplied URL may use the record's socket.
+  while IFS= read -r rline || [[ -n $rline ]]; do
+    rline=${rline%$'\r'}                              # tolerate a CRLF file (edited on Windows)
+    rline=${rline#"${rline%%[![:space:]]*}"}          # the key may be indented (the CLI trims too)
+    if [[ -z $record_url && $rline == CORRAL_URL=* ]]; then
+      rline=${rline#CORRAL_URL=}
+      rline=${rline#"${rline%%[![:space:]]*}"}
+      rline=${rline%"${rline##*[![:space:]]}"}
+      [[ -n $rline ]] || continue                     # a blank value is skipped, like the CLI
+      [[ $rline == *://* ]] || rline="http://$rline"  # scheme-default a bare host:port, as the CLI
+      record_usable "$rline" || continue              # unparseable: skip, never a garbage host
+      record_url=$rline
+    elif [[ -z $record_socket && $rline == ADB_SERVER_SOCKET=* ]]; then
+      rline=${rline#ADB_SERVER_SOCKET=}
+      rline=${rline#"${rline%%[![:space:]]*}"}
+      rline=${rline%"${rline##*[![:space:]]}"}
+      [[ -n $rline ]] || continue
+      record_socket=$rline
+    fi
+  done 2>/dev/null < "$record_file"
+fi
+url_source=default
+if [[ -z ${CORRAL_URL//[[:space:]]/} ]]; then
+  CORRAL_URL=''
+  if [[ -n $record_url ]]; then
+    CORRAL_URL=$record_url
+    url_source=record
+  else
+    CORRAL_URL=http://127.0.0.1:8798
+  fi
+else
+  url_source=env
+fi
+# Env socket > record socket. The record's line is honoured when the record supplied the URL, or
+# when the environment names the SAME URL (a headless tunnel process that exports the recorded URL
+# but no socket). A DIFFERENT environment URL does not inherit it: the socket was written for
+# another address, and silently borrowing it would point adb at the wrong tunnel.
+adb_socket_effective=${ADB_SERVER_SOCKET:-}
+# A blank value counts as unset, the same rule CORRAL_URL uses above: `ADB_SERVER_SOCKET="   "`
+# names no socket (the CLI's isNotBlank check treats it as unset), so it must not count as one here
+# and must fall through to the record's line exactly as an unset value does.
+[[ -z ${adb_socket_effective//[[:space:]]/} ]] && adb_socket_effective=''
+if [[ -z $adb_socket_effective ]]; then
+  # Scheme-default the env URL exactly as the CLI does before comparing it with the record's.
+  env_url_normalized=$CORRAL_URL
+  [[ $env_url_normalized == *://* ]] || env_url_normalized="http://$env_url_normalized"
+  if [[ $url_source == record ]]; then
+    adb_socket_effective=$record_socket
+  elif [[ $url_source == env && $record_present == 1 && -n $record_url && $env_url_normalized == "$record_url" ]]; then
+    adb_socket_effective=$record_socket
+  fi
+fi
 # the real adb: explicit CORRAL_REAL_ADB, else the adb.real sibling when this script is
 # installed as the SDK shim (platform-tools/adb), else the default SDK path.
 REAL_ADB=${CORRAL_REAL_ADB:-}
@@ -62,6 +150,85 @@ done < "$CORRAL_RULES"
 # `bash.exe` entry still skips a bare `bash`. The padding keeps the `*" $key "*` match exact.
 shell_list=" $(normalize_list "$shell_list") "
 init_list=" $(normalize_list "$init_list") "
+
+# ADB_SERVER_SOCKET must name the daemon host: with a remote CORRAL_URL the devices live behind
+# that host's adb server, so adb has to talk to it. A loopback/empty host is a local install — the
+# local server is already the right one, so nothing changes. An explicitly set socket is accepted
+# only when it is EXACTLY tcp:<daemon host>:5037 (host case-insensitive); anything else — another
+# host, another port, another scheme — fails closed rather than silently driving a stale local
+# server.
+adb_socket_derived=''
+url_host=${CORRAL_URL#*://}                  # drop the scheme when present
+url_host=${url_host%%/*}                     # drop any path
+url_host=${url_host##*@}                     # drop any userinfo
+case $url_host in
+  \[*\]*) url_host=${url_host%%\]*}; url_host=${url_host#\[};;   # [::1]:8798 -> ::1
+  *:*:*) ;;                                                    # a bare IPv6 literal keeps its colons
+  *:*) url_host=${url_host%%:*};;                              # host:port -> host
+esac
+# The loopback test is deliberately more tolerant than the printed host: DNS names and hex are
+# case-insensitive (LOCALHOST == localhost), a trailing root dot names the same host (localhost.),
+# and an IPv4-mapped IPv6 loopback is the same local address, whether spelled ::ffff:127.0.0.1,
+# ::ffff:0.0.0.0 or in hex (::ffff:7f00:1, ::ffff:0:0). Anything else stays remote and fail-closed.
+host_key=${url_host,,}
+host_key=${host_key%.}
+case $host_key in
+  ''|localhost|127.*|::1|0.0.0.0|::ffff:127.*|::ffff:0.0.0.0|::ffff:7f*|::ffff:0:0)
+    # A loopback URL on a plain host install means the local adb server is already the right one.
+    # When the URL comes from the record, or from the environment on a machine with a record file,
+    # it is a tunnel to the daemon host. Its socket (env, else the record's line when the two URLs
+    # agree) is the correct one. With no socket — including an env URL that differs from the
+    # record's — the tunnel target is unknowable and this machine's own :5037 is exactly wrong, so
+    # fail closed instead of silently driving the local server.
+    if [[ $url_source == record ]] || [[ $url_source == env && $record_present == 1 ]]; then
+      if [[ -z $adb_socket_effective ]]; then
+        if [[ $url_source == env && -n $record_url && $env_url_normalized != "$record_url" ]]; then
+          # Byte-for-byte the CLI's envUrlMismatchMessage (AdbServer.kt): the record may name a
+          # loopback URL WITH a socket, so say what is actually wrong — the environment overrides
+          # the record, so its socket is not used — and name both fixes.
+          printf 'corral: CORRAL_URL (%s) differs from the record'"'"'s (%s), so the record'"'"'s ADB_SERVER_SOCKET is not used — export ADB_SERVER_SOCKET matching the environment URL, or unset CORRAL_URL to use the record, failing closed.\n' \
+            "$CORRAL_URL" "$record_url" >&2
+        else
+          # Byte-for-byte the CLI's clientSocketMissingMessage (AdbServer.kt): both readers must say
+          # the same one line for the same record, naming the socket and the fix.
+          printf 'corral: this device host'"'"'s record (%s) names a loopback CORRAL_URL (%s) but no ADB_SERVER_SOCKET — the tunnel'"'"'s adb server is unknown; add ADB_SERVER_SOCKET=tcp:<host>:<port> to the record or export it, failing closed.\n' \
+            "$record_file" "$CORRAL_URL" >&2
+        fi
+        exit 1
+      fi
+      ADB_SERVER_SOCKET=$adb_socket_effective
+      export ADB_SERVER_SOCKET
+    fi
+    ;;
+  *)
+    # an IPv6 host must sit inside brackets in tcp:[host]:5037, or the socket parse splits on its colons
+    if [[ $url_host == *:* ]]; then socket_hint="[$url_host]"; else socket_hint=$url_host; fi
+    if [[ -z $adb_socket_effective ]]; then
+      ADB_SERVER_SOCKET="tcp:$socket_hint:5037"
+      export ADB_SERVER_SOCKET
+      adb_socket_derived=1
+    else
+      # exact acceptance: only tcp:<daemon host>:5037 passes, compared case-insensitively with any
+      # bracket pair stripped so tcp:[::1]:5037 and tcp:Corral-Lab:5037 spell the same host.
+      socket_host=''; socket_port=''
+      if [[ $adb_socket_effective == tcp:* ]]; then
+        socket_host=${adb_socket_effective#tcp:}
+        socket_port=${socket_host##*:}
+        socket_host=${socket_host%:*}
+        case $socket_host in
+          \[*\]*) socket_host=${socket_host#\[}; socket_host=${socket_host%\]};;   # [::1] -> ::1
+        esac
+      fi
+      if [[ $adb_socket_effective != tcp:* || $socket_port != 5037 || ${socket_host,,} != "${url_host,,}" ]]; then
+        printf 'corral: ADB_SERVER_SOCKET (%s) does not point at the daemon host (%s) — failing closed. Unset it or set it to tcp:%s:5037 so adb acts on the host'"'"'s devices.\n' \
+          "$adb_socket_effective" "$url_host" "$socket_hint" >&2
+        exit 1
+      fi
+      ADB_SERVER_SOCKET=$adb_socket_effective
+      export ADB_SERVER_SOCKET
+    fi
+  ;;
+esac
 
 # Walk up the process tree from $PPID; the first non-shell ancestor is the agent.
 # /proc only (Linux): comm and starttime there match the CLI byte for byte. Where /proc is
@@ -127,17 +294,71 @@ deny() { printf 'corral: %s\nLease it first:\n  corral lease -- <cmd>\n  ser=$(c
 
 # The daemon runs as a user systemd unit on POSIX, a per-user Scheduled Task on Windows; naming
 # systemctl on Windows is a dead end (the CLI's doctor prints the same platform-appropriate hint).
+# A device host (a record file exists) runs no daemon of its own: name the daemon host and the
+# tunnel instead, matching the CLI's daemonDownHint.
 daemon_hint() {
+  if [[ $record_present -eq 1 ]]; then
+    printf 'the daemon runs on the daemon host, not this device host - check the tunnel/transport to it'
+    return
+  fi
   case "$(uname -s 2>/dev/null || true)" in
     MINGW*|MSYS*|CYGWIN*) printf 'schtasks /query /tn CorralDaemon' ;;
     *) printf 'systemctl --user status corral' ;;
   esac
 }
 
+# Bearer: the access file the daemon and every local client share (~/.config/corral/access).
+# A legacy-local install has no file (the daemon needs no token); token mode sends the rule token.
+# Read with the same tolerant KEY=VALUE grammar the Kotlin loader uses: trim, strip a '#' comment,
+# tolerate CRLF, unquote one matching pair. An unreadable/absent file simply means "no token".
+access_file="$HOME/.config/corral/access"
+rule_token=''
+if [[ -f "$access_file" && -r "$access_file" ]]; then
+  while IFS= read -r aline || [[ -n $aline ]]; do
+    aline=${aline%$'\r'}
+    aline=${aline%%#*}
+    aline=${aline#"${aline%%[![:space:]]*}"}
+    [[ $aline == CORRAL_RULE_TOKEN=* ]] || continue
+    rule_token=${aline#CORRAL_RULE_TOKEN=}
+    rule_token=${rule_token#"${rule_token%%[![:space:]]*}"}
+    rule_token=${rule_token%"${rule_token##*[![:space:]]}"}
+    if [[ ${#rule_token} -ge 2 && ( $rule_token == \"*\" || $rule_token == \'*\' ) ]]; then
+      rule_token=${rule_token:1:${#rule_token}-2}
+    fi
+  done 2>/dev/null < "$access_file"
+fi
+# The token is handed to curl through a config on stdin (`-K -`), never on the command line: a
+# local user can read argv via ps or /proc/<pid>/cmdline for the whole 5s request. The token is
+# base64url, but escape backslash/quote so a hand-edited value cannot break the config syntax.
+curl_token_config() {
+  local safe=${rule_token//\\/\\\\}
+  safe=${safe//\"/\\\"}
+  printf 'header = "Authorization: Bearer %s"\n' "$safe"
+}
+
 if [[ -n $serial ]]; then
-  resp=$(curl -sfG --max-time 5 --data-urlencode "serial=$serial" --data-urlencode "owner=$OWNER" "$CORRAL_URL/api/check" 2>/dev/null) \
-    || deny "daemon unreachable at $CORRAL_URL — failing closed (no daemon, no leasing). Start it: $(daemon_hint)"
-  grep -q '"allowed":true' <<<"$resp" || deny "lease check failed for $serial: $resp"
+  unreachable="daemon unreachable at $CORRAL_URL — failing closed (no daemon, no leasing). Start it: $(daemon_hint)"
+  [[ -n $adb_socket_derived ]] && unreachable="$unreachable (adb server: $ADB_SERVER_SOCKET)"
+  # Read the status instead of curl -f: 401/403 are auth answers, not an unreachable daemon.
+  if [[ -n $rule_token ]]; then
+    curl_out=$(curl_token_config | curl -s -K - -G --max-time 5 -w $'\n%{http_code}' \
+      --data-urlencode "serial=$serial" --data-urlencode "owner=$OWNER" "$CORRAL_URL/api/check" 2>/dev/null)
+  else
+    curl_out=$(curl -s -G --max-time 5 -w $'\n%{http_code}' \
+      --data-urlencode "serial=$serial" --data-urlencode "owner=$OWNER" "$CORRAL_URL/api/check" 2>/dev/null)
+  fi
+  curl_rc=$?
+  http_code=${curl_out##*$'\n'}
+  resp=${curl_out%$'\n'*}
+  if [[ $curl_rc -ne 0 || -z $http_code || $http_code == 000 ]]; then
+    deny "$unreachable"
+  fi
+  case $http_code in
+    401) deny "no or wrong access token (~/.config/corral/access; copy the daemon host's CORRAL_RULE_TOKEN)";;
+    403) deny "this token's role may not do that";;
+    200) grep -q '"allowed":true' <<<"$resp" || deny "lease check failed for $serial: $resp";;
+    *) deny "daemon answered HTTP $http_code: $resp";;
+  esac
 elif [[ -n $sub ]] && [[ ! $readonly_list == *" $sub "* ]]; then
   deny "no device pinned (no -s, no ANDROID_SERIAL)"
 fi

@@ -1,6 +1,7 @@
 package dev.corral.ui
 
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -17,7 +18,11 @@ import androidx.compose.ui.window.isTraySupported
 import androidx.compose.ui.window.rememberWindowState
 import dev.corral.ui.app.AppScreen
 import dev.corral.ui.app.AppViewModel
+import dev.corral.ui.app.roleOverride
 import dev.corral.ui.config.ConfigViewModel
+import dev.corral.ui.config.LocalConsoleWindow
+import dev.corral.ui.data.ClientRecord
+import dev.corral.ui.data.LinkResolver
 import dev.corral.ui.data.Prefs
 import dev.corral.ui.data.UiPrefs
 import dev.corral.ui.di.CorralModules
@@ -44,6 +49,9 @@ import java.awt.Window as AwtWindow
 import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
 import java.awt.image.BufferedImage
+import java.io.BufferedReader
+import java.nio.charset.StandardCharsets
+import java.nio.file.Path
 import java.util.Locale
 
 fun main(args: Array<String>) {
@@ -53,15 +61,46 @@ fun main(args: Array<String>) {
     val prefsStore = UiPrefs()
     val stored = prefsStore.load()
     pinEnglishLocale()
-    val url = argUrl ?: envUrl ?: stored.url
+    val defaultUrl = Prefs().url
+    val resolution = LinkResolver.resolve(
+        argUrl,
+        envUrl,
+        LinkResolver.readRecordUrl(Path.of(System.getProperty("user.home"), ".config", "corral", "url")),
+        stored.url.takeIf { it != defaultUrl },
+        defaultUrl,
+    )
+    val url = resolution.url
     val owner = envOwner ?: stored.owner
     val sessionType = System.getenv("XDG_SESSION_TYPE")
     val currentDesktop = System.getenv("XDG_CURRENT_DESKTOP")
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    // A local console presents the rule token from the shared 0600 access file; a remote one types
+    // its monitor token in the connection editor, in memory only (ui.conf is not 0600). Row 110's
+    // transient launch channel passes a monitor token on stdin: read it into memory and never fall
+    // back to a persisted file when the flag was given.
+    val accessToken = if (args.toList().contains("--monitor-token-stdin")) {
+        val token = readMonitorTokenFromStdin()
+        if (token == null) {
+            System.err.println(
+                "corral: monitor token required - --monitor-token-stdin read no token (EOF or blank); " +
+                    "nothing was persisted or read from a fallback file"
+            )
+            exitProcess(1)
+        }
+        token
+    } else {
+        readAccessRuleToken()
+    }
     val koin = startKoin {
         modules(
             CorralModules.dataModule(scope, stored, prefsStore),
-            CorralModules.vmModule({ baseUrl, ownerName -> CorralClient(baseUrl, ownerName) }, url, owner),
+            CorralModules.vmModule(
+                { baseUrl, ownerName, sessionToken -> CorralClient(baseUrl, ownerName, sessionToken) },
+                url, owner, resolution.source, roleOverride(System.getenv("CORRAL_UI_ROLE")),
+                record = ClientRecord(),
+                env = System.getenv(),
+                initialToken = accessToken.orEmpty(),
+            ),
         )
     }.koin
     val app = koin.get<AppViewModel>()
@@ -137,22 +176,24 @@ fun main(args: Array<String>) {
                 }
             }
             CorralTheme(state.useDark) {
-                AppScreen(
-                    app, pool, config, listState,
-                    onQuit = {
-                        saveGeometry(prefsStore, app.state.value.prefs, awtWindow, offsetX, offsetY)
-                        exitApplication()
-                    },
-                    scrcpy = { serial -> scrcpy.launch(serial) },
-                )
+                CompositionLocalProvider(LocalConsoleWindow provides window) {
+                    AppScreen(
+                        app, pool, config, listState,
+                        onQuit = {
+                            saveGeometry(prefsStore, app.state.value.prefs, awtWindow, offsetX, offsetY)
+                            exitApplication()
+                        },
+                        scrcpy = { serial -> scrcpy.launch(serial) },
+                    )
+                }
             }
         }
     }
     } catch (e: Throwable) {
         System.err.println(
             "corral: the console could not start (${e.javaClass.simpleName}" +
-                (e.cause?.let { ": ${it.javaClass.simpleName}" } ?: "") + ") — a known cause is " +
-                "Skiko failing on very new JDKs; try running under JDK 17–21 and report the stack below")
+                (e.cause?.let { ": ${it.javaClass.simpleName}" } ?: "") + ") - a known cause is " +
+                "Skiko failing on very new JDKs; try running under JDK 17 - 21 and report the stack below")
         e.printStackTrace()
         exitProcess(1)
     }
@@ -160,6 +201,18 @@ fun main(args: Array<String>) {
 
 internal fun pinEnglishLocale() {
     Locale.setDefault(Locale.ENGLISH)
+}
+
+/**
+ * Row 110: read one monitor-token line from stdin for the transient launch channel. The value is
+ * returned for the console's in-memory session only; EOF/blank returns null so the caller can exit
+ * with an actionable message instead of falling back to a file or environment token.
+ */
+internal fun readMonitorTokenFromStdin(
+    reader: BufferedReader = System.`in`.bufferedReader(StandardCharsets.UTF_8),
+): String? {
+    val line = runCatching { reader.readLine() }.getOrNull() ?: return null
+    return line.removeSuffix("\r").trim().takeIf { it.isNotEmpty() }
 }
 
 private fun saveGeometry(

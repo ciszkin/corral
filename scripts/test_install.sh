@@ -5500,6 +5500,12 @@ check "docs: SECURITY links the reachability section and scopes firewall rules t
   "grep -qF '](CUTOVER.md#reaching-the-daemon-from-other-machines)' '$DOCDIR/SECURITY.md' && grep -qF 'minimum client set' '$DOCDIR/SECURITY.md' && grep -qF 'least-exposure' '$DOCDIR/SECURITY.md' && grep -qF 'never opens a host firewall hole' '$DOCDIR/SECURITY.md'"
 check "docs: SECURITY's CUTOVER reachability link names a real section" \
   grep -qxF 'reaching-the-daemon-from-other-machines' <<< "$doc_anchors"
+# Machine whitelist (tailnet trust): the trust model, storage grammar, matching rules and
+# revocation scope must stay stated in SECURITY, and the operator surface in CUTOVER.
+check "docs: SECURITY documents whitelist.d exact-IP matching, loopback exclusion and delist revocation" bash -c \
+  "grep -qF 'whitelist.d' '$DOCDIR/SECURITY.md' && grep -qF 'exact IP' '$DOCDIR/SECURITY.md' && grep -qF 'loopback' '$DOCDIR/SECURITY.md' && grep -qF 'delist' '$DOCDIR/SECURITY.md' && grep -qF 'X-Forwarded-For' '$DOCDIR/SECURITY.md' && grep -qF 'valid bearer' '$DOCDIR/SECURITY.md' && grep -qF 'CORRAL_MACHINE_IP' '$DOCDIR/SECURITY.md'"
+check "docs: CUTOVER documents corral machines add/enable/disable/remove and when bearer tokens are still required" bash -c \
+  "grep -qF 'corral machines add' '$DOCDIR/CUTOVER.md' && grep -qF 'corral machines list' '$DOCDIR/CUTOVER.md' && grep -qF 'corral machines show' '$DOCDIR/CUTOVER.md' && grep -qF 'corral machines enable' '$DOCDIR/CUTOVER.md' && grep -qF 'corral machines disable' '$DOCDIR/CUTOVER.md' && grep -qF 'corral machines remove' '$DOCDIR/CUTOVER.md' && grep -qF 'X-Forwarded-For' '$DOCDIR/CUTOVER.md' && grep -qF 'bearer token' '$DOCDIR/CUTOVER.md' && grep -qF 'zero-migration' '$DOCDIR/CUTOVER.md' && grep -qF 'Machines' '$DOCDIR/CUTOVER.md'"
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 exit "$fail"

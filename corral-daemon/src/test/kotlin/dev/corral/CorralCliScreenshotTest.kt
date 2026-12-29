@@ -38,6 +38,7 @@ class CorralCliScreenshotTest {
         png: ByteArray,
         provenanceStatus: Int,
         provenanceBody: String,
+        provenanceDelayMs: Long = 0,
         block: (String) -> Unit,
     ) {
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
@@ -49,6 +50,7 @@ class CorralCliScreenshotTest {
                 exchange.sendResponseHeaders(200, png.size.toLong())
                 exchange.responseBody.use { it.write(png) }
             } else if (path.endsWith("/build-provenance")) {
+                if (provenanceDelayMs > 0) Thread.sleep(provenanceDelayMs)
                 val bytes = provenanceBody.toByteArray(StandardCharsets.UTF_8)
                 exchange.responseHeaders.add("Content-Type", "application/json")
                 exchange.sendResponseHeaders(provenanceStatus, bytes.size.toLong())
@@ -89,6 +91,23 @@ class CorralCliScreenshotTest {
             assertEquals(provenanceJson, body, "sidecar must carry the response body verbatim")
             assertTrue("\"1.2.3\"" in body && "\"1.2.4\"" in body, "sidecar must carry expected and installed versions: $body")
             assertTrue("\"42\"" in body && "\"43\"" in body, "sidecar must carry expected and installed codes: $body")
+        }
+    }
+
+    @Test fun slowProvenanceWithinWorstCaseStillWritesComparisonSidecar() {
+        val home = createTempDirectory("cli-screenshot-prov-slow")
+        val out = home.resolve("x.png")
+        // One 3 s dumpsys per tracked package, up to 4 packages: 6 s is past the old 5 s bound
+        // and well inside the new 17 s one.
+        withDaemon(png, 200, provenanceJson, provenanceDelayMs = 6000) { url ->
+            val r = runCli(home, url, listOf("screenshot", "dev1", "--out", out.toString()))
+            assertEquals(0, r.rc, "screenshot rc; stdout=${r.out} stderr=${r.err}")
+            assertContentEquals(png, Files.readAllBytes(out), "PNG bytes")
+            val sidecar = Path.of(out.toString() + ".provenance.json")
+            assertTrue(Files.exists(sidecar), "sidecar must exist at $sidecar")
+            val body = Files.readString(sidecar)
+            assertTrue("\"error\"" !in body, "slow provenance must not degrade to an error sidecar: $body")
+            assertEquals(provenanceJson, body, "sidecar must carry the slow response body verbatim")
         }
     }
 

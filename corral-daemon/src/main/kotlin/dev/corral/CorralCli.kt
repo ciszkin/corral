@@ -1162,8 +1162,41 @@ object CorralCli {    // A record file means this is a device host (client mode)
         } catch (e: IOException) {
             System.err.println("corral: cannot write $out (${e.message})"); exitProcess(1)
         }
+        writeProvenanceSidecar(serial, out)
         println("$out (${resp.body().size} bytes)")
         exitProcess(0)
+    }
+
+    /**
+     * Record the device's build provenance beside the PNG (DN-1). The screenshot is already
+     * written, so a provenance failure is recorded in the sidecar and warned on stderr, never
+     * allowed to change the exit code: provenance is observational data.
+     */
+    private fun writeProvenanceSidecar(serial: String, out: String) {
+        val sidecar = Path.of("$out.provenance.json")
+        val (body, error) = try {
+            val r = sendGet(
+                "/api/devices/${URLEncoder.encode(serial, StandardCharsets.UTF_8)}/build-provenance",
+                DAEMON_CALL_TIMEOUT_SECONDS,
+            )
+            if (r.statusCode() == 200) r.body() to null
+            else null to "HTTP ${r.statusCode()}: ${r.body()}"
+        } catch (e: Exception) {
+            null to (e.message ?: e.javaClass.simpleName)
+        }
+        val text = body ?: corralJson.encodeToString(JsonObject(mapOf(
+            "serial" to JsonPrimitive(serial),
+            "checkedAt" to JsonPrimitive(System.currentTimeMillis()),
+            "error" to JsonPrimitive(error!!.replace('\n', ' ').replace('\r', ' ')),
+        )))
+        try {
+            Files.writeString(sidecar, text)
+        } catch (e: Exception) {
+            System.err.println("corral: cannot write provenance sidecar $sidecar (${e.message})")
+        }
+        if (error != null) {
+            System.err.println("corral: provenance sidecar failed: ${error.replace('\n', ' ').replace('\r', ' ')}")
+        }
     }
 
     /**

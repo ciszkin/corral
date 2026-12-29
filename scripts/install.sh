@@ -7,6 +7,13 @@ set -u
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
+# The multi-frame Windows icon shipped beside install.sh (scripts/corral.ico in a checkout, the
+# bundle root in a release). register_windows_app copies it into the install root for DisplayIcon
+# and the shortcuts; a missing file warns without failing the install.
+ICON_SRC="$SCRIPT_DIR/corral.ico"
+# Windows app registration outcome, set by register_windows_app and read by the Windows summaries.
+APP_REG_STATE=""
+APP_REG_REASON=""
 TARGET_HOME="${HOME:-}"
 
 JAVA_ARG=""
@@ -2710,6 +2717,142 @@ replace_file() { # replace_file <src> <dst> <label> [mode]
   fi
 }
 
+# Git Bash rewrites native-program arguments that start with `/` (e.g. `/v` and `/d` here) into
+# paths. These two switches are the documented opt-out, the same guard schtasks_run uses.
+reg_run() { MSYS2_ARG_CONV_EXCL='*' MSYS_NO_PATHCONV=1 reg.exe "$@"; }
+
+# Register Corral as an installed per-user Windows app: an Add/Remove Programs entry under
+# HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Corral for EVERY non-sandbox install
+# (both, agent and monitor profiles), and Start Menu + desktop shortcuts only when a console
+# launcher exists (want_ui and not the agent profile - an agent install has no console). Runs after
+# the artifacts are installed and before the closing summary. Failures are WARNING lines and never
+# make the install exit non-zero; the summary reports APP_REG_STATE/APP_REG_REASON honestly.
+register_windows_app() {
+  [[ $IS_WINDOWS -eq 1 && $SANDBOX -eq 0 && ${UNINSTALL:-0} -eq 0 ]] || return 0
+  APP_REG_STATE=failed
+  APP_REG_REASON=""
+
+  local key='HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Corral'
+  local home_w target_w ico_w uninst_w ui_target_w bash_bin bash_w
+  local arp_ok=1 arp_reason="" shortcuts_ok=0 shortcut_reason=""
+  home_w=$(win_path "$CORRAL_HOME")
+  target_w=$(win_path "$TARGET_HOME")
+  ico_w="$home_w\\corral.ico"
+  uninst_w="$home_w\\install.sh"
+  ui_target_w="$target_w\\bin\\corral-ui.bat"
+
+  # The files the ARP entry points at: UninstallString runs the installed installer --uninstall, and
+  # DisplayIcon names the installed icon. Atomic replace keeps a re-run idempotent; a failure is
+  # reported and the rest of the registration continues.
+  if [[ -f "$ICON_SRC" ]]; then
+    if ! replace_file "$ICON_SRC" "$CORRAL_HOME/corral.ico" "corral.ico"; then
+      echo "WARNING: app registration: corral.ico was not registered (could not copy the bundle's corral.ico)"
+    fi
+  else
+    echo "WARNING: app registration: corral.ico was not registered (bundle is missing corral.ico)"
+  fi
+  if ! replace_file "$SCRIPT_DIR/install.sh" "$CORRAL_HOME/install.sh" "install.sh"; then
+    echo "WARNING: app registration: the uninstaller was not registered (could not copy install.sh)"
+  fi
+
+  # The values are written one reg.exe call each so a failure names the value. HKCU needs no
+  # elevation; NoModify/NoRepair hide the Modify/Repair buttons because updates go through install.sh.
+  bash_bin=$(command -v bash 2>/dev/null || true)
+  bash_w=""
+  [[ -n "$bash_bin" ]] && bash_w=$(win_path "$bash_bin")
+  local -a reg_v=(DisplayName Publisher DisplayIcon InstallLocation)
+  local -a reg_t=(REG_SZ REG_SZ REG_SZ REG_SZ)
+  local -a reg_d=("Corral" "ciszkin" "$ico_w" "$target_w")
+  if [[ -n "$bash_w" ]]; then
+    reg_v+=(UninstallString)
+    reg_t+=(REG_SZ)
+    reg_d+=("\"$bash_w\" \"$uninst_w\" --uninstall")
+  else
+    echo "WARNING: app registration: UninstallString was not registered (bash not found)"
+    arp_ok=0
+    arp_reason="bash not found"
+  fi
+  reg_v+=(NoModify NoRepair)
+  reg_t+=(REG_DWORD REG_DWORD)
+  reg_d+=(1 1)
+  local i reg_rc
+  for ((i=0; i<${#reg_v[@]}; i++)); do
+    reg_run add "$key" /v "${reg_v[$i]}" /t "${reg_t[$i]}" /d "${reg_d[$i]}" /f >/dev/null 2>&1
+    reg_rc=$?
+    if [[ $reg_rc -ne 0 ]]; then
+      echo "WARNING: app registration: Add/Remove Programs entry was not registered (reg.exe add ${reg_v[$i]} exit $reg_rc)"
+      arp_ok=0
+      arp_reason="Add/Remove Programs entry was not registered (reg.exe add ${reg_v[$i]} exit $reg_rc)"
+      break
+    fi
+  done
+
+  # Shortcuts need a console launcher. The agent profile has none, --no-ui leaves none, and a failed
+  # launcher write leaves none; in each case the ARP entry still stands and no shortcut is invented.
+  if [[ $arp_ok -eq 1 ]] && want_ui && [[ "$PROFILE" != agent ]]; then
+    if [[ ! -f "$BIN_DIR/corral-ui.bat" ]]; then
+      echo "WARNING: app registration: shortcuts were not registered (no corral-ui.bat launcher)"
+      shortcut_reason="no corral-ui.bat launcher"
+    elif cmd_unspellable "$ui_target_w" || cmd_unspellable "$ico_w" || cmd_unspellable "$target_w"; then
+      echo "WARNING: app registration: shortcuts were not registered (a path contains a \" or a %NAME% pair)"
+      shortcut_reason="a path contains a \" or a %NAME% pair"
+    else
+      local ps="" sm_script dk_script ps_rc
+      for ps in powershell.exe powershell pwsh.exe pwsh; do
+        if command -v "$ps" >/dev/null 2>&1; then break; fi
+        ps=""
+      done
+      if [[ -z "$ps" ]]; then
+        echo "WARNING: app registration: shortcuts were not registered (PowerShell not found)"
+        shortcut_reason="PowerShell not found"
+      else
+        # Every path literal goes through ps_quote (single-quoted PowerShell string), so spaces, $,
+        # &, % and ' in the install path cannot change the script. Start Menu gets a Corral folder.
+        sm_script="\$d = Join-Path ([Environment]::GetFolderPath('Programs')) 'Corral'; New-Item -ItemType Directory -Force -Path \$d | Out-Null; \$s = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path \$d 'Corral.lnk')); \$s.TargetPath = $(ps_quote "$ui_target_w"); \$s.IconLocation = $(ps_quote "$ico_w"); \$s.WorkingDirectory = $(ps_quote "$target_w"); \$s.Save()"
+        dk_script="\$s = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path ([Environment]::GetFolderPath('Desktop')) 'Corral.lnk')); \$s.TargetPath = $(ps_quote "$ui_target_w"); \$s.IconLocation = $(ps_quote "$ico_w"); \$s.WorkingDirectory = $(ps_quote "$target_w"); \$s.Save()"
+        "$ps" -NoProfile -Command "$sm_script" >/dev/null 2>&1
+        ps_rc=$?
+        if [[ $ps_rc -eq 0 ]]; then
+          "$ps" -NoProfile -Command "$dk_script" >/dev/null 2>&1
+          ps_rc=$?
+        fi
+        if [[ $ps_rc -ne 0 ]]; then
+          echo "WARNING: app registration: Start Menu and desktop shortcuts were not registered (powershell exit $ps_rc)"
+          shortcut_reason="powershell exit $ps_rc"
+        else
+          shortcuts_ok=1
+        fi
+      fi
+    fi
+  fi
+
+  if [[ $arp_ok -eq 0 ]]; then
+    APP_REG_STATE=failed
+    APP_REG_REASON="$arp_reason"
+  elif [[ $shortcuts_ok -eq 1 ]]; then
+    APP_REG_STATE=both
+  elif [[ -n "$shortcut_reason" ]]; then
+    APP_REG_STATE=arp-shortcuts-failed
+    APP_REG_REASON="$shortcut_reason"
+  else
+    APP_REG_STATE=arp
+  fi
+  return 0
+}
+
+# One line in each Windows closing summary describing what register_windows_app achieved. POSIX
+# summaries never call this (their output stays byte-identical); on a Windows sandbox nothing is
+# registered and the line says so.
+print_app_reg_summary() {
+  case "${APP_REG_STATE:-}" in
+    both) echo "  App registration: Start Menu + desktop shortcuts, Add/Remove Programs entry";;
+    arp) echo "  App registration: Add/Remove Programs entry (no console launcher, so no shortcuts)";;
+    arp-shortcuts-failed) echo "  App registration: Add/Remove Programs entry only (Start Menu and desktop shortcuts were NOT registered: ${APP_REG_REASON:-unknown})";;
+    failed) echo "  App registration: NOT registered (${APP_REG_REASON:-unknown})";;
+    *) echo "  App registration: not registered (sandbox install: --home $TARGET_HOME != \$HOME)";;
+  esac
+}
+
 # Append one export line to a shell rc file unless its marker is already there: a re-run never
 # duplicates it, and a host that already exports the value is left with its own line.
 append_rc_line() { # append_rc_line <rc> <marker> <line> <label> -> 0 when it appended
@@ -3168,11 +3311,13 @@ if [[ $CLIENT_MODE -eq 1 ]]; then
   fi
 
   suggest_companions
+  register_windows_app
 
   echo
   echo "==> Installed the corral device host to $TARGET_HOME:"
   if [[ $IS_WINDOWS -eq 1 ]]; then
     echo "  CLI + adb wrapper: $BIN_DIR/corral.bat, $BIN_DIR/adb-wrapper.bat"
+    print_app_reg_summary
   else
     echo "  CLI + adb wrapper: $BIN_DIR/corral, $BIN_DIR/adb"
   fi
@@ -3243,12 +3388,14 @@ if [[ $PROFILE == monitor ]]; then
       || { echo "ERROR: cannot write $TARGET_HOME/.config/corral/url." >&2; exit 1; }
   fi
   suggest_companions
+  register_windows_app
 
   echo
   echo "==> Installed the corral monitor to $TARGET_HOME:"
   if [[ $IS_WINDOWS -eq 1 ]]; then
     echo "  console jar: $CORRAL_HOME/corral-ui-all.jar"
-    echo "  console launcher: ~/bin/corral-ui.bat (runs the installed jar with the detected JDK; no Start Menu entry)"
+    echo "  console launcher: ~/bin/corral-ui.bat (runs the installed jar with the detected JDK)"
+    print_app_reg_summary
   else
     echo "  console: $BIN_DIR/corral-ui (jar in $CORRAL_HOME)"
   fi
@@ -3461,6 +3608,7 @@ write_shell_exports
 service_activate
 
 suggest_companions
+register_windows_app
 
 if [[ $IS_WINDOWS -eq 1 ]]; then
   echo
@@ -3567,6 +3715,7 @@ if [[ $IS_WINDOWS -eq 1 ]]; then
       fi
       ;;
   esac
+  print_app_reg_summary
   echo "NOT done on Windows:"
   echo "  - no POSIX corral/adb shim (an extensionless 'adb' on the Windows PATH would shadow the real adb.exe)"
   echo "  - no systemd unit and no systemctl call (a per-user Scheduled Task runs the daemon instead)"
@@ -3575,7 +3724,7 @@ if [[ $IS_WINDOWS -eq 1 ]]; then
       echo "  - no corral-ui.bat launcher (it was NOT written; see the error above)"
       echo "    start the console instead: \"$JAVA_BIN\" -jar \"$CORRAL_HOME/corral-ui-all.jar\""
     else
-      echo "  - no POSIX corral-ui shim, no app-grid launcher and no Start Menu entry"
+      echo "  - no POSIX corral-ui shim and no app-grid launcher"
       echo "    (the Windows console launcher is ~/bin/corral-ui.bat)"
     fi
   else

@@ -93,6 +93,90 @@ EOF
   chmod +x "$STUB/stat"
 fi
 chmod +x "$FAKE_ADB" "$FAKE_JAVA" "$STUB/systemctl" "$STUB/uname"
+# Registry stub (Task 5): every simulated-Windows install must resolve reg.exe to this suite's stub,
+# never the host's C:\Windows\System32\reg.exe, or a row would write the operator's real HKCU
+# Uninstall key. It logs every invocation to $REG_LOG (default $TMP/reg.log) and keeps the values in
+# a TSV store ($REG_STORE) so rows and Task 6's uninstall ownership check can read them back.
+# Installed into $STUB right here (the backstop on every row's PATH from the first install) and
+# copied into every Windows stub dir by ps_stub (F1 audit below).
+cat > "$TMP/reg-stub.sh" <<EOF
+#!/bin/sh
+REGLOG=\${REG_LOG:-$TMP/reg.log}
+STORE=\${REG_STORE:-$TMP/reg-store.tsv}
+printf '%s\n' "\$0 \$*" >> "\$REGLOG"
+cmd=\${1:-}
+[ \$# -gt 0 ] && shift
+case "\$cmd" in
+  add|set)
+    key=\${1:-}; [ \$# -gt 0 ] && shift
+    name=""; type=""; data=""
+    while [ \$# -gt 0 ]; do
+      case "\$1" in
+        /v) name=\${2:-}; shift 2 2>/dev/null || break;;
+        /t) type=\${2:-}; shift 2 2>/dev/null || break;;
+        /d) data=\${2:-}; shift 2 2>/dev/null || break;;
+        /f) shift;;
+        *) shift;;
+      esac
+    done
+    if [ "\${REG_FAIL:-0}" = 1 ]; then
+      echo "ERROR: Access is denied." >&2
+      exit 1
+    fi
+    [ -f "\$STORE" ] || : > "\$STORE"
+    _RK="\$key" _RN="\$name" awk -F '\t' 'BEGIN{k=ENVIRON["_RK"]; n=ENVIRON["_RN"]} !(\$1 == k && \$2 == n)' "\$STORE" > "\$STORE.tmp" && mv -f "\$STORE.tmp" "\$STORE"
+    printf '%s\t%s\t%s\t%s\n' "\$key" "\$name" "\$type" "\$data" >> "\$STORE"
+    exit 0;;
+  query)
+    key=\${1:-}; [ \$# -gt 0 ] && shift
+    want=""
+    while [ \$# -gt 0 ]; do
+      case "\$1" in
+        /v) want=\${2:-}; shift 2 2>/dev/null || break;;
+        *) shift;;
+      esac
+    done
+    if [ "\${REG_QUERY_FAIL:-0}" = 1 ] || [ ! -f "\$STORE" ]; then
+      echo "ERROR: The system was unable to find the specified registry key or value." >&2
+      exit 1
+    fi
+    if [ -n "\$want" ]; then
+      _RK="\$key" _RN="\$want" awk -F '\t' 'BEGIN{k=ENVIRON["_RK"]; n=ENVIRON["_RN"]} \$1 == k && \$2 == n { f = 1 } END { exit !f }' "\$STORE" || {
+        echo "ERROR: The system was unable to find the specified registry key or value." >&2
+        exit 1
+      }
+    else
+      _RK="\$key" awk -F '\t' 'BEGIN{k=ENVIRON["_RK"]} \$1 == k { f = 1 } END { exit !f }' "\$STORE" || {
+        echo "ERROR: The system was unable to find the specified registry key or value." >&2
+        exit 1
+      }
+    fi
+    case "\$key" in
+      HKCU\\\\*) printf 'HKEY_CURRENT_USER%s\n' "\${key#HKCU}";;
+      HKLM\\\\*) printf 'HKEY_LOCAL_MACHINE%s\n' "\${key#HKLM}";;
+      *) printf '%s\n' "\$key";;
+    esac
+    if [ -n "\$want" ]; then
+      _RK="\$key" _RN="\$want" awk -F '\t' 'BEGIN{k=ENVIRON["_RK"]; n=ENVIRON["_RN"]} \$1 == k && \$2 == n { printf "    %s    %s    %s\n", \$2, \$3, \$4 }' "\$STORE"
+    else
+      _RK="\$key" awk -F '\t' 'BEGIN{k=ENVIRON["_RK"]} \$1 == k { printf "    %s    %s    %s\n", \$2, \$3, \$4 }' "\$STORE"
+    fi
+    exit 0;;
+  delete)
+    key=\${1:-}; [ \$# -gt 0 ] && shift
+    if [ "\${REG_DELETE_FAIL:-0}" = 1 ] || [ ! -f "\$STORE" ] || \
+       ! _RK="\$key" awk -F '\t' 'BEGIN{k=ENVIRON["_RK"]} \$1 == k { f = 1 } END { exit !f }' "\$STORE"; then
+      echo "ERROR: The system was unable to find the specified registry key or value." >&2
+      exit 1
+    fi
+    _RK="\$key" awk -F '\t' 'BEGIN{k=ENVIRON["_RK"]} \$1 != k' "\$STORE" > "\$STORE.tmp" && mv -f "\$STORE.tmp" "\$STORE"
+    echo "The operation completed successfully."
+    exit 0;;
+esac
+exit 0
+EOF
+chmod +x "$TMP/reg-stub.sh"
+cp "$TMP/reg-stub.sh" "$STUB/reg.exe"; chmod +x "$STUB/reg.exe"
 : > "$TMPHOME/.bashrc"
 
 # Sandbox the child env: HOME is both exported and passed via --home (belt and braces).
@@ -1157,6 +1241,7 @@ PSLOG=\${PS_LOG:-$TMP/powershell.log}
 KILLED=\${PS_KILLED:-$TMP/powershell-killed}
 QCOUNT=\${PS_QUERY_COUNT:-$TMP/powershell-queries}
 ESCAPES=\${PS_ESCAPES:-$TMP/powershell-escapes}
+SHORTCUTS=\${PS_SHORTCUTS:-$TMP/ps-shortcuts.tsv}
 JARNAME=\${CORRAL_DAEMON_JAR:-corral-daemon-all.jar}
 printf '%s\n' "\$*" >> "\$PSLOG"
 cmd="\$*"
@@ -1180,6 +1265,17 @@ jarof() { # jarof <command line> <jar name>
   printf '%s' "\$_j"
 }
 case "\$cmd" in
+  *CreateShortcut*)
+    # Task 5 app registration: record the shortcut path and fields in a TSV table so uninstall rows
+    # (Task 6) can check ownership without a real WScript.Shell. The full command is already logged.
+    [ "\${PS_CREATE_FAIL:-0}" = 1 ] && exit 1
+    dest=Desktop
+    case "\$cmd" in *"GetFolderPath('Programs')"*) dest=Programs;; esac
+    tgt=\$(printf '%s\n' "\$cmd" | sed -n "s/.*TargetPath = '\([^']*\)'.*/\1/p")
+    ico=\$(printf '%s\n' "\$cmd" | sed -n "s/.*IconLocation = '\([^']*\)'.*/\1/p")
+    wd=\$(printf '%s\n' "\$cmd" | sed -n "s/.*WorkingDirectory = '\([^']*\)'.*/\1/p")
+    printf '%s\tCorral.lnk\t%s\t%s\t%s\n' "\$dest" "\$tgt" "\$ico" "\$wd" >> "\$SHORTCUTS"
+    exit 0;;
   *Stop-Process*)
     ids=\${cmd#*Stop-Process -Id }; ids=\${ids%% *}
     printf 'stop root=%s\n' "\${CORRAL_INSTALL_ROOT:-<unset>}" >> "\$PSLOG"
@@ -1268,12 +1364,20 @@ chmod +x "$TMP/powershell-stub.sh"
 # every other Windows run resolved the host's real one and its uninstall path killed the operator's
 # daemon. ps_stub puts a copy in EVERY dir below, and $STUB (always on PATH second) is the backstop.
 # The audit block at the end of this suite fails if a stub dir is ever added without one.
+reg_stub() { # reg_stub <dir>...: mirror ps_stub for reg.exe (Task 5 app registration)
+  local d
+  for d in "$@"; do
+    mkdir -p "$d"
+    cp "$TMP/reg-stub.sh" "$d/reg.exe" && chmod +x "$d/reg.exe"
+  done
+}
 ps_stub() { # ps_stub <dir>...
   local d
   for d in "$@"; do
     mkdir -p "$d"
     cp "$TMP/powershell-stub.sh" "$d/powershell.exe" && chmod +x "$d/powershell.exe"
   done
+  reg_stub "$@"
 }
 ps_stub "$STUB" "$FL_STUB" "$SF_STUB"
 : > "$TMP/powershell-escapes"
@@ -3654,7 +3758,7 @@ check "uninstall rm-fail: exits 0" test "$rcrf" -eq 0
 check "uninstall rm-fail: ~/.corral is NOT listed as removed" bash -c \
   "! grep '^Removed:' '$TMP/rmfail-uninstall.log' | grep -qF '~/.corral'"
 check "uninstall rm-fail: the summary names what survived and why" bash -c \
-  "grep -q '~/.corral could NOT be removed (still holds: corral-daemon-all.jar' '$TMP/rmfail-uninstall.log' && grep -q 'Device or resource busy' '$TMP/rmfail-uninstall.log' && [ -e '$RM_HOME/.corral/corral-daemon-all.jar' ]"
+  "grep -q '~/.corral could NOT be removed (still holds: .*corral-daemon-all.jar' '$TMP/rmfail-uninstall.log' && grep -q 'Device or resource busy' '$TMP/rmfail-uninstall.log' && [ -e '$RM_HOME/.corral/corral-daemon-all.jar' ]"
 check "uninstall rm-fail: the verified daemon stop is still claimed" bash -c \
   "grep '^Removed:' '$TMP/rmfail-uninstall.log' | grep -qF 'Scheduled Task CorralDaemon (daemon stopped)'"
 
@@ -3903,6 +4007,17 @@ ps_host=$(printf '%s\n' "$ps_audit_dirs" | while IFS= read -r d; do
 done)
 check "windows stubs: PATH resolution in EVERY stub dir lands on the suite's stub, never the host's (F1)" \
   test -z "$ps_host"
+# Task 5 app registration calls reg.exe on every non-sandbox Windows install. The same F1 rule
+# applies: a stub dir that resolves the host's C:\Windows\System32\reg.exe would write the operator's
+# real HKCU Uninstall key. $STUB carries the backstop copy from the first install; this asserts no
+# stub dir's PATH can reach the host binary.
+reg_host=$(printf '%s\n' "$ps_audit_dirs" | while IFS= read -r d; do
+  [ -n "$d" ] || continue
+  r=$(env PATH="$d:$STUB:$PATH" bash -c 'command -v reg.exe' 2>/dev/null)
+  case "$r" in "$TMP"/*) ;; *) printf '%s->%s ' "$d" "${r:-none}";; esac
+done)
+check "windows stubs: PATH resolution of reg.exe in EVERY stub dir lands on the suite's stub, never the host's (F1)" \
+  test -z "$reg_host"
 
 # The suite's own guard, proved rather than hoped for: the stub REFUSES a stop that carries no
 # CORRAL_INSTALL_ROOT at all, or a pid whose JAR (not whose command line) is outside the install
@@ -5698,6 +5813,133 @@ if command -v script >/dev/null 2>&1; then
 else
   echo "skip companions: no script(1) on this host - PTY rows (selection/confirmation) skipped" >&2
 fi
+
+# ===== registration: Windows app registration (ARP + Start Menu/desktop shortcuts) =============
+# Task 5: a non-sandbox Windows install registers Corral in HKCU Uninstall (Add/Remove Programs) for
+# every profile (both, agent, monitor), and creates Start Menu + desktop shortcuts only when a
+# console launcher exists (want_ui and profile != agent). The reg.exe and powershell.exe stubs sit
+# first on PATH ($WIN_STUB plus the $STUB backstop, whose copies were installed before the first
+# install), so no row can reach the host's real reg.exe or powershell.exe. reg.exe logs to
+# $TMP/reg.log and stores values in $TMP/reg-store.tsv; PowerShell logs to $TMP/ps.log (PS_LOG) and
+# records shortcuts in $TMP/ps-shortcuts.tsv (PS_SHORTCUTS).
+REG="$TMP/registration"; mkdir -p "$REG"
+reg_reset() { rm -f "$TMP/reg.log" "$TMP/ps.log" "$TMP/reg-store.tsv" "$TMP/ps-shortcuts.tsv"; }
+reg_win_run() { # reg_win_run <home> <log> [args...]
+  local home="$1" log="$2"; shift 2
+  env HOME="$home" PATH="$WIN_STUB:$STUB:$PATH" PS_LOG="$TMP/ps.log" CORRAL_UI_JAR="$UI_JAR" \
+    bash "$SRC/install.sh" --java "$FAKE_JAVA" --adb "$home/Android/Sdk/platform-tools/adb" \
+    --jar "$JAR" --home "$home" "$@" </dev/null >"$log" 2>&1
+}
+
+REG_BOTH_HOME="$TMP/reg-home-both"; profile_home "$REG_BOTH_HOME"
+reg_reset
+reg_win_run "$REG_BOTH_HOME" "$REG/both.log" --profile both --ui; rc_reg_both=$?
+dump_on_fail "$rc_reg_both" "$REG/both.log"
+REG_BOTH_HOME_W=$(winp "$REG_BOTH_HOME")
+check "registration: Windows install writes the HKCU Uninstall values" bash -c \
+  "[ '$rc_reg_both' -eq 0 ] && \
+   grep -qF 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Corral' '$TMP/reg.log' && \
+   grep -F '/v DisplayName' '$TMP/reg.log' | grep -qF 'Corral' && \
+   grep -F '/v DisplayName' '$TMP/reg.log' | grep -qF 'REG_SZ' && \
+   grep -F '/v Publisher' '$TMP/reg.log' | grep -qF 'ciszkin' && \
+   grep -F '/v DisplayIcon' '$TMP/reg.log' | grep -qF 'corral.ico' && \
+   grep -F '/v DisplayIcon' '$TMP/reg.log' | grep -qF '$REG_BOTH_HOME_W' && \
+   grep -F '/v InstallLocation' '$TMP/reg.log' | grep -qF '$REG_BOTH_HOME_W' && \
+   grep -F '/v UninstallString' '$TMP/reg.log' | grep -qF 'bash' && \
+   grep -F '/v UninstallString' '$TMP/reg.log' | grep -qF 'install.sh' && \
+   grep -F '/v UninstallString' '$TMP/reg.log' | grep -qF -- '--uninstall' && \
+   grep -F '/v UninstallString' '$TMP/reg.log' | grep -qF '$REG_BOTH_HOME_W' && \
+   grep -F '/v NoModify' '$TMP/reg.log' | grep -qF '/t REG_DWORD /d 1' && \
+   grep -F '/v NoRepair' '$TMP/reg.log' | grep -qF '/t REG_DWORD /d 1' && \
+   [ -f '$REG_BOTH_HOME/.corral/corral.ico' ] && \
+   [ -f '$REG_BOTH_HOME/.corral/install.sh' ] && \
+   cmp -s '$SRC/corral.ico' '$REG_BOTH_HOME/.corral/corral.ico' && \
+   cmp -s '$SRC/install.sh' '$REG_BOTH_HOME/.corral/install.sh'"
+check "registration: Start Menu and desktop shortcuts target corral-ui.bat with the corral.ico icon" bash -c \
+  "grep -F \"GetFolderPath('Programs')\" '$TMP/ps.log' | grep -F 'Corral.lnk' | grep -F 'CreateShortcut' | grep -F 'TargetPath' | grep -qF 'corral-ui.bat' && \
+   grep -F \"GetFolderPath('Programs')\" '$TMP/ps.log' | grep -F 'Corral.lnk' | grep -F 'CreateShortcut' | grep -F 'IconLocation' | grep -qF 'corral.ico' && \
+   grep -F \"GetFolderPath('Programs')\" '$TMP/ps.log' | grep -F 'Corral.lnk' | grep -F 'WorkingDirectory' | grep -qF '$REG_BOTH_HOME_W' && \
+   grep -F \"GetFolderPath('Desktop')\" '$TMP/ps.log' | grep -F 'Corral.lnk' | grep -F 'CreateShortcut' | grep -F 'TargetPath' | grep -qF 'corral-ui.bat' && \
+   grep -F \"GetFolderPath('Desktop')\" '$TMP/ps.log' | grep -F 'Corral.lnk' | grep -F 'CreateShortcut' | grep -F 'IconLocation' | grep -qF 'corral.ico' && \
+   grep -F \"GetFolderPath('Desktop')\" '$TMP/ps.log' | grep -F 'Corral.lnk' | grep -F 'WorkingDirectory' | grep -qF '$REG_BOTH_HOME_W' && \
+   grep -F \"Join-Path ([Environment]::GetFolderPath('Programs')) 'Corral'\" '$TMP/ps.log' | grep -qF 'New-Item -ItemType Directory -Force' && \
+   grep -qF 'WScript.Shell' '$TMP/ps.log' && \
+   grep '^Programs' '$TMP/ps-shortcuts.tsv' | grep -qF 'corral-ui.bat' && \
+   grep '^Programs' '$TMP/ps-shortcuts.tsv' | grep -qF 'corral.ico' && \
+   grep '^Desktop' '$TMP/ps-shortcuts.tsv' | grep -qF 'corral-ui.bat' && \
+   grep '^Desktop' '$TMP/ps-shortcuts.tsv' | grep -qF 'corral.ico'"
+
+REG_SB_OTHER="$TMP/reg-home-other"; profile_home "$REG_SB_OTHER"
+REG_SB_HOME="$TMP/reg-home-sandbox"; profile_home "$REG_SB_HOME"
+reg_reset
+env HOME="$REG_SB_OTHER" PATH="$WIN_STUB:$STUB:$PATH" PS_LOG="$TMP/ps.log" CORRAL_UI_JAR="$UI_JAR" \
+  bash "$SRC/install.sh" --java "$FAKE_JAVA" --adb "$REG_SB_HOME/Android/Sdk/platform-tools/adb" \
+  --jar "$JAR" --home "$REG_SB_HOME" --profile both --ui \
+  </dev/null >"$REG/sandbox.log" 2>&1; rc_reg_sb=$?
+dump_on_fail "$rc_reg_sb" "$REG/sandbox.log"
+check "registration: sandbox performs no registry or shortcut writes" bash -c \
+  "[ '$rc_reg_sb' -eq 0 ] && [ ! -s '$TMP/reg.log' ] && [ ! -s '$TMP/ps.log' ] && \
+   [ ! -e '$TMP/ps-shortcuts.tsv' ] && [ ! -e '$REG_SB_HOME/.corral/corral.ico' ] && \
+   [ ! -e '$REG_SB_HOME/.corral/install.sh' ]"
+
+REG_AG_HOME="$TMP/reg-home-agent"; profile_home "$REG_AG_HOME"
+reg_reset
+reg_win_run "$REG_AG_HOME" "$REG/agent.log" --profile agent --url "http://corral-lab:8798"; rc_reg_ag=$?
+dump_on_fail "$rc_reg_ag" "$REG/agent.log"
+check "registration: agent profile registers ARP but creates no shortcuts" bash -c \
+  "[ '$rc_reg_ag' -eq 0 ] && \
+   grep -qF 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Corral' '$TMP/reg.log' && \
+   grep -F '/v DisplayName' '$TMP/reg.log' | grep -qF 'Corral' && \
+   grep -F '/v UninstallString' '$TMP/reg.log' | grep -qF -- '--uninstall' && \
+   [ -f '$REG_AG_HOME/.corral/install.sh' ] && [ -f '$REG_AG_HOME/.corral/corral.ico' ] && \
+   [ ! -s '$TMP/ps.log' ] && [ ! -e '$TMP/ps-shortcuts.tsv' ] && \
+   grep -qF 'App registration: Add/Remove Programs entry (no console launcher, so no shortcuts)' '$REG/agent.log'"
+
+REG_FAIL_HOME="$TMP/reg-home-regfail"; profile_home "$REG_FAIL_HOME"
+reg_reset
+env HOME="$REG_FAIL_HOME" PATH="$WIN_STUB:$STUB:$PATH" PS_LOG="$TMP/ps.log" REG_FAIL=1 \
+  CORRAL_UI_JAR="$UI_JAR" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
+  --adb "$REG_FAIL_HOME/Android/Sdk/platform-tools/adb" --jar "$JAR" --home "$REG_FAIL_HOME" \
+  --profile both --ui </dev/null >"$REG/regfail.log" 2>&1; rc_reg_fail=$?
+dump_on_fail "$rc_reg_fail" "$REG/regfail.log"
+check "registration: reg.exe failure warns and keeps exit 0" bash -c \
+  "[ '$rc_reg_fail' -eq 0 ] && grep -qF 'WARNING: app registration' '$REG/regfail.log' && \
+   grep -qF 'App registration: NOT registered' '$REG/regfail.log' && \
+   [ ! -s '$TMP/reg-store.tsv' ] && ! grep -qF 'Corral.lnk' '$TMP/ps.log' 2>/dev/null"
+
+REG_POS_HOME="$TMP/reg-home-posix"; profile_home "$REG_POS_HOME"
+reg_reset
+env HOME="$REG_POS_HOME" PATH="$STUB:$PATH" PS_LOG="$TMP/ps.log" CORRAL_UI_JAR="$UI_JAR" \
+  bash "$SRC/install.sh" --java "$FAKE_JAVA" --adb "$REG_POS_HOME/Android/Sdk/platform-tools/adb" \
+  --jar "$JAR" --home "$REG_POS_HOME" --profile both --ui \
+  </dev/null >"$REG/posix.log" 2>&1; rc_reg_pos=$?
+dump_on_fail "$rc_reg_pos" "$REG/posix.log"
+check "registration: POSIX install never calls reg.exe or powershell.exe for registration" bash -c \
+  "[ '$rc_reg_pos' -eq 0 ] && [ ! -s '$TMP/reg.log' ] && [ ! -s '$TMP/ps.log' ] && \
+   [ ! -e '$REG_POS_HOME/.corral/corral.ico' ] && [ ! -e '$REG_POS_HOME/.corral/install.sh' ] && \
+   ! grep -qF 'App registration:' '$REG/posix.log'"
+
+REG_MON_HOME="$TMP/reg-home-monitor"; profile_home "$REG_MON_HOME"
+reg_reset
+reg_win_run "$REG_MON_HOME" "$REG/mon.log" --profile monitor --ui; rc_reg_mon=$?
+dump_on_fail "$rc_reg_mon" "$REG/mon.log"
+check "registration: monitor profile registers ARP and creates shortcuts" bash -c \
+  "[ '$rc_reg_mon' -eq 0 ] && \
+   grep -qF 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Corral' '$TMP/reg.log' && \
+   grep -F '/v DisplayName' '$TMP/reg.log' | grep -qF 'Corral' && \
+   grep -F \"GetFolderPath('Programs')\" '$TMP/ps.log' | grep -F 'Corral.lnk' | grep -qF 'corral-ui.bat' && \
+   grep -F \"GetFolderPath('Desktop')\" '$TMP/ps.log' | grep -F 'Corral.lnk' | grep -qF 'corral-ui.bat' && \
+   [ -f '$REG_MON_HOME/.corral/corral.ico' ] && [ -f '$REG_MON_HOME/.corral/install.sh' ] && \
+   grep -qF 'App registration: Start Menu + desktop shortcuts, Add/Remove Programs entry' '$REG/mon.log' && \
+   grep -qF 'console launcher: ~/bin/corral-ui.bat (runs the installed jar with the detected JDK)' '$REG/mon.log' && \
+   ! grep -qF 'no Start Menu entry' '$REG/mon.log' && \
+   [ ! -e '$REG_MON_HOME/.corral/corral-daemon-all.jar' ]"
+
+check "registration: Windows summary names the App registration outcome" bash -c \
+  "grep -qF 'App registration: Start Menu + desktop shortcuts, Add/Remove Programs entry' '$REG/both.log' && \
+   grep -qF 'App registration: Add/Remove Programs entry (no console launcher, so no shortcuts)' '$REG/agent.log' && \
+   ! grep -qF 'no Start Menu entry' '$REG/both.log' && \
+   ! grep -qF 'no Start Menu entry' '$REG/agent.log'"
 
 # ===== review 43 §3: the README's cutover links must resolve where the README is =====
 # README.md is shipped verbatim in the bundle, so its [CUTOVER.md](CUTOVER.md#updates) link has to

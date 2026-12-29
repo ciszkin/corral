@@ -29,6 +29,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.jsonArray
@@ -2290,6 +2291,445 @@ class ApiTest {
         val reason: CloseReason? = withTimeout(5000) { session.closeReason.await() }
         assertEquals(CloseReason.Codes.VIOLATED_POLICY, reason?.knownReason)
         assertEquals("corral: events not configured", reason?.message)
+    }
+
+    // ---- /api/whoami machine identity and machine:admin capability -------------------------
+
+    private val apiRuleToken = "rule-token-aaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    private val apiMonitorToken = "monitor-token-bbbbbbbbbbbbbbbbbbbbbbbbb"
+
+    private fun apiAccessFile(): Path {
+        val path = createTempDirectory("api-access").resolve("access")
+        Files.writeString(path, "${AccessFile.RULE_KEY}=$apiRuleToken\n${AccessFile.MONITOR_KEY}=$apiMonitorToken\n")
+        return path
+    }
+
+    private fun apiWhitelistDir(): Path = createTempDirectory("api-whitelist").resolve("whitelist.d")
+
+    @Test fun legacyLocalWhoamiIsRuleWithNullMachineAndMachineAdmin() = withApi { c ->
+        val r = c.get("/api/whoami")
+        assertEquals(HttpStatusCode.OK, r.status)
+        val raw = Json.parseToJsonElement(r.bodyAsText()).jsonObject
+        assertEquals("rule", raw["role"]!!.jsonPrimitive.content)
+        assertTrue("machine" in raw, "whoami wire must carry machine: ${r.bodyAsText()}")
+        assertEquals(JsonNull, raw["machine"])
+        val caps = raw["capabilities"]!!.jsonObject
+        assertEquals(true, caps["machine:admin"]!!.jsonPrimitive.boolean)
+        assertEquals(true, caps["config:write"]!!.jsonPrimitive.boolean)
+    }
+
+    @Test fun bearerWhoamiHasNullMachineAndRoleCapabilities() = testApplication {
+        val access = AccessControl(apiAccessFile(), apiWhitelistDir())
+        application { corralModule(AppEnv(testDevices, LeaseManager(testDevices, db = null), access = access)) }
+
+        val ruleRes = client.get("/api/whoami") { header(HttpHeaders.Authorization, "Bearer $apiRuleToken") }
+        assertEquals(HttpStatusCode.OK, ruleRes.status)
+        val ruleRaw = Json.parseToJsonElement(ruleRes.bodyAsText()).jsonObject
+        assertEquals("rule", ruleRaw["role"]!!.jsonPrimitive.content)
+        assertTrue("machine" in ruleRaw, "whoami wire must carry machine: ${ruleRes.bodyAsText()}")
+        assertEquals(JsonNull, ruleRaw["machine"])
+        val ruleCaps = ruleRaw["capabilities"]!!.jsonObject
+        assertEquals(true, ruleCaps["machine:admin"]!!.jsonPrimitive.boolean)
+        assertEquals(true, ruleCaps["config:write"]!!.jsonPrimitive.boolean)
+
+        val monRes = client.get("/api/whoami") { header(HttpHeaders.Authorization, "Bearer $apiMonitorToken") }
+        assertEquals(HttpStatusCode.OK, monRes.status)
+        val monRaw = Json.parseToJsonElement(monRes.bodyAsText()).jsonObject
+        assertEquals("monitor", monRaw["role"]!!.jsonPrimitive.content)
+        assertTrue("machine" in monRaw, "whoami wire must carry machine: ${monRes.bodyAsText()}")
+        assertEquals(JsonNull, monRaw["machine"])
+        val monCaps = monRaw["capabilities"]!!.jsonObject
+        assertEquals(false, monCaps["machine:admin"]!!.jsonPrimitive.boolean)
+        assertEquals(true, monCaps["pool:read"]!!.jsonPrimitive.boolean)
+    }
+
+    @Test fun whitelistedMachineWhoamiCarriesItsNameRoleAndCapabilities() = testApplication {
+        val wl = apiWhitelistDir()
+        Whitelist.write(wl, MachineEntry(name = "desk-rule", ip = "100.64.0.10", role = DaemonRole.RULE))
+        Whitelist.write(wl, MachineEntry(name = "desk-monitor", ip = "100.64.0.11", role = DaemonRole.MONITOR))
+        var source: String? = "100.64.0.10"
+        val access = AccessControl(apiAccessFile(), wl, sourceAddressOf = { source })
+        application { corralModule(AppEnv(testDevices, LeaseManager(testDevices, db = null), access = access)) }
+
+        val ruleRes = client.get("/api/whoami")
+        assertEquals(HttpStatusCode.OK, ruleRes.status)
+        val ruleRaw = Json.parseToJsonElement(ruleRes.bodyAsText()).jsonObject
+        assertEquals("rule", ruleRaw["role"]!!.jsonPrimitive.content)
+        assertEquals(JsonPrimitive("desk-rule"), ruleRaw["machine"])
+        assertEquals(true, ruleRaw["capabilities"]!!.jsonObject["machine:admin"]!!.jsonPrimitive.boolean)
+
+        source = "100.64.0.11"
+        val monRes = client.get("/api/whoami")
+        assertEquals(HttpStatusCode.OK, monRes.status)
+        val monRaw = Json.parseToJsonElement(monRes.bodyAsText()).jsonObject
+        assertEquals("monitor", monRaw["role"]!!.jsonPrimitive.content)
+        assertEquals(JsonPrimitive("desk-monitor"), monRaw["machine"])
+        assertEquals(false, monRaw["capabilities"]!!.jsonObject["machine:admin"]!!.jsonPrimitive.boolean)
+
+        // a valid bearer wins over the whitelisted source and stays machine-less
+        source = "100.64.0.10"
+        val bearerRes = client.get("/api/whoami") { header(HttpHeaders.Authorization, "Bearer $apiRuleToken") }
+        assertEquals(HttpStatusCode.OK, bearerRes.status)
+        val bearerRaw = Json.parseToJsonElement(bearerRes.bodyAsText()).jsonObject
+        assertEquals("rule", bearerRaw["role"]!!.jsonPrimitive.content)
+        assertEquals(JsonNull, bearerRaw["machine"])
+    }
+
+    @Test fun whoamiResponseDecodesLegacyPayloadsWithoutMachine() {
+        val legacy = Json.decodeFromString<WhoamiResponse>(
+            """{"role":"monitor","capabilities":{"pool:read":true}}""")
+        assertEquals("monitor", legacy.role)
+        assertEquals(mapOf("pool:read" to true), legacy.capabilities)
+        assertNull(legacy.machine)
+        assertNull(WhoamiResponse("rule", emptyMap()).machine)
+    }
+
+    // ---- /api/machines rule-only management API ------------------------------------------
+
+    private fun ApplicationTestBuilder.machinesApp(
+        wl: Path,
+        source: () -> String? = { null },
+        demo: Boolean = false,
+    ): AccessControl? {
+        val access = if (demo) null else AccessControl(apiAccessFile(), wl, sourceAddressOf = { source() })
+        application {
+            corralModule(AppEnv(testDevices, LeaseManager(testDevices, db = null),
+                demo = demo, access = access, whitelistDir = wl))
+        }
+        return access
+    }
+
+    private suspend fun HttpClient.ruleGet(path: String) =
+        get(path) { header(HttpHeaders.Authorization, "Bearer $apiRuleToken") }
+
+    private suspend fun HttpClient.rulePost(path: String, body: String = "{}") =
+        post(path) {
+            header(HttpHeaders.Authorization, "Bearer $apiRuleToken")
+            contentType(ContentType.Application.Json)
+            setBody(body)
+        }
+
+    private suspend fun HttpClient.ruleDelete(path: String) =
+        delete(path) { header(HttpHeaders.Authorization, "Bearer $apiRuleToken") }
+
+    @Test fun machinesListStartsEmpty() = testApplication {
+        val wl = apiWhitelistDir()
+        application {
+            corralModule(AppEnv(testDevices, LeaseManager(testDevices, db = null), whitelistDir = wl))
+        }
+        val r = client.get("/api/machines")
+        assertEquals(HttpStatusCode.OK, r.status)
+        assertEquals("[]", r.bodyAsText())
+    }
+
+    @Test fun machinesListIsSortedByName() = testApplication {
+        val wl = apiWhitelistDir()
+        machinesApp(wl)
+        assertEquals(HttpStatusCode.Created, client.rulePost("/api/machines",
+            """{"name":"zeta","ip":"100.64.0.31"}""").status)
+        assertEquals(HttpStatusCode.Created, client.rulePost("/api/machines",
+            """{"name":"alpha","ip":"100.64.0.32"}""").status)
+        val r = client.ruleGet("/api/machines")
+        assertEquals(HttpStatusCode.OK, r.status)
+        val names = Json.parseToJsonElement(r.bodyAsText()).jsonArray.map { it.jsonObject["name"]!!.jsonPrimitive.content }
+        assertEquals(listOf("alpha", "zeta"), names)
+    }
+
+    @Test fun machinesCreateDefaultsToMonitorAndNormalizesIp() = testApplication {
+        val wl = apiWhitelistDir()
+        machinesApp(wl)
+        val r = client.rulePost("/api/machines",
+            """{"name":"desk-1","ip":"FD7A:115C:A1E0:0:0:0:0:1","note":"desk box","extra":"ignored"}""")
+        assertEquals(HttpStatusCode.Created, r.status)
+        val m = Json.parseToJsonElement(r.bodyAsText()).jsonObject
+        val expectedIp = Whitelist.normalizeIp("FD7A:115C:A1E0:0:0:0:0:1")!!
+        assertEquals("desk-1", m["name"]!!.jsonPrimitive.content)
+        assertEquals(expectedIp, m["ip"]!!.jsonPrimitive.content)
+        assertEquals("monitor", m["role"]!!.jsonPrimitive.content)
+        assertEquals(true, m["enabled"]!!.jsonPrimitive.boolean)
+        assertEquals("desk box", m["note"]!!.jsonPrimitive.content)
+        val created = m["created"]!!.jsonPrimitive.content
+        assertTrue(created.endsWith("Z") && created.contains("T"), "created must be ISO-8601 UTC: $created")
+
+        val file = wl.resolve("desk-1")
+        assertTrue(Files.isRegularFile(file), "entry file must exist at $file")
+        val text = Files.readString(file)
+        for (key in listOf(Whitelist.NAME_KEY, Whitelist.IP_KEY, Whitelist.ROLE_KEY, Whitelist.ENABLED_KEY))
+            assertContains(text, "$key=")
+        assertContains(text, "${Whitelist.IP_KEY}=$expectedIp")
+        val stored = Whitelist.load(wl).getValue("desk-1")
+        assertEquals(expectedIp, stored.ip)
+        assertEquals(DaemonRole.MONITOR, stored.role)
+        assertTrue(stored.enabled)
+    }
+
+    @Test fun machinesCreateAcceptsRuleRole() = testApplication {
+        val wl = apiWhitelistDir()
+        machinesApp(wl)
+        val r = client.rulePost("/api/machines", """{"name":"desk-rule","ip":"100.64.0.33","role":"rule"}""")
+        assertEquals(HttpStatusCode.Created, r.status)
+        val m = Json.parseToJsonElement(r.bodyAsText()).jsonObject
+        assertEquals("rule", m["role"]!!.jsonPrimitive.content)
+        assertEquals(DaemonRole.RULE, Whitelist.load(wl).getValue("desk-rule").role)
+        assertContains(Files.readString(wl.resolve("desk-rule")), "${Whitelist.ROLE_KEY}=rule")
+    }
+
+    @Test fun machinesCreateRejectsInvalidInputWithoutWriting() = testApplication {
+        val wl = apiWhitelistDir()
+        machinesApp(wl)
+        val badBodies = listOf(
+            """{"ip":"100.64.0.5"}""",
+            """{"name":"","ip":"100.64.0.5"}""",
+            """{"name":"../escape","ip":"100.64.0.5"}""",
+            """{"name":"Desk","ip":"100.64.0.5"}""",
+            """{"name":"desk-1"}""",
+            """{"name":"desk-1","ip":"example.com"}""",
+            """{"name":"desk-1","ip":"300.1.1.1"}""",
+            """{"name":"desk-1","ip":"100.64.0.5","role":"admin"}""",
+            """{"name":"desk-1","ip":"100.64.0.5","role":"RULE"}""",
+            """{"name":"desk-1","ip":"100.64.0.5","note":"bad\nnote"}""",
+        )
+        for (body in badBodies) {
+            val r = client.rulePost("/api/machines", body)
+            assertEquals(HttpStatusCode.BadRequest, r.status, "expected 400 for $body -> ${r.bodyAsText()}")
+        }
+        assertFalse(Files.exists(wl.resolve("desk-1")), "invalid create must not write an entry file")
+        assertFalse(Files.exists(wl), "invalid create must not create the whitelist directory")
+        assertTrue(Whitelist.load(wl).isEmpty())
+    }
+
+    @Test fun machinesCreateDuplicateIs409AndPreservesExisting() = testApplication {
+        val wl = apiWhitelistDir()
+        machinesApp(wl)
+        assertEquals(HttpStatusCode.Created, client.rulePost("/api/machines",
+            """{"name":"desk-1","ip":"100.64.0.5","role":"rule"}""").status)
+        val dup = client.rulePost("/api/machines",
+            """{"name":"desk-1","ip":"100.64.0.6","role":"monitor"}""")
+        assertEquals(HttpStatusCode.Conflict, dup.status)
+        val kept = Whitelist.load(wl).getValue("desk-1")
+        assertEquals("100.64.0.5", kept.ip)
+        assertEquals(DaemonRole.RULE, kept.role)
+    }
+
+    @Test fun machinesDisableUpdateRevokesSourceWith401() = testApplication {
+        val wl = apiWhitelistDir()
+        var source: String? = null
+        machinesApp(wl, source = { source })
+        assertEquals(HttpStatusCode.Created, client.rulePost("/api/machines",
+            """{"name":"desk-rule","ip":"100.64.0.20","role":"rule"}""").status)
+        source = "100.64.0.20"
+        assertEquals(HttpStatusCode.OK, client.get("/api/machines").status)
+
+        val upd = client.rulePost("/api/machines/desk-rule", """{"enabled":false}""")
+        assertEquals(HttpStatusCode.OK, upd.status)
+        val m = Json.parseToJsonElement(upd.bodyAsText()).jsonObject
+        assertEquals(false, m["enabled"]!!.jsonPrimitive.boolean)
+        assertFalse(Whitelist.load(wl).getValue("desk-rule").enabled)
+
+        val after = client.get("/api/machines")
+        assertEquals(HttpStatusCode.Unauthorized, after.status)
+        assertEquals(MISSING_TOKEN_BODY, after.bodyAsText())
+    }
+
+    @Test fun machinesDeleteRemovesEntryAndRevokesSource() = testApplication {
+        val wl = apiWhitelistDir()
+        var source: String? = null
+        machinesApp(wl, source = { source })
+        assertEquals(HttpStatusCode.Created, client.rulePost("/api/machines",
+            """{"name":"desk-rule","ip":"100.64.0.21","role":"rule"}""").status)
+        source = "100.64.0.21"
+        assertEquals(HttpStatusCode.OK, client.get("/api/machines").status)
+
+        val del = client.ruleDelete("/api/machines/desk-rule")
+        assertEquals(HttpStatusCode.OK, del.status)
+        val raw = Json.parseToJsonElement(del.bodyAsText()).jsonObject
+        assertEquals(true, raw["removed"]!!.jsonPrimitive.boolean)
+        assertFalse(Files.exists(wl.resolve("desk-rule")))
+
+        val after = client.get("/api/machines")
+        assertEquals(HttpStatusCode.Unauthorized, after.status)
+    }
+
+    @Test fun machinesUpdateIgnoresNameIpAndUnknownFieldsAndDecodesPath() = testApplication {
+        val wl = apiWhitelistDir()
+        machinesApp(wl)
+        assertEquals(HttpStatusCode.Created, client.rulePost("/api/machines",
+            """{"name":"desk-1","ip":"100.64.0.22"}""").status)
+        val r = client.rulePost("/api/machines/desk%2D1",
+            """{"name":"hijack","ip":"100.64.0.99","role":"rule","note":"moved","enabled":false,"unknown":42}""")
+        assertEquals(HttpStatusCode.OK, r.status)
+        val m = Json.parseToJsonElement(r.bodyAsText()).jsonObject
+        assertEquals("desk-1", m["name"]!!.jsonPrimitive.content)
+        assertEquals("100.64.0.22", m["ip"]!!.jsonPrimitive.content)
+        assertEquals("rule", m["role"]!!.jsonPrimitive.content)
+        assertEquals("moved", m["note"]!!.jsonPrimitive.content)
+        assertEquals(false, m["enabled"]!!.jsonPrimitive.boolean)
+        assertFalse(Files.exists(wl.resolve("hijack")))
+        val stored = Whitelist.load(wl).getValue("desk-1")
+        assertEquals("100.64.0.22", stored.ip)
+        assertEquals(DaemonRole.RULE, stored.role)
+        assertEquals("moved", stored.note)
+    }
+
+    @Test fun machinesUpdateRejectsInvalidFieldsAnd404sUnknown() = testApplication {
+        val wl = apiWhitelistDir()
+        machinesApp(wl)
+        assertEquals(HttpStatusCode.NotFound,
+            client.rulePost("/api/machines/ghost", """{"enabled":false}""").status)
+        assertEquals(HttpStatusCode.NotFound, client.ruleDelete("/api/machines/ghost").status)
+
+        assertEquals(HttpStatusCode.Created, client.rulePost("/api/machines",
+            """{"name":"desk-1","ip":"100.64.0.23"}""").status)
+        for (body in listOf(
+            """{"role":"admin"}""",
+            """{"role":"RULE"}""",
+            """{"note":"bad\nnote"}""",
+            """{"note":"bad\u0000note"}""",
+        )) {
+            val r = client.rulePost("/api/machines/desk-1", body)
+            assertEquals(HttpStatusCode.BadRequest, r.status, "expected 400 for $body -> ${r.bodyAsText()}")
+        }
+        val stored = Whitelist.load(wl).getValue("desk-1")
+        assertEquals(DaemonRole.MONITOR, stored.role)
+        assertEquals("", stored.note)
+        assertEquals("100.64.0.23", stored.ip)
+    }
+
+    @Test fun machinesCreateRejectsAmbiguousNotesAndTrimsPaddedOnes() = testApplication {
+        val wl = apiWhitelistDir()
+        machinesApp(wl)
+        for (note in listOf("rack #3", "\"desk\"", "'desk'")) {
+            val r = client.rulePost("/api/machines",
+                """{"name":"desk-bad","ip":"100.64.0.40","note":${jsonStr(note)}}""")
+            assertEquals(HttpStatusCode.BadRequest, r.status, "note=$note -> ${r.bodyAsText()}")
+        }
+        assertFalse(Files.exists(wl.resolve("desk-bad")), "invalid note must not write an entry file")
+        assertFalse(Files.exists(wl), "invalid note must not create the whitelist directory")
+        assertTrue(Whitelist.load(wl).isEmpty())
+
+        val created = client.rulePost("/api/machines",
+            """{"name":"desk-1","ip":"100.64.0.41","note":"  desk  "}""")
+        assertEquals(HttpStatusCode.Created, created.status, created.bodyAsText())
+        val m = Json.parseToJsonElement(created.bodyAsText()).jsonObject
+        assertEquals("desk", m["note"]!!.jsonPrimitive.content)
+        assertEquals("desk", Whitelist.load(wl).getValue("desk-1").note)
+        val listed = client.ruleGet("/api/machines")
+        assertEquals(HttpStatusCode.OK, listed.status)
+        val got = Json.parseToJsonElement(listed.bodyAsText()).jsonArray
+            .map { it.jsonObject }.single { it["name"]!!.jsonPrimitive.content == "desk-1" }
+        assertEquals("desk", got["note"]!!.jsonPrimitive.content)
+    }
+
+    @Test fun machinesCreateRoundTripsNoteWithInnerSpacesAndQuotes() = testApplication {
+        val wl = apiWhitelistDir()
+        machinesApp(wl)
+        val note = "desk A \"left\""
+        val created = client.rulePost("/api/machines",
+            """{"name":"desk-1","ip":"100.64.0.42","note":${jsonStr(note)}}""")
+        assertEquals(HttpStatusCode.Created, created.status, created.bodyAsText())
+        val m = Json.parseToJsonElement(created.bodyAsText()).jsonObject
+        assertEquals(note, m["note"]!!.jsonPrimitive.content)
+        assertEquals(note, Whitelist.load(wl).getValue("desk-1").note)
+        val listed = client.ruleGet("/api/machines")
+        assertEquals(HttpStatusCode.OK, listed.status)
+        val got = Json.parseToJsonElement(listed.bodyAsText()).jsonArray
+            .map { it.jsonObject }.single { it["name"]!!.jsonPrimitive.content == "desk-1" }
+        assertEquals(note, got["note"]!!.jsonPrimitive.content)
+    }
+
+    @Test fun machinesUpdateRejectsAmbiguousNotesAndTrimsPaddedOnes() = testApplication {
+        val wl = apiWhitelistDir()
+        machinesApp(wl)
+        assertEquals(HttpStatusCode.Created, client.rulePost("/api/machines",
+            """{"name":"desk-1","ip":"100.64.0.43","note":"initial"}""").status)
+        for (note in listOf("rack #3", "\"desk\"", "'desk'")) {
+            val r = client.rulePost("/api/machines/desk-1", """{"note":${jsonStr(note)}}""")
+            assertEquals(HttpStatusCode.BadRequest, r.status, "note=$note -> ${r.bodyAsText()}")
+        }
+        assertEquals("initial", Whitelist.load(wl).getValue("desk-1").note)
+
+        val updated = client.rulePost("/api/machines/desk-1", """{"note":"  desk  "}""")
+        assertEquals(HttpStatusCode.OK, updated.status, updated.bodyAsText())
+        val m = Json.parseToJsonElement(updated.bodyAsText()).jsonObject
+        assertEquals("desk", m["note"]!!.jsonPrimitive.content)
+        assertEquals("desk", Whitelist.load(wl).getValue("desk-1").note)
+        val listed = client.ruleGet("/api/machines")
+        val got = Json.parseToJsonElement(listed.bodyAsText()).jsonArray
+            .map { it.jsonObject }.single { it["name"]!!.jsonPrimitive.content == "desk-1" }
+        assertEquals("desk", got["note"]!!.jsonPrimitive.content)
+    }
+
+    @Test fun machinesRoutesForbidMonitorToken() = testApplication {
+        val wl = apiWhitelistDir()
+        machinesApp(wl)
+        assertEquals(HttpStatusCode.Created, client.rulePost("/api/machines",
+            """{"name":"desk-1","ip":"100.64.0.24"}""").status)
+        suspend fun io.ktor.client.statement.HttpResponse.assertMonitorForbidden() {
+            assertEquals(HttpStatusCode.Forbidden, status, bodyAsText())
+            assertContains(bodyAsText(), "machine:admin")
+        }
+        client.get("/api/machines") {
+            header(HttpHeaders.Authorization, "Bearer $apiMonitorToken")
+        }.assertMonitorForbidden()
+        client.post("/api/machines") {
+            header(HttpHeaders.Authorization, "Bearer $apiMonitorToken")
+            contentType(ContentType.Application.Json)
+            setBody("""{"name":"x","ip":"100.64.0.25"}""")
+        }.assertMonitorForbidden()
+        client.post("/api/machines/desk-1") {
+            header(HttpHeaders.Authorization, "Bearer $apiMonitorToken")
+            contentType(ContentType.Application.Json)
+            setBody("""{"enabled":false}""")
+        }.assertMonitorForbidden()
+        client.delete("/api/machines/desk-1") {
+            header(HttpHeaders.Authorization, "Bearer $apiMonitorToken")
+        }.assertMonitorForbidden()
+        assertEquals(setOf("desk-1"), Whitelist.load(wl).keys)
+        assertTrue(Whitelist.load(wl).getValue("desk-1").enabled)
+    }
+
+    @Test fun machinesUnknownRouteShapesStayDenied() = testApplication {
+        val wl = apiWhitelistDir()
+        machinesApp(wl)
+        val cases = listOf(
+            client.ruleGet("/api/machines/a/b"),
+            client.rulePost("/api/machines/a/b", """{"enabled":false}"""),
+            client.ruleGet("/api/machines/desk-1"),
+            client.rulePost("/api/machines/desk-1/enable", """{}"""),
+            client.put("/api/machines") {
+                header(HttpHeaders.Authorization, "Bearer $apiRuleToken")
+                contentType(ContentType.Application.Json)
+                setBody("""{"name":"x","ip":"100.64.0.25"}""")
+            },
+            client.ruleDelete("/api/machines"),
+        )
+        for (r in cases) {
+            assertEquals(HttpStatusCode.Forbidden, r.status, r.bodyAsText())
+            assertContains(r.bodyAsText(), "unknown route")
+        }
+    }
+
+    @Test fun machinesRoutesRefuseInDemoModeWith409() = testApplication {
+        val wl = apiWhitelistDir()
+        machinesApp(wl, demo = true)
+        val expected = "corral: machine management is not available in demo"
+        val responses = listOf(
+            client.get("/api/machines"),
+            client.post("/api/machines") {
+                contentType(ContentType.Application.Json)
+                setBody("""{"name":"desk-1","ip":"100.64.0.26"}""")
+            },
+            client.post("/api/machines/desk-1") {
+                contentType(ContentType.Application.Json)
+                setBody("""{"enabled":false}""")
+            },
+            client.delete("/api/machines/desk-1"),
+        )
+        for (r in responses) {
+            assertEquals(HttpStatusCode.Conflict, r.status, r.bodyAsText())
+            assertEquals(expected, r.bodyAsText())
+        }
+        assertFalse(Files.exists(wl.resolve("desk-1")))
     }
 
     private suspend fun WebSocketSession.nextText() =

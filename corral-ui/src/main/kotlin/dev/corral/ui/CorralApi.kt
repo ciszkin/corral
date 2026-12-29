@@ -8,6 +8,7 @@ import dev.corral.UpdateState
 import dev.corral.ui.data.ConfigResponse
 import dev.corral.ui.data.ConfigRules
 import dev.corral.ui.data.DoctorResponse
+import dev.corral.ui.data.MachineInfo
 import dev.corral.ui.data.PutConfigResponse
 import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.Serializable
@@ -31,6 +32,7 @@ data class Capabilities(
     val canControlEmulators: Boolean = canForceFree,
     val canInstallUpdate: Boolean = canForceFree,
     val daemonHost: Boolean? = null,
+    val canManageMachines: Boolean = canSaveConfig,
 )
 
 /**
@@ -43,6 +45,10 @@ class ScreenshotDeniedException(val reason: String? = null, cause: Throwable? = 
 /** The daemon's 400 on a config PUT, carrying the per-key validation messages. */
 class ConfigApiException(val errors: List<String>, cause: Throwable? = null) :
     Exception(errors.joinToString("; "), cause)
+
+/** The daemon's 4xx on a machine route, carrying its own error message. */
+class MachineApiException(message: String, cause: Throwable? = null) :
+    Exception(message, cause)
 
 /**
  * The daemon's 401/403 on a mutating route: the request was refused and nothing was written. This is
@@ -68,6 +74,19 @@ interface CorralApi {
     suspend fun emulators(): List<AvdStatus>
     suspend fun emulatorStart(avd: String)
     suspend fun emulatorStop(avd: String, force: Boolean)
+    /** The whitelisted machines; defaults keep fakes that predate machine management compiling. */
+    suspend fun machines(): List<MachineInfo> = emptyList()
+    suspend fun addMachine(name: String, ip: String, role: String, note: String): Result<MachineInfo> =
+        Result.failure(UnsupportedOperationException("machine management is not supported"))
+    suspend fun setMachine(
+        name: String,
+        enabled: Boolean? = null,
+        role: String? = null,
+        note: String? = null,
+    ): Result<MachineInfo> =
+        Result.failure(UnsupportedOperationException("machine management is not supported"))
+    suspend fun removeMachine(name: String): Result<Unit> =
+        Result.failure(UnsupportedOperationException("machine management is not supported"))
     /** One connection's frames; completes/throws on disconnect — reconnection is the store's job. */
     fun events(): Flow<String>
     fun capabilities(): Capabilities

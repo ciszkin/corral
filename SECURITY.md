@@ -254,6 +254,76 @@ Tailscale/WireGuard tailnet and treat the mesh as the host authenticator: the me
 machines and its ACLs restrict reach, the bearer token decides the role, and if neither a trusted
 tailnet/LAN nor TLS is acceptable, do not expose the daemon.
 
+### Machine whitelist (tailnet trust)
+
+Token mode has an optional second way to authenticate a remote machine: a
+named-machine whitelist in `~/.config/corral/whitelist.d/`. It is additive and
+off by default: with no `whitelist.d` directory, every request resolves exactly
+as before, the access file and its bearer tokens are untouched, and
+legacy-local mode is unchanged (zero migration). The whitelist is consulted
+only in token mode; it never turns token mode on or off.
+
+**Entries.** `whitelist.d` holds one 0600 `KEY=VALUE` file per machine, named
+after the machine: `<name>` is 1-63 characters of `a-z`, `0-9`, `.`, `_`, `-`,
+starting with a letter or digit. The grammar is the same tolerant grammar as
+the access file (trim, strip `#` comments, ignore malformed lines, tolerate
+surrounding quotes), and the file is the source of truth: owner hand-edits are
+allowed. `corral machines ...` and the rule-only `/api/machines` API write it
+atomically (temp file plus rename; `0600` on POSIX, the profile ACL on
+Windows), preserving comments, unknown keys and malformed lines. Keys:
+`CORRAL_MACHINE_NAME` (must equal the file name), `CORRAL_MACHINE_IP` (an IPv4
+or IPv6 literal, normalized; never a hostname), `CORRAL_MACHINE_ROLE` (`monitor`
+or `rule`), `CORRAL_MACHINE_ENABLED` (`false` disables; anything else,
+including absent, is enabled), and the informational `CORRAL_MACHINE_CREATED`,
+`CORRAL_MACHINE_HOSTNAME` and `CORRAL_MACHINE_NOTE`. `HOSTNAME` is never
+matched. A file with a mismatched name, an unparseable IP or an unknown role is
+ignored, not trusted.
+
+**Matching and bearer precedence.** A presented bearer that resolves to a
+principal wins outright over a whitelist match. Only when there is no valid
+bearer does the daemon consider the connection's source address: an enabled
+entry whose exact normalized IP equals that source, and whose source is not
+loopback, yields a machine principal with the entry's role and machine name.
+Matching is exact IP only: no CIDR, wildcards, hostnames or DNS resolution.
+Loopback (`127.0.0.0/8`, `::1`) never matches, so local processes cannot
+inherit a machine role. `X-Forwarded-For` and other forwarding headers are
+never trusted; the source is the socket peer address only. An unknown, disabled
+or loopback source with no valid bearer falls through to today's token path
+(`401` in token mode, or `403` after authentication on a disallowed route). A
+`monitor` machine keeps the same read-only restrictions as the monitor token;
+its screenshots still consult the access file's global
+`CORRAL_MONITOR_SCREENSHOTS` grant set (per-machine grants are not part of
+this phase). A `rule` machine holds the host's full rule authority: leases,
+`PUT /api/config`, emulator control, `/mcp` and screenshots under the local
+policy. Rule entries are allowed; the console requires a second confirmation
+naming rule powers (leases, config writes, emulator control, `/mcp`) before
+assigning `rule`.
+
+**What the trust rests on.** This is tailnet trust, not a second credential.
+The source-address property comes from WireGuard's cryptokey routing on a
+direct tailnet link: a peer may send only the source addresses assigned to it,
+so it cannot spoof another node's tailnet IP. That property holds only with
+all of these dependencies: the request reaches the daemon directly over the
+tailnet (the daemon bound to its tailnet address); there is no TLS proxy,
+terminator, NAT or port forward in front of the daemon (each rewrites the
+source to loopback or the proxy's address, which either never matches or
+matches the wrong host); no tailnet subnet router presents a remote node
+behind another node's address; and tailnet ACLs are operator-controlled and
+restrict which nodes may reach the daemon port. Break any of them and the
+whitelist decides on the wrong source. Granularity is machine-level, not
+process-level: every process on a whitelisted host shares that machine's
+principal, and shared or multi-user hosts, or tailnet nodes another person can
+use or invite onto the tailnet, widen access to that machine's role. Whitelist
+a tailnet address only for a machine you control.
+
+**Revocation.** Disabling a machine or delisting it (deleting its file) takes
+effect on the live reload on the next request: its open WebSocket and MCP
+sessions are closed, and new requests from that IP fall back to the token path
+(`401` without a valid bearer). Other machines' sessions stay open. Rotating
+the access file remains generation-wide: it revokes every session bound to the
+old token generation, as before. `whitelist.d` holds no secrets, only
+metadata, but it grants authority, so protect it like the access file.
+
 ## The demo is a simulation
 
 `corral demo` runs a second, local daemon whose pool, screenshots and emulator host are simulated

@@ -21,6 +21,7 @@ import dev.corral.ui.data.ConfigRules
 import dev.corral.ui.data.ConfigSetting
 import dev.corral.ui.data.DoctorResponse
 import dev.corral.ui.data.LinkSource
+import dev.corral.ui.data.MachineInfo
 import dev.corral.ui.data.Prefs
 import dev.corral.ui.data.PutConfigResponse
 import dev.corral.ui.data.UiPrefs
@@ -52,10 +53,17 @@ class ConfigViewModelTest {
         var putResult: Result<PutConfigResponse> = Result.success(PutConfigResponse(restartRequired = false)),
         var updateResponse: UpdateInfo = UpdateInfo(currentVersion = "1.0.0", state = UpdateState.DISABLED),
         var updateError: Exception? = null,
+        var machinesResponse: List<MachineInfo> = emptyList(),
+        var machinesError: Exception? = null,
     ) : CorralApi {
         val putCalls = mutableListOf<Pair<Map<String, String>, ConfigRules?>>()
         val updateForces = mutableListOf<Boolean>()
         val updateQueue = ArrayDeque<UpdateInfo>()
+        val machineCalls = mutableListOf<String>()
+        var machinesCalls = 0
+        var addResult: Result<MachineInfo>? = null
+        var setResult: Result<MachineInfo>? = null
+        var removeResult: Result<Unit>? = null
         var putGate: CompletableDeferred<Unit>? = null
 
         override suspend fun config(): ConfigResponse = configError?.let { throw it } ?: configResponse
@@ -68,6 +76,26 @@ class ConfigViewModelTest {
             putCalls += settings to rules
             putGate?.await()
             return putResult
+        }
+
+        override suspend fun machines(): List<MachineInfo> {
+            machinesCalls++
+            machinesError?.let { throw it }
+            return machinesResponse
+        }
+        override suspend fun addMachine(name: String, ip: String, role: String, note: String): Result<MachineInfo> {
+            machineCalls += "add:$name:$ip:$role:$note"
+            return addResult ?: Result.success(MachineInfo(name = name, ip = ip, role = role, note = note))
+        }
+        override suspend fun setMachine(name: String, enabled: Boolean?, role: String?, note: String?): Result<MachineInfo> {
+            machineCalls += "set:$name:enabled=$enabled:role=$role:note=$note"
+            return setResult ?: Result.success(
+                MachineInfo(name = name, enabled = enabled ?: true, role = role ?: "monitor", note = note.orEmpty()),
+            )
+        }
+        override suspend fun removeMachine(name: String): Result<Unit> {
+            machineCalls += "remove:$name"
+            return removeResult ?: Result.success(Unit)
         }
 
         override suspend fun status(): StatusResponse = error("unused")
@@ -667,6 +695,165 @@ class ConfigViewModelTest {
 
         vm.onIntent(ConfigIntent.CancelInstall)
         assertFalse(vm.state.value.confirmInstall)
+    }
+
+    @Test fun loadFetchesMachinesForRuleConsoleAndSkipsThemForMonitor() = runTest {
+        val machines = listOf(MachineInfo("lab", "10.0.0.5", "monitor", note = "desk"))
+        val hostApi = FakeApi(machinesResponse = machines)
+        val host = newVm(hostApi)
+        host.onIntent(ConfigIntent.Load); runCurrent()
+        assertEquals(machines, host.state.value.machines)
+        assertEquals(1, hostApi.machinesCalls)
+        assertNull(host.state.value.machinesError)
+
+        val monitorApi = FakeApi(machinesResponse = machines)
+        val monitor = newVm(monitorApi, role = Role.MONITOR)
+        monitor.onIntent(ConfigIntent.Load); runCurrent()
+        assertTrue(monitor.state.value.machines.isEmpty())
+        assertEquals(0, monitorApi.machinesCalls, "a MONITOR never calls /api/machines")
+        assertNotNull(monitor.state.value.loaded)
+    }
+
+    @Test fun addMachineWithMonitorRoleCallsApiImmediatelyAndRefreshes() = runTest {
+        val api = FakeApi()
+        val vm = newVm(api)
+        vm.onIntent(ConfigIntent.Load); runCurrent()
+        val added = MachineInfo("lab", "10.0.0.5", "monitor", note = "desk")
+        api.machinesResponse = listOf(added)
+        vm.onIntent(ConfigIntent.AddMachine("lab", "10.0.0.5", "monitor", "desk")); runCurrent()
+        assertEquals(listOf("add:lab:10.0.0.5:monitor:desk"), api.machineCalls)
+        assertEquals(2, api.machinesCalls, "add refreshes the machine list")
+        assertEquals(listOf(added), vm.state.value.machines)
+        assertNull(vm.state.value.machineRuleConfirm)
+        assertNull(vm.state.value.machinesError)
+    }
+
+    @Test fun addMachineWithRuleRoleWaitsForConfirmation() = runTest {
+        val api = FakeApi()
+        val vm = newVm(api)
+        vm.onIntent(ConfigIntent.Load); runCurrent()
+        vm.onIntent(ConfigIntent.AddMachine("rule-box", "10.0.0.9", "rule", "ops")); runCurrent()
+        val pending = vm.state.value.machineRuleConfirm
+        assertNotNull(pending)
+        assertEquals("rule-box", pending.name)
+        assertEquals("10.0.0.9", pending.ip)
+        assertEquals("rule", pending.role)
+        assertEquals("ops", pending.note)
+        assertTrue(api.machineCalls.isEmpty(), "no add until ConfirmRuleChange")
+        assertEquals(1, api.machinesCalls, "no refresh until ConfirmRuleChange")
+
+        val added = MachineInfo("rule-box", "10.0.0.9", "rule", note = "ops")
+        api.machinesResponse = listOf(added)
+        vm.onIntent(ConfigIntent.ConfirmRuleChange); runCurrent()
+        assertEquals(listOf("add:rule-box:10.0.0.9:rule:ops"), api.machineCalls)
+        assertNull(vm.state.value.machineRuleConfirm)
+        assertEquals(2, api.machinesCalls)
+        assertEquals(listOf(added), vm.state.value.machines)
+    }
+
+    @Test fun assigningRuleRoleWaitsForConfirmationAndMonitorRoleCallsImmediately() = runTest {
+        val api = FakeApi(machinesResponse = listOf(MachineInfo("lab", "10.0.0.5", "monitor", note = "desk")))
+        val vm = newVm(api)
+        vm.onIntent(ConfigIntent.Load); runCurrent()
+        vm.onIntent(ConfigIntent.SetMachineRole("lab", "rule")); runCurrent()
+        val pending = vm.state.value.machineRuleConfirm
+        assertNotNull(pending)
+        assertEquals("lab", pending.name)
+        assertEquals("10.0.0.5", pending.ip)
+        assertEquals("rule", pending.role)
+        assertEquals("desk", pending.note)
+        assertTrue(api.machineCalls.isEmpty(), "no role update until ConfirmRuleChange")
+        assertEquals(1, api.machinesCalls)
+
+        api.machinesResponse = listOf(MachineInfo("lab", "10.0.0.5", "rule", note = "desk"))
+        vm.onIntent(ConfigIntent.ConfirmRuleChange); runCurrent()
+        assertEquals(listOf("set:lab:enabled=null:role=rule:note=null"), api.machineCalls)
+        assertNull(vm.state.value.machineRuleConfirm)
+        assertEquals(2, api.machinesCalls)
+
+        vm.onIntent(ConfigIntent.SetMachineRole("lab", "monitor")); runCurrent()
+        assertEquals("set:lab:enabled=null:role=monitor:note=null", api.machineCalls.last())
+        assertEquals(3, api.machinesCalls)
+        assertNull(vm.state.value.machineRuleConfirm)
+    }
+
+    @Test fun dismissRuleChangeClearsWithoutCallingTheApi() = runTest {
+        val api = FakeApi(machinesResponse = listOf(MachineInfo("lab", "10.0.0.5", "monitor")))
+        val vm = newVm(api)
+        vm.onIntent(ConfigIntent.Load); runCurrent()
+        vm.onIntent(ConfigIntent.AddMachine("rule-box", "10.0.0.9", "rule", "")); runCurrent()
+        assertNotNull(vm.state.value.machineRuleConfirm)
+        vm.onIntent(ConfigIntent.DismissRuleChange); runCurrent()
+        assertNull(vm.state.value.machineRuleConfirm)
+        assertTrue(api.machineCalls.isEmpty())
+        assertEquals(1, api.machinesCalls)
+
+        vm.onIntent(ConfigIntent.SetMachineRole("lab", "rule")); runCurrent()
+        assertNotNull(vm.state.value.machineRuleConfirm)
+        vm.onIntent(ConfigIntent.DismissRuleChange); runCurrent()
+        assertNull(vm.state.value.machineRuleConfirm)
+        assertTrue(api.machineCalls.isEmpty())
+        assertEquals(1, api.machinesCalls)
+    }
+
+    @Test fun enableDisableAndRemoveCallThroughAndRefresh() = runTest {
+        val api = FakeApi(machinesResponse = listOf(MachineInfo("lab", "10.0.0.5", "monitor")))
+        val vm = newVm(api)
+        vm.onIntent(ConfigIntent.Load); runCurrent()
+        vm.onIntent(ConfigIntent.SetMachineEnabled("lab", false)); runCurrent()
+        vm.onIntent(ConfigIntent.SetMachineEnabled("lab", true)); runCurrent()
+        vm.onIntent(ConfigIntent.RemoveMachine("lab")); runCurrent()
+        assertEquals(
+            listOf(
+                "set:lab:enabled=false:role=null:note=null",
+                "set:lab:enabled=true:role=null:note=null",
+                "remove:lab",
+            ),
+            api.machineCalls,
+        )
+        assertEquals(4, api.machinesCalls, "each mutation refreshes the machine list")
+        assertNull(vm.state.value.machinesError)
+    }
+
+    @Test fun machinesLoadErrorLandsInMachinesErrorWithoutFailingConfigLoad() = runTest {
+        val api = FakeApi(machinesError = RuntimeException("machines unavailable"))
+        val vm = newVm(api)
+        vm.onIntent(ConfigIntent.Load); runCurrent()
+        assertNotNull(vm.state.value.loaded)
+        assertFalse(vm.state.value.loadFailed)
+        assertEquals("machines unavailable", vm.state.value.machinesError)
+
+        api.machinesError = null
+        api.machinesResponse = listOf(MachineInfo("lab", "10.0.0.5", "monitor"))
+        vm.onIntent(ConfigIntent.RefreshMachines); runCurrent()
+        assertNull(vm.state.value.machinesError)
+        assertEquals(api.machinesResponse, vm.state.value.machines)
+        assertEquals(2, api.machinesCalls)
+    }
+
+    @Test fun machineMutationErrorLandsInMachinesError() = runTest {
+        val api = FakeApi()
+        val vm = newVm(api)
+        vm.onIntent(ConfigIntent.Load); runCurrent()
+        api.addResult = Result.failure(RuntimeException("machine 'lab' already exists"))
+        vm.onIntent(ConfigIntent.AddMachine("lab", "10.0.0.5", "monitor", "")); runCurrent()
+        assertEquals("machine 'lab' already exists", vm.state.value.machinesError)
+        assertEquals(1, api.machinesCalls, "a failed mutation does not refresh")
+    }
+
+    @Test fun monitorCannotManageMachines() = runTest {
+        val api = FakeApi(machinesResponse = listOf(MachineInfo("lab", "10.0.0.5", "monitor")))
+        val vm = newVm(api, role = Role.MONITOR)
+        vm.onIntent(ConfigIntent.Load); runCurrent()
+        vm.onIntent(ConfigIntent.RefreshMachines); runCurrent()
+        vm.onIntent(ConfigIntent.AddMachine("lab", "10.0.0.5", "monitor", "")); runCurrent()
+        vm.onIntent(ConfigIntent.SetMachineEnabled("lab", false)); runCurrent()
+        vm.onIntent(ConfigIntent.SetMachineRole("lab", "rule")); runCurrent()
+        vm.onIntent(ConfigIntent.RemoveMachine("lab")); runCurrent()
+        vm.onIntent(ConfigIntent.ConfirmRuleChange); runCurrent()
+        assertTrue(api.machineCalls.isEmpty())
+        assertEquals(0, api.machinesCalls)
+        assertNull(vm.state.value.machineRuleConfirm)
     }
 
     private fun available(tag: String) =

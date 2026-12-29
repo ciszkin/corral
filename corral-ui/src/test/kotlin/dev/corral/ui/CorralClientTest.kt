@@ -7,6 +7,7 @@ import dev.corral.StatusResponse
 import dev.corral.corralJson
 import dev.corral.ui.data.ConfigRules
 import dev.corral.ui.data.ConfigSetting
+import dev.corral.ui.data.MachineInfo
 import io.ktor.client.plugins.ClientRequestException
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
@@ -46,6 +47,9 @@ class CorralClientTest {
     private val freed = mutableListOf<Pair<String, String>>()
     private val started = mutableListOf<String>()
     private val stopped = mutableListOf<Pair<String, String>>()
+    private val machineAdds = mutableListOf<String>()
+    private val machineUpdates = mutableListOf<Pair<String, String>>()
+    private val machineRemoves = mutableListOf<String>()
     private var whoamiBody = """{"role":"rule","capabilities":{"pool:read":true}}"""
     private var whoamiStatus = HttpStatusCode.OK
     private var lastAuthorization: String? = null
@@ -120,6 +124,43 @@ class CorralClientTest {
                             call.respondText("""{"restartRequired":true,"rulesLive":false,"warnings":["CORRAL_ADB not on PATH"]}""",
                                 ContentType.Application.Json)
                     }
+                }
+                get("/api/machines") {
+                    call.respondText(
+                        """[{"name":"lab","ip":"10.0.0.5","role":"monitor","enabled":true,""" +
+                        """"created":"2026-12-29T10:00:00Z","hostname":"lab-pc","note":"desk"}]""",
+                        ContentType.Application.Json)
+                }
+                post("/api/machines") {
+                    val payload = call.receiveText()
+                    machineAdds += payload
+                    when {
+                        payload.contains("\"ip\":\"bad\"") ->
+                            call.respondText("""{"error":"invalid machine IP - use an IPv4 or IPv6 literal"}""",
+                                ContentType.Application.Json, HttpStatusCode.BadRequest)
+                        payload.contains("\"ip\":\"denied\"") ->
+                            call.respondText("corral: machine management is rule-only",
+                                ContentType.Text.Plain, HttpStatusCode.Forbidden)
+                        payload.contains("\"ip\":\"unauthorized\"") ->
+                            call.respondText("corral: authentication required",
+                                ContentType.Text.Plain, HttpStatusCode.Unauthorized)
+                        else ->
+                            call.respondText(
+                                """{"name":"lab","ip":"10.0.0.5","role":"monitor","enabled":true,""" +
+                                """"created":"2026-12-29T10:00:00Z","hostname":"","note":"desk"}""",
+                                ContentType.Application.Json, HttpStatusCode.Created)
+                    }
+                }
+                post("/api/machines/{name}") {
+                    machineUpdates += call.parameters["name"]!! to call.receiveText()
+                    call.respondText(
+                        """{"name":"lab","ip":"10.0.0.5","role":"rule","enabled":false,""" +
+                        """"created":"2026-12-29T10:00:00Z","hostname":"","note":"desk"}""",
+                        ContentType.Application.Json)
+                }
+                delete("/api/machines/{name}") {
+                    machineRemoves += call.parameters["name"]!!
+                    call.respondText("""{"removed":true}""", ContentType.Application.Json)
                 }
                 get("/api/emulators") {
                     call.respondText(
@@ -229,7 +270,8 @@ class CorralClientTest {
         val c = client()
         c.refreshCapabilities()
         assertEquals(Capabilities(canForceFree = true, canSaveConfig = true, canControlEmulators = true,
-            canInstallUpdate = true, daemonHost = true), c.capabilities())
+            canInstallUpdate = true, daemonHost = true, canManageMachines = true), c.capabilities())
+        assertTrue(c.capabilities().canManageMachines)
     }
 
     @Test fun monitorWhoamiMapsToFailClosedCapabilities() = testApplication {
@@ -237,7 +279,8 @@ class CorralClientTest {
         val c = client()
         c.refreshCapabilities()
         assertEquals(Capabilities(canForceFree = false, canSaveConfig = false, canControlEmulators = false,
-            canInstallUpdate = false, daemonHost = false), c.capabilities())
+            canInstallUpdate = false, daemonHost = false, canManageMachines = false), c.capabilities())
+        assertFalse(c.capabilities().canManageMachines)
     }
 
     @Test fun whoamiFailureIsTheSameFailClosedDefault() = testApplication {
@@ -245,7 +288,64 @@ class CorralClientTest {
         val c = client()
         c.refreshCapabilities()
         assertEquals(Capabilities(canForceFree = false, canSaveConfig = false, canControlEmulators = false,
-            canInstallUpdate = false, daemonHost = null), c.capabilities())
+            canInstallUpdate = false, daemonHost = null, canManageMachines = false), c.capabilities())
+        assertFalse(c.capabilities().canManageMachines)
+    }
+
+    @Test fun machinesParseResponse() = testApplication {
+        assertEquals(
+            listOf(MachineInfo("lab", "10.0.0.5", "monitor", enabled = true,
+                created = "2026-12-29T10:00:00Z", hostname = "lab-pc", note = "desk")),
+            client().machines(),
+        )
+    }
+
+    @Test fun addMachinePostsJsonAndParsesCreated() = testApplication {
+        val result = client().addMachine("lab", "10.0.0.5", "monitor", "desk")
+        assertTrue(result.isSuccess)
+        assertEquals("lab", result.getOrThrow().name)
+        val body = machineAdds.single()
+        assertTrue(body.contains("\"name\":\"lab\""), body)
+        assertTrue(body.contains("\"ip\":\"10.0.0.5\""), body)
+        assertTrue(body.contains("\"role\":\"monitor\""), body)
+        assertTrue(body.contains("\"note\":\"desk\""), body)
+    }
+
+    @Test fun addMachine400BecomesResultFailureWithDaemonMessage() = testApplication {
+        val result = client().addMachine("lab", "bad", "monitor", "")
+        val e = result.exceptionOrNull()
+        assertTrue(e is MachineApiException, "expected MachineApiException, got $e")
+        assertEquals("invalid machine IP - use an IPv4 or IPv6 literal", e?.message)
+    }
+
+    @Test fun addMachine403BecomesADaemonRefusal() = testApplication {
+        val e = assertFailsWith<DaemonRefusedException> {
+            client().addMachine("lab", "denied", "monitor", "")
+        }
+        assertEquals(403, e.status)
+        assertEquals("corral: machine management is rule-only", e.reason)
+    }
+
+    @Test fun addMachine401BecomesADaemonRefusal() = testApplication {
+        val e = assertFailsWith<DaemonRefusedException> {
+            client().addMachine("lab", "unauthorized", "monitor", "")
+        }
+        assertEquals(401, e.status)
+    }
+
+    @Test fun setMachinePostsOnlySetFieldsAndRemoveDeletes() = testApplication {
+        val c = client()
+        val updated = c.setMachine("lab", enabled = false, role = "rule").getOrThrow()
+        assertEquals(false, updated.enabled)
+        assertEquals("rule", updated.role)
+        val (name, body) = machineUpdates.single()
+        assertEquals("lab", name)
+        assertTrue(body.contains("\"enabled\":false"), body)
+        assertTrue(body.contains("\"role\":\"rule\""), body)
+        assertFalse(body.contains("\"ip\""), body)
+
+        assertTrue(c.removeMachine("lab").isSuccess)
+        assertEquals(listOf("lab"), machineRemoves)
     }
 
     @Test fun everyRequestCarriesTheBearerWhenATokenIsConfigured() = testApplication {

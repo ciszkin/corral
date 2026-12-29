@@ -1,5 +1,6 @@
 package dev.corral
 
+import io.ktor.client.plugins.websocket.DefaultClientWebSocketSession
 import io.ktor.client.plugins.websocket.WebSockets
 import io.ktor.client.plugins.websocket.webSocketSession
 import io.ktor.client.request.delete
@@ -16,14 +17,24 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
+import io.ktor.server.application.ApplicationCallPipeline
+import io.ktor.server.application.call
+import io.ktor.server.request.path
+import io.ktor.server.routing.routing
 import io.ktor.server.testing.ApplicationTestBuilder
 import io.ktor.server.testing.testApplication
+import io.ktor.server.websocket.webSocket
+import io.ktor.websocket.Frame
+import io.ktor.websocket.readText
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.coroutineContext
 import io.ktor.websocket.close
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -37,6 +48,8 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFails
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /** Task 2's acceptance: every row of the plan's route×method matrix, plus the Review Focus pins. */
@@ -60,6 +73,18 @@ class AccessControlTest {
         }
     }
 
+    private fun whitelistDir(): Path = createTempDirectory("whitelist").resolve("whitelist.d")
+
+    private fun addMachine(
+        dir: Path,
+        name: String,
+        ip: String,
+        role: DaemonRole,
+        enabled: Boolean = true,
+    ) {
+        Whitelist.write(dir, MachineEntry(name = name, ip = ip, role = role, enabled = enabled))
+    }
+
     private fun tokenDaemon(
         access: AccessControl,
         devices: List<Device> = listOf(Device("dev1", "device")),
@@ -76,6 +101,42 @@ class AccessControlTest {
         // client sends no Host header on a relative URL, which the guard would rightly refuse).
         application { corralModule(env); installMcp(env) }
     }
+
+    /**
+     * A real WebSocket route that tracks each connection against [AccessControl] with the machine
+     * name in the path (or null for "bearer"). The gate is left off so the test can bind any machine
+     * without forging a source address; revocation still runs through the production track/cancel path.
+     */
+    private fun ApplicationTestBuilder.corralWithSocketSeam(access: AccessControl) {
+        val devices = listOf(Device("dev1", "device"))
+        val env = AppEnv({ devices }, LeaseManager({ devices }, null))
+        application {
+            corralModule(env)
+            routing {
+                webSocket("/test-ws/{machine}") {
+                    val machine = call.parameters["machine"]!!.takeIf { it != "bearer" }
+                    access.track(this, machine)
+                    send(Frame.Text("ready"))
+                    for (frame in incoming) {
+                        if (frame is Frame.Text) send(Frame.Text(frame.readText()))
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun DefaultClientWebSocketSession.awaitReady() {
+        val first = withTimeout(5_000) { incoming.receive() }
+        assertEquals("ready", (first as? Frame.Text)?.readText())
+    }
+
+    /** Round-trips one frame; null when the server closed/cancelled the socket. */
+    private suspend fun DefaultClientWebSocketSession.ping(): String? = runCatching {
+        withTimeout(2_000) {
+            send(Frame.Text("ping"))
+            (incoming.receive() as? Frame.Text)?.readText()
+        }
+    }.getOrNull()
 
     private fun assertAllowed(status: HttpStatusCode, where: String) {
         assertNotEquals(HttpStatusCode.Unauthorized, status, "$where must not be 401 for an authenticated principal")
@@ -553,5 +614,450 @@ class AccessControlTest {
             contentType(ContentType.Application.Json)
             setBody("{}")
         }.status, "a late-created access file must not start gating this process")
+    }
+
+    // ---- machine whitelist: source-address authentication in token mode ------------------
+
+    @Test fun loopbackSourceNeverMatchesAWhitelistEntry() {
+        val wl = whitelistDir()
+        addMachine(wl, "local4", "127.0.0.1", DaemonRole.RULE)
+        addMachine(wl, "local6", "::1", DaemonRole.RULE)
+        val access = AccessControl(accessFile(), wl)
+
+        assertEquals(AccessDecision.Unauthorized, access.decide("GET", "/api/devices", null, "127.0.0.1"))
+        assertEquals(AccessDecision.Unauthorized, access.decide("PUT", "/api/config", null, "127.0.0.1"))
+        assertEquals(AccessDecision.Unauthorized, access.decide("GET", "/api/devices", null, "::1"))
+        assertEquals(AccessDecision.Unauthorized, access.decide("GET", "/api/devices", null, "0:0:0:0:0:0:0:1"))
+        assertNull(access.principalFor(null, "127.0.0.1"))
+        assertNull(access.principalFor(null, "::1"))
+    }
+
+    @Test fun isLoopbackRecognizesLoopbackLiteralsAndNeverResolvesNames() {
+        val access = AccessControl(accessFile(), whitelistDir())
+        assertTrue(access.isLoopback("127.0.0.1"))
+        assertTrue(access.isLoopback("127.255.255.254"))
+        assertTrue(access.isLoopback("::1"))
+        assertTrue(access.isLoopback("0:0:0:0:0:0:0:1"))
+
+        assertFalse(access.isLoopback(null))
+        assertFalse(access.isLoopback(""))
+        assertFalse(access.isLoopback("100.64.0.1"))
+        assertFalse(access.isLoopback("2001:db8::1"))
+        assertFalse(access.isLoopback("::"))
+        assertFalse(access.isLoopback("example.com"))
+        assertFalse(access.isLoopback("localhost"))
+        assertFalse(access.isLoopback("127.0.0.999"))
+        assertFalse(access.isLoopback("100.64.0.1:8798"))
+    }
+
+    @Test fun enabledRuleMachineIsAuthorizedBySourceAddress() {
+        val wl = whitelistDir()
+        addMachine(wl, "desk-rule", "100.64.0.10", DaemonRole.RULE)
+        val access = AccessControl(accessFile(), wl)
+
+        assertEquals(AccessDecision.Allow, access.decide("PUT", "/api/config", null, "100.64.0.10"))
+        assertEquals(AccessDecision.Allow, access.decide("GET", "/api/config", null, "100.64.0.10"))
+        assertEquals(AccessDecision.Allow, access.decide("POST", "/api/leases", null, "100.64.0.10"))
+        assertEquals(AccessDecision.Allow, access.decide("GET", "/api/devices", null, "100.64.0.10"))
+        assertTrue(access.decide("GET", "/api/nope", null, "100.64.0.10") is AccessDecision.Forbidden,
+            "a whitelisted rule machine still hits the unknown-route denial")
+
+        val principal = access.principalFor(null, "100.64.0.10")
+        assertNotNull(principal)
+        assertEquals(DaemonRole.RULE, principal.role)
+        assertEquals("desk-rule", principal.machine)
+    }
+
+    @Test fun enabledMonitorMachineGetsTheMonitorMatrix() {
+        val wl = whitelistDir()
+        addMachine(wl, "desk-monitor", "100.64.0.11", DaemonRole.MONITOR)
+        val access = AccessControl(accessFile(), wl)
+
+        assertEquals(AccessDecision.Allow, access.decide("GET", "/api/devices", null, "100.64.0.11"))
+        assertEquals(AccessDecision.Allow, access.decide("GET", "/api/status", null, "100.64.0.11"))
+        assertEquals(AccessDecision.Allow, access.decide("GET", "/api/whoami", null, "100.64.0.11"))
+        assertTrue(access.decide("GET", "/api/config", null, "100.64.0.11") is AccessDecision.Forbidden)
+        assertTrue(access.decide("PUT", "/api/config", null, "100.64.0.11") is AccessDecision.Forbidden)
+        assertTrue(access.decide("POST", "/api/leases", null, "100.64.0.11") is AccessDecision.Forbidden)
+        assertTrue(access.decide("POST", "/api/emulators/Pixel/start", null, "100.64.0.11") is AccessDecision.Forbidden)
+        assertTrue(access.decide("POST", "/mcp", null, "100.64.0.11") is AccessDecision.Forbidden)
+        assertTrue(access.decide("GET", "/api/nope", null, "100.64.0.11") is AccessDecision.Forbidden)
+        assertTrue(access.decide("GET", "/api/devices/ser-1/screenshot", null, "100.64.0.11") is AccessDecision.Forbidden)
+
+        val principal = access.principalFor(null, "100.64.0.11")
+        assertNotNull(principal)
+        assertEquals(DaemonRole.MONITOR, principal.role)
+        assertEquals("desk-monitor", principal.machine)
+    }
+
+    @Test fun monitorMachineScreenshotUsesTheAccessFileGlobalGrants() {
+        val wl = whitelistDir()
+        addMachine(wl, "desk-monitor", "100.64.0.12", DaemonRole.MONITOR)
+
+        val granted = AccessControl(accessFile(grants = "ser-9"), wl)
+        assertEquals(AccessDecision.Allow,
+            granted.decide("GET", "/api/devices/ser-9/screenshot", null, "100.64.0.12"))
+        assertTrue(granted.decide("GET", "/api/devices/ser-1/screenshot", null, "100.64.0.12") is AccessDecision.Forbidden)
+
+        val wildcard = AccessControl(accessFile(grants = "*"), wl)
+        assertEquals(AccessDecision.Allow, wildcard.decide("GET", "/api/devices/ser-1/screenshot", null, "100.64.0.12"))
+
+        val noGrants = AccessControl(accessFile(), wl)
+        assertTrue(noGrants.decide("GET", "/api/devices/ser-9/screenshot", null, "100.64.0.12") is AccessDecision.Forbidden)
+    }
+
+    @Test fun disabledOrUnknownMachineFallsBackToUnauthorized() {
+        val wl = whitelistDir()
+        addMachine(wl, "disabled", "100.64.0.13", DaemonRole.RULE, enabled = false)
+        addMachine(wl, "other", "100.64.0.14", DaemonRole.RULE)
+        val access = AccessControl(accessFile(), wl)
+
+        assertEquals(AccessDecision.Unauthorized, access.decide("GET", "/api/devices", null, "100.64.0.13"))
+        assertEquals(AccessDecision.Unauthorized, access.decide("PUT", "/api/config", null, "100.64.0.13"))
+        assertEquals(AccessDecision.Unauthorized, access.decide("GET", "/api/devices", null, "100.64.0.99"))
+        assertEquals(AccessDecision.Unauthorized, access.decide("GET", "/api/devices", null, null))
+        assertNull(access.principalFor(null, "100.64.0.13"))
+        assertNull(access.principalFor(null, "100.64.0.99"))
+        assertNull(access.principalFor(null, null))
+    }
+
+    @Test fun validRuleBearerWinsOverMonitorWhitelistEntryOnSameSource() {
+        val wl = whitelistDir()
+        addMachine(wl, "laptop", "100.64.0.15", DaemonRole.MONITOR)
+        val access = AccessControl(accessFile(), wl)
+
+        assertEquals(AccessDecision.Allow, access.decide("PUT", "/api/config", rule, "100.64.0.15"))
+        val rulePrincipal = access.principalFor(rule, "100.64.0.15")
+        assertNotNull(rulePrincipal)
+        assertEquals(DaemonRole.RULE, rulePrincipal.role)
+        assertNull(rulePrincipal.machine)
+
+        assertTrue(access.decide("PUT", "/api/config", monitor, "100.64.0.15") is AccessDecision.Forbidden)
+        val monitorPrincipal = access.principalFor(monitor, "100.64.0.15")
+        assertNotNull(monitorPrincipal)
+        assertEquals(DaemonRole.MONITOR, monitorPrincipal.role)
+        assertNull(monitorPrincipal.machine)
+
+        assertTrue(access.decide("PUT", "/api/config", null, "100.64.0.15") is AccessDecision.Forbidden)
+        val machinePrincipal = access.principalFor(null, "100.64.0.15")
+        assertNotNull(machinePrincipal)
+        assertEquals(DaemonRole.MONITOR, machinePrincipal.role)
+        assertEquals("laptop", machinePrincipal.machine)
+    }
+
+    @Test fun missingWhitelistDirectoryMatchesThePreWhitelistDecisionTable() {
+        val access = AccessControl(accessFile(grants = "ser-9"), createTempDirectory("wl").resolve("absent"))
+
+        assertEquals(AccessDecision.Allow, access.decide("GET", "/api/devices", rule, "100.64.0.20"))
+        assertEquals(AccessDecision.Allow, access.decide("GET", "/api/devices", monitor, "100.64.0.20"))
+        assertEquals(AccessDecision.Unauthorized, access.decide("GET", "/api/devices", null, "100.64.0.20"))
+        assertEquals(AccessDecision.Unauthorized, access.decide("GET", "/api/devices", null, null))
+        assertEquals(AccessDecision.Unauthorized, access.decide("GET", "/api/devices", null, "127.0.0.1"))
+        assertEquals(AccessDecision.Unauthorized, access.decide("GET", "/api/devices", "bad", "100.64.0.20"))
+        assertTrue(access.decide("PUT", "/api/config", monitor, "100.64.0.20") is AccessDecision.Forbidden)
+        assertEquals(AccessDecision.Allow, access.decide("PUT", "/api/config", rule, "100.64.0.20"))
+        assertEquals(AccessDecision.Allow, access.decide("GET", "/api/devices/ser-9/screenshot", monitor, null))
+        assertTrue(access.decide("GET", "/api/devices/ser-1/screenshot", monitor, null) is AccessDecision.Forbidden)
+    }
+
+    @Test fun legacyLocalModeNeverConsultsTheWhitelist() {
+        val wl = whitelistDir()
+        addMachine(wl, "local", "127.0.0.1", DaemonRole.RULE)
+        addMachine(wl, "remote", "100.64.0.30", DaemonRole.RULE)
+        val access = AccessControl(accessFile().resolveSibling("absent"), wl)
+
+        assertFalse(access.tokenMode)
+        assertEquals(AccessDecision.Allow, access.decide("PUT", "/api/config", null, "100.64.0.30"))
+        assertEquals(AccessDecision.Allow, access.decide("GET", "/api/devices", null, "127.0.0.1"))
+        assertEquals(AccessDecision.Allow, access.decide("GET", "/api/devices", null, null))
+        assertNull(access.principalFor(null, "100.64.0.30"))
+    }
+
+    @Test fun unparseableHostnameAndNullSourcesNeverWhitelist() {
+        val wl = whitelistDir()
+        addMachine(wl, "net-rule", "100.64.0.16", DaemonRole.RULE)
+        val access = AccessControl(accessFile(), wl)
+
+        for (source in listOf(
+            null, "", " ", "example.com", "not-an-ip", "100.64.0.999", "100.640.0.16",
+            "100.64.0.0/24", "100.64.0.16:8798", "agent-1.tailnet", "0:0:0:0:0:0:0:2",
+        )) {
+            assertEquals(AccessDecision.Unauthorized, access.decide("GET", "/api/devices", null, source),
+                "source=$source must never match a whitelist entry")
+            assertFalse(access.isLoopback(source), "source=$source is not loopback")
+            assertNull(access.principalFor(null, source), "source=$source yields no principal")
+        }
+        assertEquals(AccessDecision.Allow, access.decide("GET", "/api/devices", null, "100.64.0.16"))
+    }
+
+    @Test fun invalidWhitelistEntriesNeverMatch() {
+        val wl = createTempDirectory("wl-invalid").resolve("whitelist.d")
+        Files.createDirectories(wl)
+        fun raw(name: String, ip: String, role: String = "rule", recordedName: String = name) {
+            Files.writeString(wl.resolve(name),
+                "${Whitelist.NAME_KEY}=$recordedName\n" +
+                    "${Whitelist.IP_KEY}=$ip\n" +
+                    "${Whitelist.ROLE_KEY}=$role\n" +
+                    "${Whitelist.ENABLED_KEY}=true\n")
+        }
+        raw("hostname-ip", "agent-1.tailnet")
+        raw("bad-octet", "100.64.0.999")
+        raw("cidr-ip", "100.64.0.0/24")
+        raw("bad-role", "100.64.0.40", role = "admin")
+        raw("mismatched-name", "100.64.0.41", recordedName = "different-name")
+        // the valid file pins the hostname test to a real IP entry; a source hostname must still never match
+        addMachine(wl, "valid-host", "100.64.0.42", DaemonRole.RULE)
+        Files.writeString(wl.resolve("valid-host"),
+            Files.readString(wl.resolve("valid-host")) + "${Whitelist.HOSTNAME_KEY}=agent-1.tailnet\n")
+        val access = AccessControl(accessFile(), wl)
+
+        assertEquals(AccessDecision.Unauthorized, access.decide("GET", "/api/devices", null, "agent-1.tailnet"))
+        assertEquals(AccessDecision.Unauthorized, access.decide("GET", "/api/devices", null, "100.64.0.999"))
+        assertEquals(AccessDecision.Unauthorized, access.decide("GET", "/api/devices", null, "100.64.0.0/24"))
+        assertEquals(AccessDecision.Unauthorized, access.decide("GET", "/api/devices", null, "100.64.0.40"))
+        assertEquals(AccessDecision.Unauthorized, access.decide("GET", "/api/devices", null, "100.64.0.41"))
+        assertEquals(AccessDecision.Allow, access.decide("GET", "/api/devices", null, "100.64.0.42"))
+    }
+
+    // ---- machine whitelist live reload and per-machine session revocation ------------------
+
+    @Test fun disablingMachineClosesOnlyItsOwnSocket() = testApplication {
+        val wl = whitelistDir()
+        addMachine(wl, "a", "100.64.1.1", DaemonRole.RULE)
+        addMachine(wl, "b", "100.64.1.2", DaemonRole.RULE)
+        val access = AccessControl(accessFile(), wl)
+        val revoked = mutableListOf<Set<String>>()
+        access.onMachinesRevoked { revoked += it }
+        corralWithSocketSeam(access)
+
+        val ws = createClient { install(WebSockets) }
+        val a = ws.webSocketSession("/test-ws/a")
+        val b = ws.webSocketSession("/test-ws/b")
+        a.awaitReady()
+        b.awaitReady()
+
+        Whitelist.setEnabled(wl, "a", false)
+        access.current()
+
+        assertNull(a.ping(), "disabling machine a must close its open socket")
+        assertEquals("ping", b.ping(), "disabling machine a must leave machine b's socket open")
+        assertEquals(listOf(setOf("a")), revoked)
+        assertNull(access.principalFor(null, "100.64.1.1"))
+        assertEquals("b", access.principalFor(null, "100.64.1.2")?.machine)
+    }
+
+    @Test fun deletingMachineFileClosesOnlyItsOwnSocket() = testApplication {
+        val wl = whitelistDir()
+        addMachine(wl, "a", "100.64.1.3", DaemonRole.RULE)
+        addMachine(wl, "b", "100.64.1.4", DaemonRole.RULE)
+        val access = AccessControl(accessFile(), wl)
+        val revoked = mutableListOf<Set<String>>()
+        access.onMachinesRevoked { revoked += it }
+        corralWithSocketSeam(access)
+
+        val ws = createClient { install(WebSockets) }
+        val a = ws.webSocketSession("/test-ws/a")
+        val b = ws.webSocketSession("/test-ws/b")
+        a.awaitReady()
+        b.awaitReady()
+
+        assertTrue(Whitelist.remove(wl, "a"))
+        access.current()
+
+        assertNull(a.ping(), "deleting machine a must close its open socket")
+        assertEquals("ping", b.ping(), "deleting machine a must leave machine b's socket open")
+        assertEquals(listOf(setOf("a")), revoked)
+        assertNull(access.principalFor(null, "100.64.1.3"))
+        assertEquals("b", access.principalFor(null, "100.64.1.4")?.machine)
+    }
+
+    @Test fun unrelatedWhitelistWriteCancelsNothing() = testApplication {
+        val wl = whitelistDir()
+        addMachine(wl, "a", "100.64.1.5", DaemonRole.RULE)
+        addMachine(wl, "b", "100.64.1.6", DaemonRole.RULE)
+        val access = AccessControl(accessFile(), wl)
+        val revoked = mutableListOf<Set<String>>()
+        access.onMachinesRevoked { revoked += it }
+        corralWithSocketSeam(access)
+
+        val ws = createClient { install(WebSockets) }
+        val a = ws.webSocketSession("/test-ws/a")
+        val b = ws.webSocketSession("/test-ws/b")
+        a.awaitReady()
+        b.awaitReady()
+
+        // another machine appears
+        addMachine(wl, "c", "100.64.1.7", DaemonRole.RULE)
+        access.current()
+        assertEquals("ping", a.ping(), "adding machine c must not close a's socket")
+        assertEquals("ping", b.ping(), "adding machine c must not close b's socket")
+
+        // an existing machine's metadata changes
+        val updated = Whitelist.load(wl).getValue("b").copy(note = "updated note")
+        Whitelist.write(wl, updated)
+        access.current()
+        assertEquals("ping", a.ping(), "editing b's metadata must not close a's socket")
+        assertEquals("ping", b.ping(), "editing b's metadata must not close b's socket")
+
+        // unrelated file noise in the directory
+        Files.writeString(wl.resolve("noise.tmp"), "not a machine entry\n")
+        access.current()
+        assertEquals("ping", a.ping(), "unrelated whitelist noise must not close a's socket")
+        assertEquals("ping", b.ping(), "unrelated whitelist noise must not close b's socket")
+        assertTrue(revoked.isEmpty(), "unrelated whitelist changes must not revoke any machine: $revoked")
+    }
+
+    @Test fun accessFileRotationStillClosesEveryGenerationSocket() = testApplication {
+        val path = accessFile()
+        val wl = whitelistDir()
+        addMachine(wl, "a", "100.64.1.8", DaemonRole.RULE)
+        addMachine(wl, "b", "100.64.1.9", DaemonRole.RULE)
+        val access = AccessControl(path, wl)
+        val revokedMachines = mutableListOf<Set<String>>()
+        val revokedGenerations = mutableListOf<Long>()
+        access.onMachinesRevoked { revokedMachines += it }
+        access.onRevoked { revokedGenerations += it }
+        corralWithSocketSeam(access)
+
+        val ws = createClient { install(WebSockets) }
+        val a = ws.webSocketSession("/test-ws/a")
+        val b = ws.webSocketSession("/test-ws/b")
+        a.awaitReady()
+        b.awaitReady()
+
+        val rotated = "rule-token-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        Thread.sleep(5)
+        AccessFile.upsert(path, DaemonRole.RULE, rotated)
+        access.current()
+
+        assertNull(a.ping(), "access-file rotation must close every old-generation socket (a)")
+        assertNull(b.ping(), "access-file rotation must close every old-generation socket (b)")
+        assertTrue(revokedMachines.isEmpty(), "rotation is generation-wide, not a machine revocation: $revokedMachines")
+        assertEquals(1, revokedGenerations.size)
+        assertEquals(Whitelist.load(wl).keys, setOf("a", "b"), "rotation must not disturb the whitelist entries")
+    }
+
+    @Test fun whitelistDirectoryCreatedAfterStartIsPickedUpOnNextRequest() {
+        val wl = whitelistDir()
+        val access = AccessControl(accessFile(), wl)
+        val revoked = mutableListOf<Set<String>>()
+        access.onMachinesRevoked { revoked += it }
+        assertFalse(Files.exists(wl))
+        assertNull(access.principalFor(null, "100.64.1.10"))
+
+        addMachine(wl, "late", "100.64.1.10", DaemonRole.RULE)
+        assertNotNull(access.current())
+        assertEquals("late", access.principalFor(null, "100.64.1.10")?.machine)
+        assertTrue(revoked.isEmpty(), "creating whitelist.d after start must not revoke anything: $revoked")
+
+        // the late-created directory is now the baseline: disabling that entry revokes it
+        assertTrue(Whitelist.setEnabled(wl, "late", false))
+        access.current()
+        assertEquals(listOf(setOf("late")), revoked)
+        assertNull(access.principalFor(null, "100.64.1.10"))
+    }
+
+    @Test fun revokeMachinesNotifiesOnlyMachineHooksWithTheRevokedNames() {
+        val wl = whitelistDir()
+        addMachine(wl, "a", "100.64.1.11", DaemonRole.RULE)
+        addMachine(wl, "b", "100.64.1.12", DaemonRole.RULE)
+        val access = AccessControl(accessFile(), wl)
+        val machineHooks = mutableListOf<Set<String>>()
+        val generationHooks = mutableListOf<Long>()
+        access.onMachinesRevoked { machineHooks += it }
+        access.onRevoked { generationHooks += it }
+
+        access.current()
+        assertTrue(machineHooks.isEmpty(), "an unchanged whitelist must not revoke anything")
+        assertTrue(generationHooks.isEmpty())
+
+        assertTrue(Whitelist.setEnabled(wl, "a", false))
+        access.current()
+        assertEquals(listOf(setOf("a")), machineHooks)
+        assertTrue(generationHooks.isEmpty(), "machine revocation must not fire generation hooks")
+
+        access.revokeMachines(setOf("b"))
+        assertEquals(listOf(setOf("a"), setOf("b")), machineHooks)
+        assertTrue(generationHooks.isEmpty())
+
+        access.revokeMachines(emptySet())
+        assertEquals(2, machineHooks.size, "an empty machine revocation must be a no-op")
+    }
+
+    @Test fun initiallyDisabledOrAbsentEntriesNeverSpuriouslyRevoke() {
+        val wl = whitelistDir()
+        addMachine(wl, "a", "100.64.1.13", DaemonRole.RULE)
+        addMachine(wl, "b", "100.64.1.14", DaemonRole.RULE, enabled = false)
+        val access = AccessControl(accessFile(), wl)
+        val revoked = mutableListOf<Set<String>>()
+        access.onMachinesRevoked { revoked += it }
+
+        access.current()
+        assertTrue(revoked.isEmpty())
+
+        // b was already disabled at start, so deleting it is not a transition out of the active set
+        assertTrue(Whitelist.remove(wl, "b"))
+        access.current()
+        assertTrue(revoked.isEmpty(), "deleting an already-disabled entry must not revoke: $revoked")
+
+        assertTrue(Whitelist.remove(wl, "a"))
+        access.current()
+        assertEquals(listOf(setOf("a")), revoked)
+    }
+
+    @Test fun disablingMachineDropsItsMcpSessionAndTickets() = testApplication {
+        val wl = whitelistDir()
+        addMachine(wl, "laptop", "100.64.1.15", DaemonRole.RULE)
+        val access = AccessControl(accessFile(), wl)
+        val devices = listOf(Device("dev1", "device"))
+        val leases = LeaseManager({ devices }, null)
+        val env = AppEnv({ devices }, leases, access = access)
+        application {
+            corralModule(env)
+            installMcp(env)
+            // The test client's source is loopback (never whitelisted), so bind the MCP calls to
+            // the whitelisted machine after the gate resolves the qualifying rule bearer.
+            intercept(ApplicationCallPipeline.Plugins) {
+                val principal = call.attributes.getOrNull(PrincipalKey)
+                if (principal != null && call.request.path() == "/mcp") {
+                    call.attributes.put(PrincipalKey, principal.copy(machine = "laptop"))
+                }
+            }
+        }
+        suspend fun mcp(body: String, sid: String? = null) = client.post("/mcp") {
+            header(HttpHeaders.Authorization, "Bearer $rule")
+            header(HttpHeaders.Accept, "application/json, text/event-stream")
+            contentType(ContentType.Application.Json)
+            sid?.let { header("mcp-session-id", it) }
+            setBody(body)
+        }
+        val init = mcp(
+            """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"laptop-agent","version":"1"}}}""")
+        assertEquals(HttpStatusCode.OK, init.status)
+        val sid = init.headers["mcp-session-id"]!!
+        val claim = CoroutineScope(coroutineContext).launch {
+            mcp("""{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"claim","arguments":{"selector":{"serial":"dev1"},"waitSeconds":60}}}""", sid)
+        }
+        withTimeout(5_000) { while (leases.queueSnapshot().isEmpty()) delay(10) }
+        assertTrue(leases.queueSnapshot().single().owner.startsWith("mcp:laptop-agent:"))
+
+        assertTrue(Whitelist.setEnabled(wl, "laptop", false))
+        // the next request reloads whitelist.d; the original rule bearer still authenticates
+        assertEquals(HttpStatusCode.OK, client.get("/api/devices") {
+            header(HttpHeaders.Authorization, "Bearer $rule")
+        }.status)
+
+        var last: HttpStatusCode? = null
+        withTimeout(5_000) {
+            while (true) {
+                last = mcp("""{"jsonrpc":"2.0","id":3,"method":"tools/list"}""", sid).status
+                if (last != HttpStatusCode.OK) break
+                delay(25)
+            }
+        }
+        assertTrue(last == HttpStatusCode.NotFound || last == HttpStatusCode.BadRequest,
+            "disabling a machine must drop its MCP session; last status was $last")
+        withTimeout(5_000) { while (leases.queueSnapshot().isNotEmpty()) delay(10) }
+        claim.cancelAndJoin()
     }
 }

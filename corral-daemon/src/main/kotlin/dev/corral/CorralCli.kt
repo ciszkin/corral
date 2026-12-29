@@ -23,6 +23,7 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Duration
+import java.time.Instant
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.util.concurrent.CompletableFuture
@@ -779,6 +780,167 @@ internal fun accessRole(args: List<String>): DaemonRole? {
         i += if (arg == "--role") 2 else 1
     }
     return role
+}
+
+/** Usage spelling for `corral machines`, shared by the help text and the CLI itself. */
+internal const val MACHINES_USAGE =
+    "machines list|show N|add <ip> --name N [--role monitor|rule] [--note T]|enable N|disable N|remove N --yes"
+
+private fun machineRoleName(role: DaemonRole): String = when (role) {
+    DaemonRole.RULE -> "rule"
+    DaemonRole.MONITOR -> "monitor"
+}
+
+private fun machinesUsageError(): Int {
+    System.err.println("corral: usage: corral $MACHINES_USAGE")
+    return 2
+}
+
+private fun unknownMachine(name: String): Int {
+    System.err.println("corral: unknown machine: $name")
+    return 1
+}
+
+private fun addMachineEntry(dir: Path, rest: List<String>): Int {
+    var ipRaw: String? = null
+    var name: String? = null
+    var role: DaemonRole? = null
+    var roleSeen = false
+    var note: String? = null
+    var bad = false
+    var i = 0
+    while (i < rest.size) {
+        val a = rest[i]
+        when {
+            a == "--name" || a.startsWith("--name=") -> {
+                val v = if (a == "--name") rest.getOrNull(++i) else a.substringAfter('=')
+                if (v == null || name != null) bad = true else name = v
+            }
+            a == "--role" || a.startsWith("--role=") -> {
+                val v = if (a == "--role") rest.getOrNull(++i) else a.substringAfter('=')
+                val parsed = when (v) {
+                    "monitor" -> DaemonRole.MONITOR
+                    "rule" -> DaemonRole.RULE
+                    else -> null
+                }
+                if (parsed == null || roleSeen) bad = true else { role = parsed; roleSeen = true }
+            }
+            a == "--note" || a.startsWith("--note=") -> {
+                val v = if (a == "--note") rest.getOrNull(++i) else a.substringAfter('=')
+                if (v == null || note != null) bad = true else note = v
+            }
+            a.startsWith("-") -> bad = true
+            ipRaw == null -> ipRaw = a
+            else -> bad = true
+        }
+        i++
+    }
+    val nameValue = name
+    if (bad || ipRaw == null || nameValue == null) return machinesUsageError()
+    val ip = Whitelist.normalizeIp(ipRaw) ?: run {
+        System.err.println("corral: invalid machine IP: $ipRaw")
+        return 2
+    }
+    if (!Whitelist.validName(nameValue)) {
+        System.err.println("corral: invalid machine name: $nameValue")
+        return 2
+    }
+    val rawNote = note.orEmpty()
+    Whitelist.noteError(rawNote)?.let {
+        System.err.println("corral: invalid machine note: $it")
+        return 2
+    }
+    val noteValue = rawNote.trim()
+    if (Files.exists(dir.resolve(nameValue)) || Whitelist.load(dir).containsKey(nameValue)) {
+        System.err.println("corral: machine already exists: $nameValue (conflict)")
+        return 1
+    }
+    val entry = MachineEntry(
+        name = nameValue,
+        ip = ip,
+        role = role ?: DaemonRole.MONITOR,
+        enabled = true,
+        created = Instant.now().toString(),
+        note = noteValue,
+    )
+    Whitelist.write(dir, entry)
+    println("added machine ${entry.name} (${entry.ip}, ${machineRoleName(entry.role)})")
+    return 0
+}
+
+/**
+ * `corral machines ...`: manage `whitelist.d` entries directly (like `corral access token`),
+ * printing metadata only. Exit codes: 0 success, 1 unknown/invalid target or duplicate name,
+ * 2 usage or bad input (and a remove without `--yes`).
+ */
+internal fun machinesCommand(args: List<String>, dir: Path = Whitelist.defaultDir()): Int {
+    val sub = args.firstOrNull()
+    val rest = args.drop(1)
+    return when (sub) {
+        "list" -> {
+            if (rest.isNotEmpty()) return machinesUsageError()
+            val machines = Whitelist.load(dir).values.sortedBy { it.name }
+            if (machines.isEmpty()) {
+                println("no machines")
+            } else {
+                println("NAME\tIP\tROLE\tSTATE\tNOTE")
+                for (m in machines) {
+                    println(listOf(
+                        m.name, m.ip, machineRoleName(m.role),
+                        if (m.enabled) "enabled" else "disabled", m.note,
+                    ).joinToString("\t"))
+                }
+            }
+            0
+        }
+        "show" -> {
+            if (rest.size != 1) return machinesUsageError()
+            val name = rest[0]
+            if (!Whitelist.validName(name)) return unknownMachine(name)
+            val entry = Whitelist.load(dir)[name] ?: return unknownMachine(name)
+            println("name: ${entry.name}")
+            println("ip: ${entry.ip}")
+            println("role: ${machineRoleName(entry.role)}")
+            println("enabled: ${entry.enabled}")
+            if (entry.created.isNotEmpty()) println("created: ${entry.created}")
+            if (entry.hostname.isNotEmpty()) println("hostname: ${entry.hostname}")
+            println("note: ${entry.note}")
+            0
+        }
+        "add" -> addMachineEntry(dir, rest)
+        "enable", "disable" -> {
+            if (rest.size != 1) return machinesUsageError()
+            val name = rest[0]
+            if (!Whitelist.validName(name)) return unknownMachine(name)
+            val enabled = sub == "enable"
+            if (!Whitelist.setEnabled(dir, name, enabled)) return unknownMachine(name)
+            println(if (enabled) "enabled $name" else "disabled $name")
+            0
+        }
+        "remove" -> {
+            var name: String? = null
+            var yes = false
+            var bad = false
+            for (a in rest) {
+                when {
+                    a == "--yes" -> yes = true
+                    a.startsWith("-") || name != null -> bad = true
+                    else -> name = a
+                }
+            }
+            val nameValue = name
+            if (bad || nameValue == null) return machinesUsageError()
+            if (!Whitelist.validName(nameValue)) return unknownMachine(nameValue)
+            if (!yes) {
+                System.err.println("corral: refusing to remove machine $nameValue without confirmation; re-run with: corral machines remove $nameValue --yes")
+                return 2
+            }
+            if (!Whitelist.remove(dir, nameValue)) return unknownMachine(nameValue)
+            println("removed $nameValue")
+            0
+        }
+        else -> machinesUsageError()
+    }
 }
 
 /**
@@ -1685,6 +1847,7 @@ object CorralCli {    // A record file means this is a device host (client mode)
                 }
                 println(value)
             }
+            "machines" -> exitProcess(machinesCommand(args.drop(1)))
             "install" -> exitProcess(runInstallCommand(args.drop(1)))
             "help" -> usage(0)
             else -> usage(2)
@@ -1718,6 +1881,7 @@ object CorralCli {    // A record file means this is a device host (client mode)
             "|screenshot <serial> [--out F]|events" +
             "|avd [list|start A|stop A [--force]]" +
             "|access token mint|rotate [--role monitor|rule]" +
+            "|$MACHINES_USAGE" +
             "|install [--home DIR] (interactive: profile agent|monitor|both)" +
             "|demo [--port P] [--speed X] [--loop] [--no-script] [--keep] [--plain] [--home DIR] | --clean" +
             "\n  selector: --serial S --model M --os V(min) --type usb|wifi|emulator --avd A" +

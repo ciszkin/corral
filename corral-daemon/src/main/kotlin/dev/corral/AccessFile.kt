@@ -15,9 +15,14 @@ enum class DaemonRole { RULE, MONITOR }
 /**
  * An authenticated caller. [screenshotGrants] is the monitor's object-level screenshot grant set
  * (from the access file); a rule principal never carries grants — its screenshot path is the
- * unchanged local policy.
+ * unchanged local policy. [machine] names the whitelist entry when authentication came from the
+ * caller's source address, and is null for a bearer-token principal.
  */
-data class Principal(val role: DaemonRole, val screenshotGrants: Set<String> = emptySet())
+data class Principal(
+    val role: DaemonRole,
+    val screenshotGrants: Set<String> = emptySet(),
+    val machine: String? = null,
+)
 
 /**
  * The parsed contents of one access file. Tokens are compared constant-time; a missing token line

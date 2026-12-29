@@ -1009,6 +1009,69 @@ token is the real gate and stays mandatory: run the installer first so
 unauthenticated requests through. The `Host` check remains the DNS-rebinding guard, not an
 authentication boundary.
 
+## Machine whitelist
+
+Corral can authorize named machines by their exact tailnet source IP without a
+bearer token, through a live-reloaded `~/.config/corral/whitelist.d` table.
+It is additive and off by default: with no `whitelist.d` directory, behavior
+is exactly the existing token behavior (zero-migration; the access file is
+never rewritten and legacy-local mode is unchanged). The whitelist is
+consulted only in token mode.
+
+Manage entries on the daemon host with `corral machines ...` (the CLI writes
+`whitelist.d` files directly, like `corral access token`; it prints metadata
+only and holds no secrets):
+
+```sh
+corral machines list
+corral machines show <name>
+corral machines add 100.64.0.10 --name lab-monitor --role monitor --note "lab console"
+corral machines add 100.64.0.11 --name lab-agent --role rule --note "agent host"
+corral machines enable lab-monitor
+corral machines disable lab-monitor
+corral machines remove lab-monitor --yes
+```
+
+`add <ip> --name <name> [--role monitor|rule] [--note <text>]` accepts an IPv4
+or IPv6 literal only (no hostname, CIDR or wildcard), defaults to `monitor`,
+and refuses duplicate names; names are 1-63 characters of `a-z`, `0-9`, `.`,
+`_` and `-`. `remove` without `--yes` refuses and exits 2. Each machine is one
+`KEY=VALUE` file at `~/.config/corral/whitelist.d/<name>` with
+`CORRAL_MACHINE_NAME`, `CORRAL_MACHINE_IP`, `CORRAL_MACHINE_ROLE`,
+`CORRAL_MACHINE_ENABLED`, plus informational `CORRAL_MACHINE_CREATED`,
+`CORRAL_MACHINE_HOSTNAME` and `CORRAL_MACHINE_NOTE`; owner hand-edits are
+allowed, and writes are atomic (`0600` on POSIX, the profile ACL on Windows).
+The same table is served to a rule client over the rule-only `/api/machines`
+API.
+
+In the console, the **Machines** section (under Settings, shown only when the
+daemon grants `machine:admin`, which is rule-only) lists whitelisted machines
+and adds, enables, disables, changes role and removes them. Granting the `rule`
+role requires a second confirmation dialog naming rule powers (leases, config
+writes, emulator control, `/mcp`) before it is saved. A `monitor` machine is
+read-only like the monitor token, with screenshots still governed by the
+access file's global `CORRAL_MONITOR_SCREENSHOTS` grant; a `rule` machine has
+the host's full authority.
+
+A machine with no token, or an invalid token, is authorized as its entry's
+role only when the connection's source address is an enabled entry's exact IP
+and is not loopback; loopback never matches local processes. A valid bearer
+token still wins over a whitelist entry. `X-Forwarded-For` is never trusted:
+the daemon uses the socket peer address, so a request arriving through a proxy
+or TLS terminator appears as loopback or the proxy's address and cannot use
+the whitelist. **Use bearer tokens instead** for any deployment behind a
+proxy, TLS terminator or NAT/port forward, or wherever source addresses are
+otherwise rewritten. The whitelist assumes a direct tailnet link (WireGuard
+cryptokey routing, no proxy/terminator/NAT/subnet routing, operator-controlled
+ACLs); see [SECURITY.md](SECURITY.md) for the trust model and its
+dependencies.
+
+Changes are live-reloaded on the next request: adding, enabling or editing an
+entry applies immediately, and disabling or removing an entry revokes it live,
+closing that machine's open WebSocket and MCP sessions while other machines'
+sessions stay open. Rotating the access file still revokes every session of
+the old token generation.
+
 ## `corral doctor`
 
 `corral doctor` is the health check. It reports, in one pass:

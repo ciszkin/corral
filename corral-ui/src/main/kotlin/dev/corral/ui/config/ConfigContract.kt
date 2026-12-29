@@ -7,6 +7,7 @@ import dev.corral.ui.architecture.MviIntent
 import dev.corral.ui.architecture.MviState
 import dev.corral.ui.data.ConfigResponse
 import dev.corral.ui.data.ConfigRules
+import dev.corral.ui.data.MachineInfo
 
 data class ConfigState(
     val loaded: ConfigResponse? = null,
@@ -32,6 +33,11 @@ data class ConfigState(
     val installError: String? = null,
     /** Effective capabilities: the daemon's flags ANDed with the session role (MONITOR -> all false). */
     val capabilities: Capabilities = Capabilities(false),
+    // --- machine whitelist management: rule consoles only ---
+    val machines: List<MachineInfo> = emptyList(),
+    val machinesError: String? = null,
+    /** Pending rule grant waiting for the second confirmation (W3). */
+    val machineRuleConfirm: MachineInfo? = null,
 ) : MviState
 
 private val RulesConcepts = listOf("readonly", "valueflags", "shell_skip", "init_floor", "-s")
@@ -53,6 +59,15 @@ sealed interface ConfigIntent : MviIntent {
     data object CancelInstall : ConfigIntent
     /** The deliberate, user-confirmed apply. Nothing downloads on any other intent. */
     data object ConfirmInstall : ConfigIntent
+    /** Reload the whitelisted machine list. */
+    data object RefreshMachines : ConfigIntent
+    data class AddMachine(val name: String, val ip: String, val role: String, val note: String) : ConfigIntent
+    data class SetMachineEnabled(val name: String, val enabled: Boolean) : ConfigIntent
+    data class SetMachineRole(val name: String, val role: String) : ConfigIntent
+    data class RemoveMachine(val name: String) : ConfigIntent
+    /** Performs the pending rule grant held in `machineRuleConfirm`. */
+    data object ConfirmRuleChange : ConfigIntent
+    data object DismissRuleChange : ConfigIntent
 }
 
 sealed interface ConfigEffect : MviEffect {

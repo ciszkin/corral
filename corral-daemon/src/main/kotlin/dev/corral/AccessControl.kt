@@ -4,6 +4,7 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.decodeURLPart
 import io.ktor.server.application.Application
+import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.ApplicationCallPipeline
 import io.ktor.server.application.call
 import io.ktor.server.request.header
@@ -41,50 +42,116 @@ sealed interface AccessDecision {
  *
  * The table is cached and re-stat'ed per request; when its fingerprint changes the old fingerprint
  * is revoked — open WS connections are cancelled and registered MCP hooks close their sessions, so
- * rotation is revocation.
+ * rotation is revocation. The whitelist directory is re-stat'ed the same way: a machine entry that
+ * vanishes or becomes disabled is revoked per machine, leaving other machines' sessions open.
  */
-class AccessControl(private val path: Path) {
+class AccessControl(
+    private val path: Path,
+    private val whitelistDir: Path = Whitelist.defaultDir(),
+    /**
+     * The caller's source address; production reads the socket peer, tests may pin it so a
+     * whitelisted machine principal can be exercised over Ktor's loopback test host.
+     */
+    internal val sourceAddressOf: (ApplicationCall) -> String? = { it.request.local.remoteAddress },
+) {
     @Volatile private var table: AccessTable? = AccessFile.load(path)
     @Volatile private var stamp: Long = AccessFile.fingerprintOf(path)
+    @Volatile private var whitelistStamp: Long = Whitelist.fingerprintOf(whitelistDir)
+    @Volatile private var whitelistEntries: Map<String, MachineEntry> = Whitelist.load(whitelistDir)
 
     /** The latched mode: decided at start, never changed by a later file appearing or vanishing. */
     val tokenMode: Boolean = table != null
 
-    private val webSockets = ConcurrentHashMap<DefaultWebSocketServerSession, Long>()
+    private val webSockets = ConcurrentHashMap<DefaultWebSocketServerSession, SessionBinding>()
     private val revokedHooks = CopyOnWriteArrayList<(Long) -> Unit>()
+    private val machineRevokedHooks = CopyOnWriteArrayList<(Set<String>) -> Unit>()
 
-    /** The current table (null = legacy-local), reloading and revoking when the file changed. */
+    /** The current table (null = legacy-local), reloading and revoking when a fingerprint changed. */
     fun current(): AccessTable? {
         if (!tokenMode) return null
-        val now = AccessFile.fingerprintOf(path)
+        val accessNow = AccessFile.fingerprintOf(path)
+        val whitelistNow = Whitelist.fingerprintOf(whitelistDir)
         val cached = table
-        if (now == stamp) return cached
+        if (accessNow == stamp && whitelistNow == whitelistStamp) return cached
         synchronized(this) {
-            if (now == stamp) return table
-            val previous = table
-            val fresh = AccessFile.load(path)
-            if (fresh == null) {
-                // The file vanished after the latch. Token mode stays on and the last loaded table
-                // keeps enforcing: deleting the file must never open the gate (fail-open). Leaving
-                // token mode needs a daemon restart.
-                stamp = now
-                return table
-            }
-            table = fresh
-            stamp = now
-            if (previous != null && fresh.fingerprint() != previous.fingerprint()) revoke(previous.fingerprint())
+            val accessStamp = AccessFile.fingerprintOf(path)
+            val whitelistStampNow = Whitelist.fingerprintOf(whitelistDir)
+            if (accessStamp == stamp && whitelistStampNow == whitelistStamp) return table
+            reloadTable(accessStamp)
+            reloadWhitelist(whitelistStampNow)
             return table
         }
+    }
+
+    private fun reloadTable(now: Long) {
+        if (now == stamp) return
+        val previous = table
+        val fresh = AccessFile.load(path)
+        if (fresh == null) {
+            // The file vanished after the latch. Token mode stays on and the last loaded table
+            // keeps enforcing: deleting the file must never open the gate (fail-open). Leaving
+            // token mode needs a daemon restart.
+            stamp = now
+            return
+        }
+        table = fresh
+        stamp = now
+        if (previous != null && fresh.fingerprint() != previous.fingerprint()) revoke(previous.fingerprint())
+    }
+
+    private fun reloadWhitelist(now: Long) {
+        if (now == whitelistStamp) return
+        val previous = whitelistEntries
+        val fresh = Whitelist.load(whitelistDir)
+        whitelistEntries = fresh
+        whitelistStamp = now
+        val vanished = previous.filter { (name, entry) ->
+            entry.enabled && fresh[name]?.enabled != true
+        }.keys
+        if (vanished.isNotEmpty()) revokeMachines(vanished)
     }
 
     fun currentFingerprint(): Long = current()?.fingerprint() ?: 0L
 
     fun principalFor(bearer: String?): Principal? = current()?.principalFor(bearer)
 
+    /** Resolve the current caller to a principal, bearer first then a non-loopback whitelisted source. */
+    internal fun principalFor(bearer: String?, sourceAddress: String?): Principal? =
+        current()?.let { resolve(it, bearer, sourceAddress) }
+
+    /**
+     * Token mode's authentication order: a bearer that resolves wins outright; otherwise a
+     * non-loopback source address matching an enabled `whitelist.d` entry becomes that machine's
+     * principal. A rule machine carries no grants; a monitor machine's screenshot decisions still
+     * consult the access file's global grant set through [authorize].
+     */
+    internal fun resolve(table: AccessTable, bearer: String?, sourceAddress: String?): Principal? {
+        table.principalFor(bearer)?.let { return it }
+        if (sourceAddress == null || isLoopback(sourceAddress)) return null
+        val entry = Whitelist.match(whitelistDir, sourceAddress) ?: return null
+        return Principal(entry.role, machine = entry.name)
+    }
+
+    /**
+     * Whether [sourceAddress] is a loopback literal: `127.0.0.0/8` or `::1`. Uses the literal
+     * parser only (no DNS); null, hostnames and unparseable values are never loopback.
+     */
+    internal fun isLoopback(sourceAddress: String?): Boolean {
+        val raw = sourceAddress ?: return false
+        val normalized = Whitelist.normalizeIp(raw) ?: return false
+        if (!normalized.contains(':')) return normalized.startsWith("127.")
+        return normalized == "0:0:0:0:0:0:0:1" || normalized == "::1"
+    }
+
     /** The whole decision for one call; 401 and 403 stay distinguishable. */
-    fun decide(method: String, path: String, bearer: String?): AccessDecision {
+    fun decide(
+        method: String,
+        path: String,
+        bearer: String?,
+        sourceAddress: String? = null,
+    ): AccessDecision {
         val current = current() ?: return AccessDecision.Allow
-        val principal = current.principalFor(bearer) ?: return AccessDecision.Unauthorized
+        val principal = resolve(current, bearer, sourceAddress) ?: return AccessDecision.Unauthorized
         return authorize(current, principal, method, path) ?: AccessDecision.Allow
     }
 
@@ -109,9 +176,9 @@ class AccessControl(private val path: Path) {
         }
     }
 
-    /** Register an open WS connection against the table generation it authenticated with. */
-    fun track(session: DefaultWebSocketServerSession) {
-        webSockets[session] = currentFingerprint()
+    /** Register an open WS connection against the table generation and whitelist machine it used. */
+    fun track(session: DefaultWebSocketServerSession, machine: String? = null) {
+        webSockets[session] = SessionBinding(currentFingerprint(), machine)
     }
 
     /** A hook run when a table generation is revoked (MCP uses it to drop its sessions). */
@@ -119,15 +186,33 @@ class AccessControl(private val path: Path) {
         revokedHooks += hook
     }
 
+    /** A hook run when whitelist machines vanish or are disabled (MCP uses it to drop their sessions). */
+    fun onMachinesRevoked(hook: (Set<String>) -> Unit) {
+        machineRevokedHooks += hook
+    }
+
     /** Close everything bound to [fingerprint]; the next request with the vanished token is 401. */
     fun revoke(fingerprint: Long) {
-        webSockets.entries.removeIf { (session, stamp) ->
-            if (stamp == fingerprint) {
+        webSockets.entries.removeIf { (session, binding) ->
+            if (binding.fingerprint == fingerprint) {
                 runCatching { session.cancel() }
                 true
             } else false
         }
         revokedHooks.forEach { hook -> runCatching { hook(fingerprint) } }
+    }
+
+    /** Close only sessions bound to [names]; other machines' sessions stay open. */
+    fun revokeMachines(names: Set<String>) {
+        if (names.isEmpty()) return
+        val revoked = names.toSet()
+        webSockets.entries.removeIf { (session, binding) ->
+            if (binding.machine?.let(revoked::contains) == true) {
+                runCatching { session.cancel() }
+                true
+            } else false
+        }
+        machineRevokedHooks.forEach { hook -> runCatching { hook(revoked) } }
     }
 
     private enum class Capability(val wire: String) {
@@ -139,6 +224,7 @@ class AccessControl(private val path: Path) {
         LEASE_WRITE("lease:write"),
         EMULATOR_CONTROL("emulator:control"),
         MCP("mcp:use"),
+        MACHINE_ADMIN("machine:admin"),
     }
 
     private data class RouteRule(val capability: Capability, val serial: String? = null)
@@ -153,6 +239,7 @@ class AccessControl(private val path: Path) {
                 path == "/ws/events" -> RouteRule(Capability.POOL_READ)
                 path == "/api/whoami" -> RouteRule(Capability.PRINCIPAL)
                 path == "/api/config" -> RouteRule(Capability.CONFIG_READ)
+                path == "/api/machines" -> RouteRule(Capability.MACHINE_ADMIN)
                 path == "/api/devices" || path == "/api/status" || path == "/api/doctor" ||
                     path == "/api/queue" || path == "/api/check" || path == "/api/emulators" ||
                     path == "/api/update" -> RouteRule(Capability.POOL_READ)
@@ -164,6 +251,9 @@ class AccessControl(private val path: Path) {
             }
             "POST" -> when {
                 path == "/mcp" -> RouteRule(Capability.MCP)
+                path == "/api/machines" -> RouteRule(Capability.MACHINE_ADMIN)
+                segments.size == 3 && segments[0] == "api" && segments[1] == "machines" ->
+                    RouteRule(Capability.MACHINE_ADMIN)
                 path == "/api/leases" -> RouteRule(Capability.LEASE_WRITE)
                 segments.size == 5 && segments[0] == "api" && segments[1] == "leases" &&
                     segments[2] == "tickets" && segments[4] == "poll" -> RouteRule(Capability.LEASE_WRITE)
@@ -179,6 +269,8 @@ class AccessControl(private val path: Path) {
             }
             "DELETE" -> when {
                 path == "/mcp" -> RouteRule(Capability.MCP)
+                segments.size == 3 && segments[0] == "api" && segments[1] == "machines" ->
+                    RouteRule(Capability.MACHINE_ADMIN)
                 segments.size == 4 && segments[0] == "api" && segments[1] == "leases" &&
                     segments[2] == "tickets" -> RouteRule(Capability.LEASE_WRITE)
                 segments.size == 3 && segments[0] == "api" && segments[1] == "leases" ->
@@ -191,6 +283,9 @@ class AccessControl(private val path: Path) {
 
     private fun decoded(segment: String): String = runCatching { segment.decodeURLPart() }.getOrDefault(segment)
 }
+
+/** The access-table generation and whitelist machine an open WS session authenticated with. */
+internal data class SessionBinding(val fingerprint: Long, val machine: String?)
 
 /** The authenticated principal of the current call, set by the gate before routing. */
 val PrincipalKey = AttributeKey<Principal>("corral.principal")
@@ -211,7 +306,11 @@ fun bearerToken(header: String?): String? {
 fun Application.installAccessControl(access: AccessControl) = intercept(ApplicationCallPipeline.Plugins) {
     if (!access.tokenMode) return@intercept   // legacy-local, latched at start: no gate
     val current = access.current() ?: return@intercept
-    val principal = current.principalFor(bearerToken(call.request.header(HttpHeaders.Authorization)))
+    val principal = access.resolve(
+        current,
+        bearerToken(call.request.header(HttpHeaders.Authorization)),
+        access.sourceAddressOf(call),
+    )
     if (principal == null) {
         call.respondText(MISSING_TOKEN_BODY, status = HttpStatusCode.Unauthorized)
         finish()

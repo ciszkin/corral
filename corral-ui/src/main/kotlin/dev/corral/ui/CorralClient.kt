@@ -9,6 +9,7 @@ import dev.corral.ui.data.ConfigErrors
 import dev.corral.ui.data.ConfigResponse
 import dev.corral.ui.data.ConfigRules
 import dev.corral.ui.data.DoctorResponse
+import dev.corral.ui.data.MachineInfo
 import dev.corral.ui.data.PutConfigRequest
 import dev.corral.ui.data.PutConfigResponse
 import io.ktor.client.HttpClient
@@ -46,12 +47,23 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.decodeFromString
 import java.nio.file.Files
 import java.nio.file.Path
 
 @Serializable private data class FreeBody(val owner: String, val force: Boolean)
 
 @Serializable private data class StopBody(val force: Boolean)
+
+@Serializable private data class MachineBody(
+    val name: String? = null,
+    val ip: String? = null,
+    val role: String? = null,
+    val note: String? = null,
+    val enabled: Boolean? = null,
+)
+
+@Serializable private data class MachineErrorBody(val error: String)
 
 /** The `/api/whoami` payload the console maps into [Capabilities]. Unknown fields are ignored. */
 @Serializable internal data class WhoamiPayload(
@@ -66,11 +78,11 @@ import java.nio.file.Path
  */
 internal fun whoamiCapabilities(who: WhoamiPayload?): Capabilities = when (who?.role) {
     "rule" -> Capabilities(canForceFree = true, canSaveConfig = true, canControlEmulators = true,
-        canInstallUpdate = true, daemonHost = true)
+        canInstallUpdate = true, daemonHost = true, canManageMachines = true)
     "monitor" -> Capabilities(canForceFree = false, canSaveConfig = false, canControlEmulators = false,
-        canInstallUpdate = false, daemonHost = false)
+        canInstallUpdate = false, daemonHost = false, canManageMachines = false)
     else -> Capabilities(canForceFree = false, canSaveConfig = false, canControlEmulators = false,
-        canInstallUpdate = false, daemonHost = null)
+        canInstallUpdate = false, daemonHost = null, canManageMachines = false)
 }
 
 /**
@@ -175,6 +187,38 @@ class CorralClient internal constructor(
 
     override suspend fun emulators(): List<AvdStatus> = http.get("$baseUrl/api/emulators").body()
 
+    override suspend fun machines(): List<MachineInfo> = http.get("$baseUrl/api/machines").body()
+
+    override suspend fun addMachine(name: String, ip: String, role: String, note: String): Result<MachineInfo> = try {
+        Result.success(http.post("$baseUrl/api/machines") {
+            contentType(ContentType.Application.Json)
+            setBody(MachineBody(name = name, ip = ip, role = role, note = note))
+        }.body())
+    } catch (e: ClientRequestException) {
+        e.asMachineApiFailure()
+    }
+
+    override suspend fun setMachine(
+        name: String,
+        enabled: Boolean?,
+        role: String?,
+        note: String?,
+    ): Result<MachineInfo> = try {
+        Result.success(http.post("$baseUrl/api/machines/${name.encodeURLParameter()}") {
+            contentType(ContentType.Application.Json)
+            setBody(MachineBody(enabled = enabled, role = role, note = note))
+        }.body())
+    } catch (e: ClientRequestException) {
+        e.asMachineApiFailure()
+    }
+
+    override suspend fun removeMachine(name: String): Result<Unit> = try {
+        http.delete("$baseUrl/api/machines/${name.encodeURLParameter()}")
+        Result.success(Unit)
+    } catch (e: ClientRequestException) {
+        e.asMachineApiFailure()
+    }
+
     override suspend fun emulatorStart(avd: String) {
         try {
             http.post("$baseUrl/api/emulators/${avd.encodeURLParameter()}/start")
@@ -237,6 +281,32 @@ private suspend fun ClientRequestException.asRefusalOrSelf(): Exception {
         null
     }
     return DaemonRefusedException(response.status.value, reason, this)
+}
+
+/**
+ * A machine route's 400/404/409 carries the daemon's own `{"error": "..."}` message and becomes a
+ * failed Result; 401/403 keep the shared role-refusal taxonomy.
+ */
+private suspend fun ClientRequestException.asMachineApiFailure(): Result<Nothing> {
+    if (response.status == HttpStatusCode.Unauthorized || response.status == HttpStatusCode.Forbidden) {
+        throw asRefusalOrSelf()
+    }
+    val raw = try {
+        response.bodyAsText().trim()
+    } catch (c: CancellationException) {
+        throw c
+    } catch (_: Exception) {
+        ""
+    }
+    val daemonError = try {
+        if (raw.isNotEmpty()) corralJson.decodeFromString<MachineErrorBody>(raw).error else null
+    } catch (c: CancellationException) {
+        throw c
+    } catch (_: Exception) {
+        null
+    }
+    val message = daemonError ?: raw.ifEmpty { message ?: "HTTP ${response.status.value}" }
+    return Result.failure(MachineApiException(message, this))
 }
 
 /** A bare `CORRAL_URL=host:port` would make every request URL unparseable — default the scheme. */

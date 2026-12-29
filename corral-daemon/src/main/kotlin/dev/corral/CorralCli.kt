@@ -845,6 +845,12 @@ private fun addMachineEntry(dir: Path, rest: List<String>): Int {
         System.err.println("corral: invalid machine name: $nameValue")
         return 2
     }
+    val rawNote = note.orEmpty()
+    Whitelist.noteError(rawNote)?.let {
+        System.err.println("corral: invalid machine note: $it")
+        return 2
+    }
+    val noteValue = rawNote.trim()
     if (Files.exists(dir.resolve(nameValue)) || Whitelist.load(dir).containsKey(nameValue)) {
         System.err.println("corral: machine already exists: $nameValue (conflict)")
         return 1
@@ -855,7 +861,7 @@ private fun addMachineEntry(dir: Path, rest: List<String>): Int {
         role = role ?: DaemonRole.MONITOR,
         enabled = true,
         created = Instant.now().toString(),
-        note = note.orEmpty(),
+        note = noteValue,
     )
     Whitelist.write(dir, entry)
     println("added machine ${entry.name} (${entry.ip}, ${machineRoleName(entry.role)})")

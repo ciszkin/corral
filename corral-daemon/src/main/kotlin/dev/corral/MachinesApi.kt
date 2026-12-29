@@ -20,8 +20,6 @@ import kotlinx.serialization.SerializationException
 /** Refusal body in demo mode: the demo serves a simulated pool and manages no real machines. */
 internal const val MACHINES_DEMO_REFUSAL = "corral: machine management is not available in demo"
 
-private const val MAX_TEXT_LENGTH = 512
-
 private fun MachineEntry.toResponse() = MachineResponse(
     name = name, ip = ip, role = roleName(role), enabled = enabled,
     created = created, hostname = hostname, note = note,
@@ -31,13 +29,6 @@ private fun MachineEntry.toResponse() = MachineResponse(
 private fun roleOf(raw: String): DaemonRole? = when (raw) {
     "rule" -> DaemonRole.RULE
     "monitor" -> DaemonRole.MONITOR
-    else -> null
-}
-
-/** Free-form informational fields must not smuggle control chars or grow without bound. */
-private fun textError(field: String, value: String): String? = when {
-    value.hasControlChars() -> "$field must not contain control characters"
-    value.length > MAX_TEXT_LENGTH -> "$field must be at most $MAX_TEXT_LENGTH characters"
     else -> null
 }
 
@@ -112,11 +103,12 @@ internal fun Route.machinesRoutes(env: AppEnv, hosts: HostAllowList) {
             call.respondError(HttpStatusCode.BadRequest, "invalid machine role - use rule or monitor")
             return@post
         }
-        val note = req.note ?: ""
-        textError("note", note)?.let {
+        val rawNote = req.note ?: ""
+        Whitelist.noteError(rawNote)?.let {
             call.respondError(HttpStatusCode.BadRequest, it)
             return@post
         }
+        val note = rawNote.trim()
         if (Files.exists(dir.resolve(name))) {
             call.respondError(HttpStatusCode.Conflict, "machine '$name' already exists")
             return@post
@@ -160,11 +152,12 @@ internal fun Route.machinesRoutes(env: AppEnv, hosts: HostAllowList) {
             }
             role = parsed
         }
-        val note = req.note ?: existing.note
-        textError("note", note)?.let {
+        val rawNote = req.note ?: existing.note
+        Whitelist.noteError(rawNote)?.let {
             call.respondError(HttpStatusCode.BadRequest, it)
             return@post
         }
+        val note = rawNote.trim()
         // Name and IP are not editable here: any name/ip in the body are ignored.
         val updated = existing.copy(
             role = role,

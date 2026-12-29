@@ -40,6 +40,7 @@ object Whitelist {
     )
     private val NAME_REGEX = Regex("[a-z0-9][a-z0-9._-]{0,62}")
     private val IPV4_REGEX = Regex("""^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$""")
+    private const val MAX_NOTE_LENGTH = 512
 
     /** The shipped directory; `corral.whitelist.dir` is a test seam. */
     fun defaultDir(): Path =
@@ -48,6 +49,24 @@ object Whitelist {
 
     /** A machine name is also its file name: 1..63 chars, no path separators or leading dot. */
     fun validName(raw: String): Boolean = NAME_REGEX.matches(raw)
+
+    /**
+     * Why [raw] cannot be stored as a machine note, or null when it can. Notes are trimmed and
+     * written verbatim to a single `KEY=VALUE` line, so `#`, control characters and a matching
+     * surrounding quote pair would be corrupted by the tolerant reload grammar in [readValues].
+     */
+    fun noteError(raw: String): String? {
+        if (raw.hasControlChars()) return "note must not contain control characters"
+        val note = raw.trim()
+        if (note.length > MAX_NOTE_LENGTH) return "note must be at most $MAX_NOTE_LENGTH characters"
+        if (note.contains('#')) return "note must not contain '#'"
+        if (note.length >= 2 && note.first() == note.last() && (note.first() == '"' || note.first() == '\''))
+            return "note must not be wrapped in matching quotes"
+        return null
+    }
+
+    /** The trimmed note [raw] normalizes to, or null when [noteError] rejects it. */
+    fun normalizeNote(raw: String): String? = if (noteError(raw) == null) raw.trim() else null
 
     /**
      * Normalize an IP literal to [InetAddress.hostAddress] form, or null when [raw] is not an
@@ -143,6 +162,8 @@ object Whitelist {
     fun write(dir: Path, entry: MachineEntry) {
         require(validName(entry.name)) { "invalid machine name: ${entry.name}" }
         val ip = normalizeIp(entry.ip) ?: throw IllegalArgumentException("invalid machine IP: ${entry.ip}")
+        val note = normalizeNote(entry.note)
+            ?: throw IllegalArgumentException("invalid machine note: ${entry.note}")
         val updates = linkedMapOf(
             NAME_KEY to entry.name,
             IP_KEY to ip,
@@ -153,7 +174,7 @@ object Whitelist {
             ENABLED_KEY to entry.enabled.toString(),
             CREATED_KEY to clean(entry.created),
             HOSTNAME_KEY to clean(entry.hostname),
-            NOTE_KEY to clean(entry.note),
+            NOTE_KEY to note,
         )
         upsert(dir.resolve(entry.name), updates)
     }

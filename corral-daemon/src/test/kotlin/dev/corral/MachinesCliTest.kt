@@ -121,6 +121,38 @@ class MachinesCliTest {
         assertTrue(Whitelist.load(dir).isEmpty())
     }
 
+    @Test fun addWithAmbiguousNoteExits2AndWritesNothing() {
+        val dir = newDir()
+        for (note in listOf("desk #1", "\"desk\"", "'desk'", "line\nbreak")) {
+            val r = run(dir, "add", "100.64.0.1", "--name", "laptop", "--note", note)
+            assertEquals(2, r.code, "note=$note out=${r.out} err=${r.err}")
+            assertTrue(r.err.contains("note"), r.err)
+        }
+        assertEquals(emptyList(), filesIn(dir))
+        assertTrue(Whitelist.load(dir).isEmpty())
+    }
+
+    @Test fun addTrimsNoteAndRoundTripsValidNotes() {
+        val dir = newDir()
+        val padded = run(dir, "add", "100.64.0.1", "--name", "padded", "--note", "  desk  ")
+        assertEquals(0, padded.code, "stderr: ${padded.err}")
+        assertEquals("desk", Whitelist.load(dir).getValue("padded").note)
+        val list = run(dir, "list")
+        assertEquals(0, list.code, "stderr: ${list.err}")
+        assertTrue(list.out.contains("padded\t100.64.0.1\tmonitor\tenabled\tdesk"), list.out)
+        val show = run(dir, "show", "padded")
+        assertEquals(0, show.code, "stderr: ${show.err}")
+        assertTrue(show.out.contains("note: desk"), show.out)
+
+        val inner = "desk A \"left\""
+        val quoted = run(dir, "add", "100.64.0.2", "--name", "quoted", "--note", inner)
+        assertEquals(0, quoted.code, "stderr: ${quoted.err}")
+        assertEquals(inner, Whitelist.load(dir).getValue("quoted").note)
+        val showQuoted = run(dir, "show", "quoted")
+        assertEquals(0, showQuoted.code, "stderr: ${showQuoted.err}")
+        assertTrue(showQuoted.out.contains("note: $inner"), showQuoted.out)
+    }
+
     @Test fun duplicateAddExits1WithConflictMessageAndWritesNothing() {
         val dir = newDir()
         assertEquals(0, run(dir, "add", "100.64.0.1", "--name", "laptop").code)

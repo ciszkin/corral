@@ -2595,6 +2595,70 @@ class ApiTest {
         assertEquals("100.64.0.23", stored.ip)
     }
 
+    @Test fun machinesCreateRejectsAmbiguousNotesAndTrimsPaddedOnes() = testApplication {
+        val wl = apiWhitelistDir()
+        machinesApp(wl)
+        for (note in listOf("rack #3", "\"desk\"", "'desk'")) {
+            val r = client.rulePost("/api/machines",
+                """{"name":"desk-bad","ip":"100.64.0.40","note":${jsonStr(note)}}""")
+            assertEquals(HttpStatusCode.BadRequest, r.status, "note=$note -> ${r.bodyAsText()}")
+        }
+        assertFalse(Files.exists(wl.resolve("desk-bad")), "invalid note must not write an entry file")
+        assertFalse(Files.exists(wl), "invalid note must not create the whitelist directory")
+        assertTrue(Whitelist.load(wl).isEmpty())
+
+        val created = client.rulePost("/api/machines",
+            """{"name":"desk-1","ip":"100.64.0.41","note":"  desk  "}""")
+        assertEquals(HttpStatusCode.Created, created.status, created.bodyAsText())
+        val m = Json.parseToJsonElement(created.bodyAsText()).jsonObject
+        assertEquals("desk", m["note"]!!.jsonPrimitive.content)
+        assertEquals("desk", Whitelist.load(wl).getValue("desk-1").note)
+        val listed = client.ruleGet("/api/machines")
+        assertEquals(HttpStatusCode.OK, listed.status)
+        val got = Json.parseToJsonElement(listed.bodyAsText()).jsonArray
+            .map { it.jsonObject }.single { it["name"]!!.jsonPrimitive.content == "desk-1" }
+        assertEquals("desk", got["note"]!!.jsonPrimitive.content)
+    }
+
+    @Test fun machinesCreateRoundTripsNoteWithInnerSpacesAndQuotes() = testApplication {
+        val wl = apiWhitelistDir()
+        machinesApp(wl)
+        val note = "desk A \"left\""
+        val created = client.rulePost("/api/machines",
+            """{"name":"desk-1","ip":"100.64.0.42","note":${jsonStr(note)}}""")
+        assertEquals(HttpStatusCode.Created, created.status, created.bodyAsText())
+        val m = Json.parseToJsonElement(created.bodyAsText()).jsonObject
+        assertEquals(note, m["note"]!!.jsonPrimitive.content)
+        assertEquals(note, Whitelist.load(wl).getValue("desk-1").note)
+        val listed = client.ruleGet("/api/machines")
+        assertEquals(HttpStatusCode.OK, listed.status)
+        val got = Json.parseToJsonElement(listed.bodyAsText()).jsonArray
+            .map { it.jsonObject }.single { it["name"]!!.jsonPrimitive.content == "desk-1" }
+        assertEquals(note, got["note"]!!.jsonPrimitive.content)
+    }
+
+    @Test fun machinesUpdateRejectsAmbiguousNotesAndTrimsPaddedOnes() = testApplication {
+        val wl = apiWhitelistDir()
+        machinesApp(wl)
+        assertEquals(HttpStatusCode.Created, client.rulePost("/api/machines",
+            """{"name":"desk-1","ip":"100.64.0.43","note":"initial"}""").status)
+        for (note in listOf("rack #3", "\"desk\"", "'desk'")) {
+            val r = client.rulePost("/api/machines/desk-1", """{"note":${jsonStr(note)}}""")
+            assertEquals(HttpStatusCode.BadRequest, r.status, "note=$note -> ${r.bodyAsText()}")
+        }
+        assertEquals("initial", Whitelist.load(wl).getValue("desk-1").note)
+
+        val updated = client.rulePost("/api/machines/desk-1", """{"note":"  desk  "}""")
+        assertEquals(HttpStatusCode.OK, updated.status, updated.bodyAsText())
+        val m = Json.parseToJsonElement(updated.bodyAsText()).jsonObject
+        assertEquals("desk", m["note"]!!.jsonPrimitive.content)
+        assertEquals("desk", Whitelist.load(wl).getValue("desk-1").note)
+        val listed = client.ruleGet("/api/machines")
+        val got = Json.parseToJsonElement(listed.bodyAsText()).jsonArray
+            .map { it.jsonObject }.single { it["name"]!!.jsonPrimitive.content == "desk-1" }
+        assertEquals("desk", got["note"]!!.jsonPrimitive.content)
+    }
+
     @Test fun machinesRoutesForbidMonitorToken() = testApplication {
         val wl = apiWhitelistDir()
         machinesApp(wl)

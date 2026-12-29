@@ -988,8 +988,8 @@ win_path() { # win_path <path>
   fi
   case "$p" in
     /[A-Za-z]/*)
-      local drive; drive=$(printf '%s' "${p:1:1}" | tr 'a-z' 'A-Z')
-      printf '%s:\\%s\n' "$drive" "$(printf '%s' "${p:3}" | tr '/' '\\')";;
+      local drive="${p:1:1}" rest="${p:3}"
+      printf '%s:\\%s\n' "${drive^^}" "${rest//\//\\}";;
     *) printf '%s\n' "$p";;
   esac
 }
@@ -2272,60 +2272,92 @@ unregister_windows_app() {
   done
   if [[ -z "$ps_bin" ]]; then
     note_left_in_place "Left in place (no PowerShell available, so the Start Menu and desktop shortcuts could not be checked): Corral.lnk"
-    return 0
-  fi
-  target_w=$(win_path "$TARGET_HOME")
-  ui_target_w="$target_w\\bin\\corral-ui.bat"
-  t_norm="$ui_target_w"; t_norm="${t_norm,,}"; t_norm="${t_norm//\\//}"
-  local ui_norm="$t_norm"
-  sm_read="\$p = Join-Path ([Environment]::GetFolderPath('Programs')) 'Corral\\Corral.lnk'; if (Test-Path -LiteralPath \$p) { (New-Object -ComObject WScript.Shell).CreateShortcut(\$p).TargetPath } else { '' }"
-  sm_rm="\$p = Join-Path ([Environment]::GetFolderPath('Programs')) 'Corral\\Corral.lnk'; if (Test-Path -LiteralPath \$p) { Remove-Item -LiteralPath \$p -Force -ErrorAction Stop }"
-  sm_dir="\$d = Join-Path ([Environment]::GetFolderPath('Programs')) 'Corral'; if ((Test-Path -LiteralPath \$d) -and -not (Get-ChildItem -LiteralPath \$d -Force)) { Remove-Item -LiteralPath \$d; 'RMDIR-OK' }"
-  dk_read="\$p = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Corral.lnk'; if (Test-Path -LiteralPath \$p) { (New-Object -ComObject WScript.Shell).CreateShortcut(\$p).TargetPath } else { '' }"
-  dk_rm="\$p = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Corral.lnk'; if (Test-Path -LiteralPath \$p) { Remove-Item -LiteralPath \$p -Force -ErrorAction Stop }"
+  else
+    target_w=$(win_path "$TARGET_HOME")
+    ui_target_w="$target_w\\bin\\corral-ui.bat"
+    t_norm="$ui_target_w"; t_norm="${t_norm,,}"; t_norm="${t_norm//\\//}"
+    local ui_norm="$t_norm"
+    sm_read="\$p = Join-Path ([Environment]::GetFolderPath('Programs')) 'Corral\\Corral.lnk'; if (Test-Path -LiteralPath \$p) { (New-Object -ComObject WScript.Shell).CreateShortcut(\$p).TargetPath } else { '' }"
+    sm_rm="\$p = Join-Path ([Environment]::GetFolderPath('Programs')) 'Corral\\Corral.lnk'; if (Test-Path -LiteralPath \$p) { Remove-Item -LiteralPath \$p -Force -ErrorAction Stop }"
+    sm_dir="\$d = Join-Path ([Environment]::GetFolderPath('Programs')) 'Corral'; if ((Test-Path -LiteralPath \$d) -and -not (Get-ChildItem -LiteralPath \$d -Force)) { Remove-Item -LiteralPath \$d -Force -ErrorAction Stop; 'RMDIR-OK' }"
+    dk_read="\$p = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Corral.lnk'; if (Test-Path -LiteralPath \$p) { (New-Object -ComObject WScript.Shell).CreateShortcut(\$p).TargetPath } else { '' }"
+    dk_rm="\$p = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Corral.lnk'; if (Test-Path -LiteralPath \$p) { Remove-Item -LiteralPath \$p -Force -ErrorAction Stop }"
 
-  out=$("$ps_bin" -NoProfile -Command "$sm_read" 2>/dev/null); rc=$?
-  if [[ $rc -ne 0 ]]; then
-    note_left_in_place "Left in place (the Start Menu shortcut could not be read): Corral.lnk"
-  elif [[ -n "$out" ]]; then
-    out="${out%$'\r'}"
-    t_norm="${out,,}"; t_norm="${t_norm//\\//}"
-    if [[ "$t_norm" = "$ui_norm" ]]; then
-      "$ps_bin" -NoProfile -Command "$sm_rm" >/dev/null 2>&1
-      rc=$?
-      if [[ $rc -eq 0 ]]; then
-        note_removed "the Start Menu shortcut (Corral.lnk)"
-        # The folder goes only when it is empty; PowerShell prints RMDIR-OK only when it really
-        # removed the folder, so an emptied-by-hand or non-empty folder (a foreign file inside) is
-        # never claimed as removed.
-        dir_out=$("$ps_bin" -NoProfile -Command "$sm_dir" 2>/dev/null)
-        if [[ "$dir_out" == *RMDIR-OK* ]]; then
-          note_removed "the Start Menu Corral folder"
+    out=$("$ps_bin" -NoProfile -Command "$sm_read" 2>/dev/null); rc=$?
+    if [[ $rc -ne 0 ]]; then
+      note_left_in_place "Left in place (the Start Menu shortcut could not be read): Corral.lnk"
+    elif [[ -n "$out" ]]; then
+      out="${out%$'\r'}"
+      t_norm="${out,,}"; t_norm="${t_norm//\\//}"
+      if [[ "$t_norm" = "$ui_norm" ]]; then
+        "$ps_bin" -NoProfile -Command "$sm_rm" >/dev/null 2>&1
+        rc=$?
+        if [[ $rc -eq 0 ]]; then
+          note_removed "the Start Menu shortcut (Corral.lnk)"
+          # The folder goes only when it is empty; PowerShell prints RMDIR-OK only when it really
+          # removed the folder (exit 0), so an emptied-by-hand, non-empty or failed removal is never
+          # claimed as removed.
+          dir_out=$("$ps_bin" -NoProfile -Command "$sm_dir" 2>/dev/null); rc=$?
+          if [[ $rc -eq 0 && "$dir_out" == *RMDIR-OK* ]]; then
+            note_removed "the Start Menu Corral folder"
+          fi
+        else
+          note_left_in_place "Left in place (the Start Menu shortcut could not be removed): Corral.lnk"
         fi
       else
-        note_left_in_place "Left in place (the Start Menu shortcut could not be removed): Corral.lnk"
+        note_left_in_place "Left in place (the Start Menu shortcut points at another launcher: $out)"
       fi
-    else
-      note_left_in_place "Left in place (the Start Menu shortcut points at another launcher: $out)"
+    fi
+
+    out=$("$ps_bin" -NoProfile -Command "$dk_read" 2>/dev/null); rc=$?
+    if [[ $rc -ne 0 ]]; then
+      note_left_in_place "Left in place (the desktop shortcut could not be read): Corral.lnk"
+    elif [[ -n "$out" ]]; then
+      out="${out%$'\r'}"
+      t_norm="${out,,}"; t_norm="${t_norm//\\//}"
+      if [[ "$t_norm" = "$ui_norm" ]]; then
+        "$ps_bin" -NoProfile -Command "$dk_rm" >/dev/null 2>&1
+        rc=$?
+        if [[ $rc -eq 0 ]]; then
+          note_removed "the desktop shortcut (Corral.lnk)"
+        else
+          note_left_in_place "Left in place (the desktop shortcut could not be removed): Corral.lnk"
+        fi
+      else
+        note_left_in_place "Left in place (the desktop shortcut points at another launcher: $out)"
+      fi
     fi
   fi
 
-  out=$("$ps_bin" -NoProfile -Command "$dk_read" 2>/dev/null); rc=$?
-  if [[ $rc -ne 0 ]]; then
-    note_left_in_place "Left in place (the desktop shortcut could not be read): Corral.lnk"
-  elif [[ -n "$out" ]]; then
-    out="${out%$'\r'}"
-    t_norm="${out,,}"; t_norm="${t_norm//\\//}"
-    if [[ "$t_norm" = "$ui_norm" ]]; then
-      "$ps_bin" -NoProfile -Command "$dk_rm" >/dev/null 2>&1
-      rc=$?
-      if [[ $rc -eq 0 ]]; then
-        note_removed "the desktop shortcut (Corral.lnk)"
+  # --- registration copies in ~/.corral ------------------------------------------------------
+  # The main both-profile uninstall removes ~/.corral with rm -rf; only the profile-scoped uninstalls
+  # (monitor and agent) need explicit cleanup of the two copies register_windows_app placed there.
+  # Compare before removing so a user-replaced icon or edited script is left in place and named;
+  # claim a removal only once the file is really gone (on Windows bash may hold install.sh open).
+  if [[ "$PROFILE" == monitor || $CLIENT_MODE -eq 1 ]]; then
+    if [[ -e "$CORRAL_HOME/corral.ico" ]]; then
+      if cmp -s "$ICON_SRC" "$CORRAL_HOME/corral.ico"; then
+        rm -f "$CORRAL_HOME/corral.ico" 2>/dev/null
+        if [[ ! -e "$CORRAL_HOME/corral.ico" ]]; then
+          note_removed "~/.corral/corral.ico"
+        else
+          note_left_in_place "Left in place (could not remove the registration icon copy): $CORRAL_HOME/corral.ico"
+        fi
       else
-        note_left_in_place "Left in place (the desktop shortcut could not be removed): Corral.lnk"
+        note_left_in_place "Left in place (the icon in ~/.corral differs from the bundle's corral.ico): $CORRAL_HOME/corral.ico"
       fi
-    else
-      note_left_in_place "Left in place (the desktop shortcut points at another launcher: $out)"
+    fi
+    if [[ -e "$CORRAL_HOME/install.sh" ]]; then
+      if cmp -s "$SCRIPT_DIR/install.sh" "$CORRAL_HOME/install.sh"; then
+        rm -f "$CORRAL_HOME/install.sh" 2>/dev/null
+        if [[ ! -e "$CORRAL_HOME/install.sh" ]]; then
+          note_removed "~/.corral/install.sh"
+        else
+          note_left_in_place "Left in place (could not remove the installed uninstaller; it may be the running script): $CORRAL_HOME/install.sh"
+        fi
+      else
+        note_left_in_place "Left in place (the install.sh in ~/.corral differs from this bundle's install.sh): $CORRAL_HOME/install.sh"
+      fi
     fi
   fi
   return 0
@@ -2335,6 +2367,12 @@ if [[ $UNINSTALL -eq 1 ]]; then
   # console's own ui.conf; the daemon jar, unit/task, access file, gates and skill are never touched.
   if [[ $PROFILE == monitor ]]; then
     echo "==> Uninstalling the corral monitor from $TARGET_HOME"
+    # Whether a host install coexists here is decided BEFORE any removals: a profile-scoped monitor
+    # uninstall must not remove the host's Windows app registration. Same safe signals as the client
+    # uninstall: the POSIX unit file and the host's daemon.env (the Windows-safe signal).
+    MONITOR_HOST_COEXISTS=0
+    [[ -e "$UNIT_DIR/corral.service" ]] && MONITOR_HOST_COEXISTS=1
+    [[ -e "$TARGET_HOME/.config/corral/daemon.env" ]] && MONITOR_HOST_COEXISTS=1
     if [[ $IS_WINDOWS -eq 1 ]]; then
       remove_shim "$BIN_DIR/corral-ui" "$MARKER_CORRAL_UI" '~/bin/corral-ui'
       remove_shim "$BIN_DIR/corral-ui.bat" "$MARKER_UI_BAT" '~/bin/corral-ui.bat'
@@ -2357,7 +2395,13 @@ if [[ $UNINSTALL -eq 1 ]]; then
     if [[ -e "$TARGET_HOME/.config/corral/ui.conf" ]]; then
       remove_ours "$TARGET_HOME/.config/corral/ui.conf" "~/.config/corral/ui.conf"
     fi
-    unregister_windows_app
+    if [[ $MONITOR_HOST_COEXISTS -eq 1 ]]; then
+      if [[ $IS_WINDOWS -eq 1 ]]; then
+        note_left_in_place "Left in place (the Add/Remove Programs entry and shortcuts belong to this host's daemon install): HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Corral"
+      fi
+    else
+      unregister_windows_app
+    fi
     if [[ -n "$REMOVED" ]]; then
       echo "Removed: ${REMOVED%, }"
     else
@@ -2551,7 +2595,13 @@ if [[ $UNINSTALL -eq 1 ]]; then
       note_left_in_place "Left in place (daemon.env is the host daemon's config; a device host does not use it): $TARGET_HOME/.config/corral/daemon.env"
     fi
 
-    unregister_windows_app
+    if [[ $HOST_COEXISTS -eq 1 ]]; then
+      if [[ $IS_WINDOWS -eq 1 ]]; then
+        note_left_in_place "Left in place (the Add/Remove Programs entry and shortcuts belong to this host's daemon install): HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Corral"
+      fi
+    else
+      unregister_windows_app
+    fi
 
     # Build the coexistence note from what was ACTUALLY removed, so it cannot claim a piece that
     # stayed. The labels are the same ones note_removed recorded; a shim whose content is not ours is
@@ -2949,8 +2999,8 @@ register_windows_app() {
   # The files the ARP entry points at: UninstallString runs the installed installer --uninstall, and
   # DisplayIcon names the installed icon. Atomic replace keeps a re-run idempotent. A missing source
   # or failed copy marks the registration NOT registered (the summary must not claim an Add/Remove
-  # Programs entry whose icon or uninstall command points at a file that is not there); the registry
-  # values below are still attempted, and shortcuts are skipped whenever arp_ok=0.
+  # Programs entry whose icon or uninstall command points at a file that is not there); no registry
+  # values are written when any precheck failed, and shortcuts are skipped whenever arp_ok=0.
   if [[ -f "$ICON_SRC" ]]; then
     if ! replace_file "$ICON_SRC" "$CORRAL_HOME/corral.ico" "corral.ico"; then
       echo "WARNING: app registration: corral.ico was not registered (could not copy the bundle's corral.ico)"
@@ -2993,16 +3043,23 @@ register_windows_app() {
   reg_t+=(REG_DWORD REG_DWORD)
   reg_d+=(1 1)
   local i reg_rc
-  for ((i=0; i<${#reg_v[@]}; i++)); do
-    reg_run add "$key" /v "${reg_v[$i]}" /t "${reg_t[$i]}" /d "${reg_d[$i]}" /f >/dev/null 2>&1
-    reg_rc=$?
-    if [[ $reg_rc -ne 0 ]]; then
-      echo "WARNING: app registration: Add/Remove Programs entry was not registered (reg.exe add ${reg_v[$i]} exit $reg_rc)"
-      arp_ok=0
-      arp_reason="${arp_reason:+$arp_reason; }Add/Remove Programs entry was not registered (reg.exe add ${reg_v[$i]} exit $reg_rc)"
-      break
-    fi
-  done
+  # A precheck failure means the entry cannot be made usable (its icon or uninstaller is not
+  # there): write nothing at all so no partial/broken Add/Remove Programs entry is left behind.
+  if [[ $arp_ok -eq 1 ]]; then
+    for ((i=0; i<${#reg_v[@]}; i++)); do
+      reg_run add "$key" /v "${reg_v[$i]}" /t "${reg_t[$i]}" /d "${reg_d[$i]}" /f >/dev/null 2>&1
+      reg_rc=$?
+      if [[ $reg_rc -ne 0 ]]; then
+        echo "WARNING: app registration: Add/Remove Programs entry was not registered (reg.exe add ${reg_v[$i]} exit $reg_rc)"
+        # Best-effort rollback: remove the half-written key (only values under this key) so the
+        # NOT-registered summary matches what is left in the registry.
+        reg_run delete "$key" /f >/dev/null 2>&1
+        arp_ok=0
+        arp_reason="${arp_reason:+$arp_reason; }Add/Remove Programs entry was not registered (reg.exe add ${reg_v[$i]} exit $reg_rc)"
+        break
+      fi
+    done
+  fi
 
   # Shortcuts need a console launcher. The agent profile has none, --no-ui leaves none, and a failed
   # launcher write leaves none; in each case the ARP entry still stands and no shortcut is invented.

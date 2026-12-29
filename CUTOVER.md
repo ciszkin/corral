@@ -121,7 +121,9 @@ and no administrator prompt. The Add/Remove Programs entry lives at
 - `Publisher`: `ciszkin` (DN-1)
 - `DisplayIcon`: `<home>\.corral\corral.ico`
 - `InstallLocation`: `<home>`
-- `UninstallString`: `"<git-bash>\bin\bash.exe" "<home>\.corral\install.sh" --uninstall`
+- `UninstallString`: `"<bash.exe>" "<home>\.corral\install.sh" --uninstall`; `<bash.exe>` is the
+  bash executable the installer resolved with `command -v bash`, rendered as a Windows path
+  (commonly `C:\Program Files\Git\usr\bin\bash.exe`)
 - `NoModify` and `NoRepair` (REG_DWORD 1): Add/Remove Programs shows no Modify or Repair
   buttons; updates go through `install.sh` (re-run it, or `corral update --apply` where
   available)

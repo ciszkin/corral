@@ -103,6 +103,7 @@ cat > "$TMP/reg-stub.sh" <<EOF
 #!/bin/sh
 REGLOG=\${REG_LOG:-$TMP/reg.log}
 STORE=\${REG_STORE:-$TMP/reg-store.tsv}
+REGCOUNT=\${REG_COUNT_FILE:-$TMP/reg-add-count}
 printf '%s\n' "\$0 \$*" >> "\$REGLOG"
 cmd=\${1:-}
 [ \$# -gt 0 ] && shift
@@ -120,6 +121,14 @@ case "\$cmd" in
       esac
     done
     if [ "\${REG_FAIL:-0}" = 1 ]; then
+      echo "ERROR: Access is denied." >&2
+      exit 1
+    fi
+    cnt=0
+    [ -f "\$REGCOUNT" ] && cnt=\$(cat "\$REGCOUNT" 2>/dev/null)
+    cnt=\$((cnt + 1))
+    printf '%s\n' "\$cnt" > "\$REGCOUNT"
+    if [ -n "\${REG_FAIL_AT:-}" ] && [ "\$cnt" = "\${REG_FAIL_AT}" ]; then
       echo "ERROR: Access is denied." >&2
       exit 1
     fi
@@ -5368,7 +5377,7 @@ check "114 both win: launcher runs no PATH java, no daemon jar and no CORRAL_ADB
   "! grep -qE '^[[:space:]]*(java|javaw)(\\.exe)?[[:space:]]|%JAVA_HOME%|find_java|CORRAL_ADB|corral-daemon-all\\.jar' '$R114_B/bin/corral-ui.bat'"
 check "114 both win: summary names the Windows console launcher and drops the false no-launcher claim" bash -c \
   "grep -qF '~/bin/corral-ui.bat' '$R114/both.log' && ! grep -q 'no corral-ui shim' '$R114/both.log' && ! grep -qF 'the bundle ships no corral-ui.bat' '$R114/both.log'"
-check "114 both win: no Start Menu or desktop entry is created" bash -c \
+check "114 both win: the installer writes no Start Menu or desktop files into the sandbox home (shortcuts go through the PowerShell stub)" bash -c \
   "[ ! -e '$R114_B/AppData/Roaming/Microsoft/Windows/Start Menu' ] && [ ! -e '$R114_B/.local/share/applications/corral-ui.desktop' ]"
 R114_B_STAT=$(stat_bat "$R114_B/bin/corral-ui.bat")
 sleep 1
@@ -5904,7 +5913,7 @@ fi
 # $TMP/reg.log and stores values in $TMP/reg-store.tsv; PowerShell logs to $TMP/ps.log (PS_LOG) and
 # records shortcuts in $TMP/ps-shortcuts.tsv (PS_SHORTCUTS).
 REG="$TMP/registration"; mkdir -p "$REG"
-reg_reset() { rm -f "$TMP/reg.log" "$TMP/ps.log" "$TMP/reg-store.tsv" "$TMP/ps-shortcuts.tsv"; }
+reg_reset() { rm -f "$TMP/reg.log" "$TMP/ps.log" "$TMP/reg-store.tsv" "$TMP/ps-shortcuts.tsv" "$TMP/reg-add-count"; }
 reg_win_run() { # reg_win_run <home> <log> [args...]
   local home="$1" log="$2"; shift 2
   env HOME="$home" PATH="$WIN_STUB:$STUB:$PATH" PS_LOG="$TMP/ps.log" CORRAL_UI_JAR="$UI_JAR" \
@@ -5988,6 +5997,25 @@ check "registration: reg.exe failure warns and keeps exit 0" bash -c \
    grep -qF 'App registration: NOT registered' '$REG/regfail.log' && \
    [ ! -s '$TMP/reg-store.tsv' ] && ! grep -qF 'Corral.lnk' '$TMP/ps.log' 2>/dev/null"
 
+# Q1 mid-loop failure: DisplayName + Publisher succeed, DisplayIcon (3rd add) fails; the installer
+# rolls the half-written key back with reg delete and leaves no partial entry or shortcut table row.
+REG_MIDFAIL_HOME="$TMP/reg-home-midfail"; profile_home "$REG_MIDFAIL_HOME"
+reg_reset
+env HOME="$REG_MIDFAIL_HOME" PATH="$WIN_STUB:$STUB:$PATH" PS_LOG="$TMP/ps.log" REG_FAIL_AT=3 \
+  CORRAL_UI_JAR="$UI_JAR" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
+  --adb "$REG_MIDFAIL_HOME/Android/Sdk/platform-tools/adb" --jar "$JAR" --home "$REG_MIDFAIL_HOME" \
+  --profile both --ui </dev/null >"$REG/midfail.log" 2>&1; rc_reg_midfail=$?
+dump_on_fail "$rc_reg_midfail" "$REG/midfail.log"
+check "registration: a failed reg write mid-loop rolls back and leaves no partial entry" bash -c \
+  "[ '$rc_reg_midfail' -eq 0 ] && \
+   grep -qF 'WARNING: app registration: Add/Remove Programs entry was not registered (reg.exe add DisplayIcon exit 1)' '$REG/midfail.log' && \
+   grep -qF 'App registration: NOT registered (Add/Remove Programs entry was not registered (reg.exe add DisplayIcon exit 1))' '$REG/midfail.log' && \
+   grep -F '/v DisplayName' '$TMP/reg.log' | grep -qF 'Corral' && \
+   grep -F '/v Publisher' '$TMP/reg.log' | grep -qF 'ciszkin' && \
+   grep -F 'delete HKCU' '$TMP/reg.log' | grep -qF 'Uninstall' && \
+   { [ ! -e '$TMP/reg-store.tsv' ] || ! grep -qF 'Uninstall\\Corral' '$TMP/reg-store.tsv'; } && \
+   [ ! -e '$TMP/ps-shortcuts.tsv' ] && ! grep -qF 'CreateShortcut' '$TMP/ps.log' 2>/dev/null"
+
 REG_POS_HOME="$TMP/reg-home-posix"; profile_home "$REG_POS_HOME"
 reg_reset
 env HOME="$REG_POS_HOME" PATH="$STUB:$PATH" PS_LOG="$TMP/ps.log" CORRAL_UI_JAR="$UI_JAR" \
@@ -6039,6 +6067,8 @@ check "registration: missing corral.ico marks the registration NOT registered an
    grep -qF 'WARNING: app registration: corral.ico was not registered (bundle is missing corral.ico)' '$REG/noico.log' && \
    grep -F 'App registration: NOT registered' '$REG/noico.log' | grep -qF 'corral.ico' && \
    [ -f '$REG_NOICO_HOME/.corral/install.sh' ] && [ ! -e '$REG_NOICO_HOME/.corral/corral.ico' ] && \
+   { [ ! -e '$TMP/reg.log' ] || ! grep -qF 'add HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Corral' '$TMP/reg.log'; } && \
+   { [ ! -e '$TMP/reg-store.tsv' ] || ! grep -qF 'Uninstall\\Corral' '$TMP/reg-store.tsv'; } && \
    ! grep -qF 'WScript.Shell' '$TMP/ps.log' 2>/dev/null && \
    ! grep -qF 'Corral.lnk' '$TMP/ps.log' 2>/dev/null && \
    [ ! -e '$TMP/ps-shortcuts.tsv' ]"
@@ -6183,13 +6213,13 @@ dump_on_fail "$rc_reg_un_npi" "$REG/un-nops-install.log"
 REG_NOPPS_STUB="$TMP/reg-un-nops-stub"; rm -rf "$REG_NOPPS_STUB"; mkdir -p "$REG_NOPPS_STUB"
 printf '%s\n' '#!/bin/sh' 'echo "MINGW64_NT-10.0-22631"' > "$REG_NOPPS_STUB/uname"
 cp "$TMP/reg-stub.sh" "$REG_NOPPS_STUB/reg.exe"
-printf '#!/bin/sh\nexec "%s" "$@"\n' "$(command -v tr)" > "$REG_NOPPS_STUB/tr"
-# Keep win_path's rendering identical to the install run (cygpath wins where the host has it; tr's
-# fallback is present too), so the ARP entry is recognised as this root's and removed.
+# Keep win_path's rendering identical to the install run: cygpath wins where the host has it, and the
+# pure-bash /c/... fallback needs no tr (this restricted PATH has none), so the ARP entry is still
+# recognised as this root's and removed.
 if command -v cygpath >/dev/null 2>&1; then
   printf '#!/bin/sh\nexec "%s" "$@"\n' "$(command -v cygpath)" > "$REG_NOPPS_STUB/cygpath"
 fi
-chmod +x "$REG_NOPPS_STUB/uname" "$REG_NOPPS_STUB/reg.exe" "$REG_NOPPS_STUB/tr"
+chmod +x "$REG_NOPPS_STUB/uname" "$REG_NOPPS_STUB/reg.exe"
 [ -f "$REG_NOPPS_STUB/cygpath" ] && chmod +x "$REG_NOPPS_STUB/cygpath"
 : > "$TMP/reg.log"; : > "$TMP/ps.log"
 env HOME="$REG_UN_NP" PATH="$REG_NOPPS_STUB:$CORETOOLS" "$BASH_BIN" \
@@ -6260,6 +6290,71 @@ check "uninstall: agent profile uninstall removes its owned ARP key and claims n
    ! grep -q 'shortcut' '$REG/un-agent.log' && \
    ! grep -qF 'Remove-Item' '$TMP/ps.log' && \
    { [ ! -e '$TMP/ps-shortcuts.tsv' ] || [ ! -s '$TMP/ps-shortcuts.tsv' ]; }"
+
+# Q2 profile coexistence: a host install plus an agent install share the same root; uninstalling the
+# agent must keep the host's ARP entry, shortcuts and registration copies, and say so.
+REG_UN_HOST_AG="$TMP/reg-un-host-agent"; profile_home "$REG_UN_HOST_AG"
+reg_reset
+reg_win_run "$REG_UN_HOST_AG" "$REG/un-host-agent-host.log" --profile both --ui; rc_reg_un_hah=$?
+dump_on_fail "$rc_reg_un_hah" "$REG/un-host-agent-host.log"
+reg_win_run "$REG_UN_HOST_AG" "$REG/un-host-agent-agent.log" --profile agent --url "http://corral-lab:8798"; rc_reg_un_haa=$?
+dump_on_fail "$rc_reg_un_haa" "$REG/un-host-agent-agent.log"
+REG_UN_HOST_AG_STORE=$(sha256sum "$TMP/reg-store.tsv" | cut -d' ' -f1)
+REG_UN_HOST_AG_TABLE=$(sha256sum "$TMP/ps-shortcuts.tsv" | cut -d' ' -f1)
+: > "$TMP/reg.log"; : > "$TMP/ps.log"
+reg_win_uninstall "$REG_UN_HOST_AG" "$REG/un-host-agent.log" --profile agent; rc_reg_un_ha=$?
+dump_on_fail "$rc_reg_un_ha" "$REG/un-host-agent.log"
+check "uninstall: a coexisting host keeps its registration and shortcuts when the agent profile uninstalls" bash -c \
+  "[ '$rc_reg_un_ha' -eq 0 ] && \
+   [ \"\$(sha256sum '$TMP/reg-store.tsv' | cut -d' ' -f1)\" = '$REG_UN_HOST_AG_STORE' ] && \
+   grep -qF 'Uninstall\\Corral' '$TMP/reg-store.tsv' && \
+   [ \"\$(sha256sum '$TMP/ps-shortcuts.tsv' | cut -d' ' -f1)\" = '$REG_UN_HOST_AG_TABLE' ] && \
+   grep -q '^Programs' '$TMP/ps-shortcuts.tsv' && grep -q '^Desktop' '$TMP/ps-shortcuts.tsv' && \
+   ! grep -q 'delete' '$TMP/reg.log' && ! grep -qF 'Remove-Item' '$TMP/ps.log' && \
+   [ -f '$REG_UN_HOST_AG/.corral/install.sh' ] && [ -f '$REG_UN_HOST_AG/.corral/corral.ico' ] && \
+   grep -qF \"Left in place (the Add/Remove Programs entry and shortcuts belong to this host\" '$REG/un-host-agent.log' && \
+   grep -qF 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Corral' '$REG/un-host-agent.log'"
+
+# Q2 monitor-only cleanup: no host exists, so unregistration removes ARP/shortcuts and the two
+# registration copies it placed in ~/.corral, naming them in Removed:.
+REG_UN_MONONLY="$TMP/reg-un-monitor-only"; profile_home "$REG_UN_MONONLY"
+reg_reset
+reg_win_run "$REG_UN_MONONLY" "$REG/un-mononly-install.log" --profile monitor --ui; rc_reg_un_moi=$?
+dump_on_fail "$rc_reg_un_moi" "$REG/un-mononly-install.log"
+: > "$TMP/reg.log"; : > "$TMP/ps.log"
+reg_win_uninstall "$REG_UN_MONONLY" "$REG/un-mononly.log" --profile monitor; rc_reg_un_mo=$?
+dump_on_fail "$rc_reg_un_mo" "$REG/un-mononly.log"
+check "uninstall: a monitor-only uninstall removes the owned registration and its copied install.sh and corral.ico" bash -c \
+  "[ '$rc_reg_un_mo' -eq 0 ] && \
+   ! grep -qF 'Uninstall\\Corral' '$TMP/reg-store.tsv' 2>/dev/null && \
+   [ ! -e '$REG_UN_MONONLY/.corral/install.sh' ] && [ ! -e '$REG_UN_MONONLY/.corral/corral.ico' ] && \
+   grep '^Removed:' '$REG/un-mononly.log' | grep -qF '~/.corral/install.sh' && \
+   grep '^Removed:' '$REG/un-mononly.log' | grep -qF '~/.corral/corral.ico' && \
+   grep -qF 'delete HKCU' '$TMP/reg.log'"
+
+# Q2 monitor coexistence: host + monitor share the root; uninstalling the monitor keeps the host's
+# ARP entry, shortcuts and registration copies, and says so instead of unregistering.
+REG_UN_HOST_MON="$TMP/reg-un-host-monitor"; profile_home "$REG_UN_HOST_MON"
+reg_reset
+reg_win_run "$REG_UN_HOST_MON" "$REG/un-host-monitor-host.log" --profile both --ui; rc_reg_un_hmh=$?
+dump_on_fail "$rc_reg_un_hmh" "$REG/un-host-monitor-host.log"
+reg_win_run "$REG_UN_HOST_MON" "$REG/un-host-monitor-monitor.log" --profile monitor --ui; rc_reg_un_hmm=$?
+dump_on_fail "$rc_reg_un_hmm" "$REG/un-host-monitor-monitor.log"
+REG_UN_HOST_MON_STORE=$(sha256sum "$TMP/reg-store.tsv" | cut -d' ' -f1)
+REG_UN_HOST_MON_TABLE=$(sha256sum "$TMP/ps-shortcuts.tsv" | cut -d' ' -f1)
+: > "$TMP/reg.log"; : > "$TMP/ps.log"
+reg_win_uninstall "$REG_UN_HOST_MON" "$REG/un-host-monitor.log" --profile monitor; rc_reg_un_hm=$?
+dump_on_fail "$rc_reg_un_hm" "$REG/un-host-monitor.log"
+check "uninstall: a coexisting host keeps its registration and shortcuts when the monitor profile uninstalls" bash -c \
+  "[ '$rc_reg_un_hm' -eq 0 ] && \
+   [ \"\$(sha256sum '$TMP/reg-store.tsv' | cut -d' ' -f1)\" = '$REG_UN_HOST_MON_STORE' ] && \
+   grep -qF 'Uninstall\\Corral' '$TMP/reg-store.tsv' && \
+   [ \"\$(sha256sum '$TMP/ps-shortcuts.tsv' | cut -d' ' -f1)\" = '$REG_UN_HOST_MON_TABLE' ] && \
+   grep -q '^Programs' '$TMP/ps-shortcuts.tsv' && grep -q '^Desktop' '$TMP/ps-shortcuts.tsv' && \
+   ! grep -q 'delete' '$TMP/reg.log' && ! grep -qF 'Remove-Item' '$TMP/ps.log' && \
+   [ -f '$REG_UN_HOST_MON/.corral/install.sh' ] && [ -f '$REG_UN_HOST_MON/.corral/corral.ico' ] && \
+   grep -qF \"Left in place (the Add/Remove Programs entry and shortcuts belong to this host\" '$REG/un-host-monitor.log' && \
+   grep -qF 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Corral' '$REG/un-host-monitor.log'"
 
 # an unreadable shortcut: read fails, so it is left in place and named; ARP (owned) still goes.
 REG_UN_UR="$TMP/reg-un-unreadable"; profile_home "$REG_UN_UR"
@@ -6543,7 +6638,9 @@ check "docs: CUTOVER documents Start Menu, desktop shortcut and the per-user Uni
    grep -qF 'per-user' '$DOCDIR/CUTOVER.md'"
 check "docs: CUTOVER documents ARP uninstall behavior and the install.sh leftover edge" bash -c \
   "grep -qF 'UninstallString' '$DOCDIR/CUTOVER.md' && \
-   grep -qF '\"<git-bash>\\bin\\bash.exe\" \"<home>\\.corral\\install.sh\" --uninstall' '$DOCDIR/CUTOVER.md' && \
+   grep -qF '\"<bash.exe>\" \"<home>\\.corral\\install.sh\" --uninstall' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'command -v bash' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'C:\\Program Files\\Git\\usr\\bin\\bash.exe' '$DOCDIR/CUTOVER.md' && \
    grep -qF 'core uninstaller' '$DOCDIR/CUTOVER.md' && \
    grep -qF 'the full uninstall' '$DOCDIR/CUTOVER.md' && \
    grep -qF -- '--uninstall' '$DOCDIR/CUTOVER.md' && \

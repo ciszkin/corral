@@ -72,8 +72,12 @@ wrapper and the `corral-ui` shim on `~/bin`, shims the SDK's adb, drops the Grad
 and the agent skill, and starts the daemon at login. On Windows the same installer writes
 `corral.bat` and `adb-wrapper.bat` to `%USERPROFILE%\bin` instead, with no SDK adb shim; when
 the console is installed (`--ui`) on the `monitor` or `both` profile it also generates
-`corral-ui.bat` there, the Windows console launcher (no Start Menu or desktop entry is created
-in this release). The Windows daemon runs from `%USERPROFILE%\bin\corral-daemon.bat` through the
+`corral-ui.bat` there, the Windows console launcher. On Windows every non-sandbox install
+registers Corral in the per-user Add/Remove Programs entry under `HKCU` (no elevation), and
+when that console launcher exists it also creates Start Menu and desktop shortcuts pointing
+at it; the `agent` profile gets the Add/Remove Programs entry only (no console launcher, so no shortcuts). See
+[CUTOVER.md Windows app registration](CUTOVER.md#windows-app-registration).
+The Windows daemon runs from `%USERPROFILE%\bin\corral-daemon.bat` through the
 per-user `CorralDaemon` Scheduled Task as `javaw.exe` (falling back to `java.exe`), so an RDP
 session disconnect does not stop it, while a logoff still ends the logon-only task; its stdout
 and stderr (including startup refusals) append to `daemon.log` in the install home's `.corral`

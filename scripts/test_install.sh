@@ -6395,5 +6395,118 @@ check "docs: README links the companion section" \
 check "docs: README says the installer can suggest optional companion tools after a successful install" bash -c \
   "grep -qF 'suggest optional companion tools' '$DOCDIR/README.md' && grep -qF 'After a successful install' '$DOCDIR/README.md' && grep -qF 'scrcpy, Tailscale' '$DOCDIR/README.md'"
 
+# ===== docs: Windows app registration and ARP uninstall (Task 7) =====
+# The Windows app registration (Task 5) and ownership-checked unregistration (Task 6) are
+# documented truthfully in the shipped docs: the per-user HKCU Add/Remove Programs entry (DN-1:
+# DisplayName Corral, Publisher ciszkin), the Start Menu/desktop shortcuts only when a console
+# launcher exists (DN-3: ARP for every non-sandbox Windows install, agent gets no shortcuts), the
+# Add/Remove Programs uninstall running the full core uninstaller (DN-2) with its accepted
+# install.sh leftover edge, the sandbox and no-elevation rules, failure warnings, and the removal
+# of the old "no Start Menu or desktop entry" claims from CUTOVER, README and SECURITY.
+check "docs: CUTOVER documents Start Menu, desktop shortcut and the per-user Uninstall registry entry" bash -c \
+  "grep -qF 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Corral' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'DisplayIcon' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'DisplayName' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'Publisher' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'ciszkin' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'Corral.lnk' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'Start Menu' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'desktop' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'Add/Remove Programs' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'per-user' '$DOCDIR/CUTOVER.md'"
+check "docs: CUTOVER documents ARP uninstall behavior and the install.sh leftover edge" bash -c \
+  "grep -qF 'UninstallString' '$DOCDIR/CUTOVER.md' && \
+   grep -qF '\"<git-bash>\\bin\\bash.exe\" \"<home>\\.corral\\install.sh\" --uninstall' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'core uninstaller' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'the full uninstall' '$DOCDIR/CUTOVER.md' && \
+   grep -qF -- '--uninstall' '$DOCDIR/CUTOVER.md' && \
+   grep -qF '~/.corral/install.sh' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'can be left behind' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'names this install root' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'Left in place' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'foreign or unreadable' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'no PowerShell' '$DOCDIR/CUTOVER.md'"
+check "docs: README mentions Corral appears in Start Menu and Add/Remove Programs on Windows" bash -c \
+  "grep -qF 'Start Menu' '$DOCDIR/README.md' && grep -qF 'Add/Remove Programs' '$DOCDIR/README.md'"
+check "docs: CUTOVER gives the DN-1 DisplayName Corral and Publisher ciszkin values" bash -c \
+  "grep -F 'DisplayName' '$DOCDIR/CUTOVER.md' | grep -qF 'Corral' && \
+   grep -F 'Publisher' '$DOCDIR/CUTOVER.md' | grep -qF 'ciszkin'"
+check "docs: CUTOVER gives DN-2 the full core uninstaller as the Add/Remove Programs uninstall" bash -c \
+  "grep -qF 'UninstallString' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'install.sh --uninstall' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'the full uninstall' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'removes the registration' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'owned shortcuts' '$DOCDIR/CUTOVER.md'"
+check "docs: CUTOVER says a copy-to-temp uninstaller is future polish, not built" bash -c \
+  "grep -qF 'copy-to-temp uninstaller' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'future polish' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'not built' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'can be left behind' '$DOCDIR/CUTOVER.md'"
+check "docs: CUTOVER covers DN-3 profiles: ARP for every non-sandbox Windows install, agent gets no shortcuts" bash -c \
+  "grep -qF 'every non-sandbox install' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'profiles \`both\`, \`agent\` and \`monitor\`' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'The \`agent\` profile has no' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'so it gets the Add/Remove Programs entry and no shortcuts' '$DOCDIR/CUTOVER.md' && \
+   grep -qF '(DN-3)' '$DOCDIR/CUTOVER.md'"
+check "docs: CUTOVER states per-user HKCU registration without elevation and the sandbox opt-out" bash -c \
+  "grep -qF 'per-user' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'no elevation' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'HKCU' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'sandbox install' '$DOCDIR/CUTOVER.md' && \
+   grep -qF -- '--home DIR' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'registers nothing and creates no shortcuts' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'no registry or shortcut writes' '$DOCDIR/CUTOVER.md'"
+check "docs: CUTOVER lists NoModify and NoRepair and says updates go through install.sh" bash -c \
+  "grep -qF 'NoModify' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'NoRepair' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'updates go through' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'REG_DWORD 1' '$DOCDIR/CUTOVER.md'"
+check "docs: CUTOVER says corral.ico and install.sh are copied into .corral and shortcuts target corral-ui.bat" bash -c \
+  "grep -qF 'The installer copies' '$DOCDIR/CUTOVER.md' && \
+   grep -qF '<home>\\.corral\\corral.ico' '$DOCDIR/CUTOVER.md' && \
+   grep -qF '<home>\\.corral\\install.sh' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'Corral\\Corral.lnk' '$DOCDIR/CUTOVER.md' && \
+   grep -qF '<home>\\bin\\corral-ui.bat' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'working directory' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'desktop shortcuts' '$DOCDIR/CUTOVER.md'"
+check "docs: CUTOVER documents ownership-checked unregistration, foreign pieces left and companions untouched" bash -c \
+  "grep -qF 'Ownership on uninstall' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'DisplayIcon' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'UninstallString' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'names this install root' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'TargetPath' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'bin\\corral-ui.bat' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'only when it is empty' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'Companion tools are never touched' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'Left in place' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'foreign or unreadable' '$DOCDIR/CUTOVER.md'"
+check "docs: CUTOVER says a no-PowerShell uninstall leaves shortcuts in place and names them" bash -c \
+  "grep -qF 'with no PowerShell' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'the shortcuts are left in place and named' '$DOCDIR/CUTOVER.md'"
+check "docs: CUTOVER says registration failures warn without changing the exit code and names the App registration summary" bash -c \
+  "grep -qF 'WARNING: app registration:' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'never changes the install exit code' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'App registration: Start Menu + desktop shortcuts, Add/Remove Programs entry' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'App registration: Add/Remove Programs entry (no console launcher, so no shortcuts)' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'App registration: NOT registered' '$DOCDIR/CUTOVER.md'"
+check "docs: CUTOVER's Uninstall section points at the Windows app registration ownership rules" bash -c \
+  "grep -qF 'also removes the Add/Remove Programs entry' '$DOCDIR/CUTOVER.md' && \
+   grep -qF '](#windows-app-registration)' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'marker-guarded' '$DOCDIR/CUTOVER.md'"
+check "docs: SECURITY describes the per-user Windows app registration truthfully" bash -c \
+  "grep -qF 'per-user' '$DOCDIR/SECURITY.md' && \
+   grep -qF 'no elevation' '$DOCDIR/SECURITY.md' && \
+   grep -qF 'Add/Remove Programs entry' '$DOCDIR/SECURITY.md' && \
+   grep -qF 'HKCU' '$DOCDIR/SECURITY.md' && \
+   grep -qF 'shortcuts only when' '$DOCDIR/SECURITY.md' && \
+   grep -qF 'registers nothing' '$DOCDIR/SECURITY.md'"
+check "docs: README's Windows paragraph says per-user HKCU registration and that agent gets no shortcuts" bash -c \
+  "grep -qF 'per-user Add/Remove Programs entry under \`HKCU\`' '$DOCDIR/README.md' && \
+   grep -qF 'no elevation' '$DOCDIR/README.md' && \
+   grep -qF 'no console launcher, so no shortcuts' '$DOCDIR/README.md'"
+check "docs: the old no-Start-Menu/desktop-entry claims are gone from CUTOVER, README and SECURITY" bash -c \
+  "! grep -qF 'Start Menu or desktop entry' '$DOCDIR/CUTOVER.md' '$DOCDIR/README.md' '$DOCDIR/SECURITY.md' && \
+   ! grep -qi 'no Start Menu' '$DOCDIR/CUTOVER.md' '$DOCDIR/README.md' '$DOCDIR/SECURITY.md'"
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 exit "$fail"

@@ -49,11 +49,13 @@ token and no URL (the console reads the URL from `~/.config/corral/url`). `start
 forward stdin: the monitor-token handoff pipes directly into the pinned javaw binary (see
 the preset example). A moved or upgraded JDK needs a re-run of `install.sh`. Like the
 `.bat` twins, an unchanged `corral-ui.bat` is never rewritten (byte-identical ⇒ no write),
-and a path with a `"` or a `%NAME%` pair is refused rather than mangled. No Start Menu or
-desktop entry is created on Windows in this release: run `corral-ui.bat` from
-`cmd.exe`/PowerShell, or pin it yourself. Uninstall removes the launcher only while it
-carries the installer's marker; a hand-edited `corral-ui.bat` survives and is named under
-"Left alone". Real `cmd.exe` launch of the interactive launcher (double-click) remains
+and a path with a `"` or a `%NAME%` pair is refused rather than mangled. Every non-sandbox
+Windows install also registers the per-user Add/Remove Programs entry, and when this
+launcher exists the installer adds Start Menu and desktop shortcuts; see
+[Windows app registration](#windows-app-registration). Uninstall removes the launcher only
+while it carries the installer's marker; a hand-edited `corral-ui.bat` survives and is named
+under "Left alone", and the registration and owned shortcuts follow the ownership rules in
+that section. Real `cmd.exe` launch of the interactive launcher (double-click) remains
 staging-only evidence on a real Windows box; the direct javaw monitor-token handoff is
 covered by the suite's runtime row.
 
@@ -107,6 +109,61 @@ install also considers its own, so the outer uninstall ends and deletes it.
 It also stops the inner daemon's `javaw.exe` (or `java.exe`), because the process check has the
 same under-root rule. If you keep two installs in one tree,
 uninstall the inner one first, or register the inner one's task elsewhere.
+
+### Windows app registration
+
+On Windows every non-sandbox install (profiles `both`, `agent` and `monitor`) registers
+Corral as a per-user app in the current user's registry hive, `HKCU`, with no elevation
+and no administrator prompt. The Add/Remove Programs entry lives at
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Corral` and carries:
+
+- `DisplayName`: `Corral` (DN-1)
+- `Publisher`: `ciszkin` (DN-1)
+- `DisplayIcon`: `<home>\.corral\corral.ico`
+- `InstallLocation`: `<home>`
+- `UninstallString`: `"<git-bash>\bin\bash.exe" "<home>\.corral\install.sh" --uninstall`
+- `NoModify` and `NoRepair` (REG_DWORD 1): Add/Remove Programs shows no Modify or Repair
+  buttons; updates go through `install.sh` (re-run it, or `corral update --apply` where
+  available)
+
+The installer copies `corral.ico` and `install.sh` into `<home>\.corral`; `DisplayIcon`
+and the uninstall command point at those installed copies.
+
+Start Menu and desktop shortcuts are created only when a console launcher exists: the
+`monitor` and `both` profiles with the UI (`want_ui`, and the profile is not `agent`). They
+are `Corral\Corral.lnk` in the Start Menu (folder `Corral`) and `Corral.lnk` on the
+desktop, and they target `<home>\bin\corral-ui.bat` with the icon at
+`<home>\.corral\corral.ico` and working directory `<home>`. The `agent` profile has no
+console launcher, so it gets the Add/Remove Programs entry and no shortcuts (DN-3).
+
+**Uninstall from Add/Remove Programs (DN-2).** `UninstallString` runs the core uninstaller,
+`install.sh --uninstall` (the full uninstall), which also removes the registration and the
+owned shortcuts. Known accepted edge: an Add/Remove Programs uninstall removes
+`<home>\.corral` while bash is still executing `~/.corral/install.sh`, so that one file
+can be left behind. A copy-to-temp uninstaller is future polish, not built now.
+
+**Ownership on uninstall.** Unregistration removes only what this install root can be
+shown to own. The Add/Remove Programs key is deleted only when its `DisplayIcon` equals
+this root's `corral.ico` or its `UninstallString` names this install root's `install.sh`;
+a foreign or unreadable entry is left in place and named under `Left in place`. A
+shortcut is removed only after a PowerShell read shows its `TargetPath` is this root's
+`bin\corral-ui.bat`; foreign or unreadable shortcuts are left in place and named, the
+Start Menu `Corral` folder is removed only when it is empty, and with no PowerShell
+available the shortcuts are left in place and named. Companion tools are never touched by
+uninstall.
+
+**Sandboxes and failures.** A sandbox install (`--home DIR` different from `$HOME`)
+registers nothing and creates no shortcuts: no registry or shortcut writes happen in a
+sandbox or in the test suite. A `reg.exe` or PowerShell failure prints a
+`WARNING: app registration: ...` line and never changes the install exit code. The
+closing summary carries an `App registration: ...` line:
+
+- `App registration: Start Menu + desktop shortcuts, Add/Remove Programs entry` when both landed;
+- `App registration: Add/Remove Programs entry (no console launcher, so no shortcuts)` for the
+  `agent` profile or a `--no-ui` install;
+- `App registration: Add/Remove Programs entry only (...)` when the shortcuts were NOT registered;
+- `App registration: NOT registered (...)` on a failure;
+- `App registration: not registered (sandbox install: --home DIR != $HOME)` in a sandbox.
 
 ## Install
 
@@ -170,7 +227,9 @@ re-run. It:
   symlink is not available; if neither can be made the installer prints the one command to run;
 - optionally installs the desktop console with `--ui` (the default when a
   `corral-ui-all.jar` is present) or `--no-ui`; on Windows the console gets the generated
-  `~/bin/corral-ui.bat` launcher (no Start Menu or desktop entry in this release).
+  `~/bin/corral-ui.bat` launcher, plus Start Menu and desktop shortcuts and the per-user
+  Add/Remove Programs entry (see
+  [Windows app registration](#windows-app-registration)).
 
 The installer's own flags: `--java PATH`, `--adb PATH`, `--jar PATH`, `--ui` / `--no-ui`,
 `--client` / `--url URL` (a device host — see
@@ -1498,7 +1557,12 @@ foreign or unreadable task is left alone), stops only daemon processes whose `-j
 install root, removes its marker-guarded `~/bin/corral-daemon.bat`, never calls `systemctl` and
 never removes a systemd unit. On Windows the sweep also removes the marker-guarded
 `~/bin/corral-ui.bat` console launcher; a hand-edited launcher without the marker is left alone
-and named, and POSIX uninstall never touches a `.bat`. Profile-scoped uninstall keeps row 108's
+and named, and POSIX uninstall never touches a `.bat`. It also removes the Add/Remove Programs entry
+and the Start Menu/desktop shortcuts this install root owns (see
+[Windows app registration](#windows-app-registration)): the HKCU entry is deleted only when its
+`DisplayIcon` or `UninstallString` names this install root, and a shortcut only after a
+PowerShell read shows its `TargetPath` is this root's `bin\corral-ui.bat`; foreign or unreadable
+pieces are left in place and named, and companions are never touched. Profile-scoped uninstall keeps row 108's
 scope: `--uninstall --profile agent` and `--uninstall --profile monitor` remove only that
 profile's artifacts and leave a coexisting host's unit/Scheduled Task, `daemon.env`, access file
 and daemon jar byte-identical (`--profile monitor` removes the console jar, `corral-ui.bat`,

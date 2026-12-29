@@ -80,8 +80,12 @@ Task on Windows; `agent` (`--client`) and `monitor` install no service, daemon o
 stderr (including startup refusals) append to `daemon.log` under the install home's `.corral`
 folder; the installer sets the task's `ExecutionTimeLimit` to `PT0S` (Windows' default 72 hours
 would stop the daemon). The log carries startup and SLF4J lines only, no tokens. The Windows console launcher `~/bin/corral-ui.bat`
-is installed for `monitor` and `both` with the UI only (no Start Menu or desktop entry in this
-release); `agent` installs no console or launcher. A platform-service interface inside the one
+is installed for `monitor` and `both` with the UI only; `agent` installs no console or launcher.
+On Windows the installer also registers Corral per-user, with no elevation, in the current
+user's Add/Remove Programs entry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Corral`
+for every non-sandbox profile, and creates Start Menu and desktop shortcuts only when that
+console launcher exists (`monitor` and `both` with the UI; `agent` has no shortcuts; a sandbox
+`--home` install registers nothing). A platform-service interface inside the one
 installer engine owns install and uninstall for each OS, so POSIX never touches a Scheduled Task
 and Windows never touches a systemd unit or invokes `systemctl`.
 

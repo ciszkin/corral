@@ -8,3 +8,4 @@ __pycache__/
 /corral-installer/
 /dist/
 node_modules/
+AGENTS.md

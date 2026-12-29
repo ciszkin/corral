@@ -43,7 +43,10 @@ sealed interface AccessDecision {
  * is revoked — open WS connections are cancelled and registered MCP hooks close their sessions, so
  * rotation is revocation.
  */
-class AccessControl(private val path: Path) {
+class AccessControl(
+    private val path: Path,
+    private val whitelistDir: Path = Whitelist.defaultDir(),
+) {
     @Volatile private var table: AccessTable? = AccessFile.load(path)
     @Volatile private var stamp: Long = AccessFile.fingerprintOf(path)
 
@@ -81,10 +84,43 @@ class AccessControl(private val path: Path) {
 
     fun principalFor(bearer: String?): Principal? = current()?.principalFor(bearer)
 
+    /** Resolve the current caller to a principal, bearer first then a non-loopback whitelisted source. */
+    internal fun principalFor(bearer: String?, sourceAddress: String?): Principal? =
+        current()?.let { resolve(it, bearer, sourceAddress) }
+
+    /**
+     * Token mode's authentication order: a bearer that resolves wins outright; otherwise a
+     * non-loopback source address matching an enabled `whitelist.d` entry becomes that machine's
+     * principal. A rule machine carries no grants; a monitor machine's screenshot decisions still
+     * consult the access file's global grant set through [authorize].
+     */
+    internal fun resolve(table: AccessTable, bearer: String?, sourceAddress: String?): Principal? {
+        table.principalFor(bearer)?.let { return it }
+        if (sourceAddress == null || isLoopback(sourceAddress)) return null
+        val entry = Whitelist.match(whitelistDir, sourceAddress) ?: return null
+        return Principal(entry.role, machine = entry.name)
+    }
+
+    /**
+     * Whether [sourceAddress] is a loopback literal: `127.0.0.0/8` or `::1`. Uses the literal
+     * parser only (no DNS); null, hostnames and unparseable values are never loopback.
+     */
+    internal fun isLoopback(sourceAddress: String?): Boolean {
+        val raw = sourceAddress ?: return false
+        val normalized = Whitelist.normalizeIp(raw) ?: return false
+        if (!normalized.contains(':')) return normalized.startsWith("127.")
+        return normalized == "0:0:0:0:0:0:0:1" || normalized == "::1"
+    }
+
     /** The whole decision for one call; 401 and 403 stay distinguishable. */
-    fun decide(method: String, path: String, bearer: String?): AccessDecision {
+    fun decide(
+        method: String,
+        path: String,
+        bearer: String?,
+        sourceAddress: String? = null,
+    ): AccessDecision {
         val current = current() ?: return AccessDecision.Allow
-        val principal = current.principalFor(bearer) ?: return AccessDecision.Unauthorized
+        val principal = resolve(current, bearer, sourceAddress) ?: return AccessDecision.Unauthorized
         return authorize(current, principal, method, path) ?: AccessDecision.Allow
     }
 
@@ -211,7 +247,11 @@ fun bearerToken(header: String?): String? {
 fun Application.installAccessControl(access: AccessControl) = intercept(ApplicationCallPipeline.Plugins) {
     if (!access.tokenMode) return@intercept   // legacy-local, latched at start: no gate
     val current = access.current() ?: return@intercept
-    val principal = current.principalFor(bearerToken(call.request.header(HttpHeaders.Authorization)))
+    val principal = access.resolve(
+        current,
+        bearerToken(call.request.header(HttpHeaders.Authorization)),
+        call.request.local.remoteAddress,
+    )
     if (principal == null) {
         call.respondText(MISSING_TOKEN_BODY, status = HttpStatusCode.Unauthorized)
         finish()

@@ -15,7 +15,7 @@ CORRAL_URL="http://127.0.0.1:$PORT"
 # Row 86: the daemon reads the access file from the test seam (a JVM system property, never an env
 # knob). Pointing it at an absent file keeps every legacy row in legacy-local mode even when the
 # developer's ~/.config/corral/access exists; the bearer rows below point it at a temp file.
-DAEMON_ACCESS_FILE="$TMP/no-access"
+DAEMON_ACCESS_FILE="${TMP:-${TMPDIR:-/tmp}}/no-access"
 export DAEMON_ACCESS_FILE
 
 pass=0; fail=0
@@ -1670,7 +1670,7 @@ check "row59: device-host wrapper unreachable hint names the daemon host and tun
 
 curl -sf -X DELETE "$CORRAL_URL/api/leases/dev1" -H "Authorization: Bearer $rule_token" \
   -H "Content-Type: application/json" -d '{"owner":"tester","force":true}' >/dev/null 2>&1
-DAEMON_ACCESS_FILE="$TMP/no-access"
+DAEMON_ACCESS_FILE="${TMP:-${TMPDIR:-/tmp}}/no-access"
 
 # --- report ---
 printf '\n%d passed, %d failed\n' "$pass" "$fail"

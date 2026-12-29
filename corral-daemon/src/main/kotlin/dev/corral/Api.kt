@@ -317,7 +317,7 @@ internal fun Application.corralModule(env: AppEnv, hosts: HostAllowList = HostAl
                     ?: it.principalFor(bearerToken(call.request.header(HttpHeaders.Authorization)))
             }
             val role = principal?.role ?: DaemonRole.RULE
-            call.respond(WhoamiResponse(roleName(role), capabilitiesFor(role)))
+            call.respond(WhoamiResponse(roleName(role), capabilitiesFor(role), machine = principal?.machine))
         }
         get("/api/status") {
             call.respond(StatusResponse(

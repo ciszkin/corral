@@ -4,6 +4,7 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.decodeURLPart
 import io.ktor.server.application.Application
+import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.ApplicationCallPipeline
 import io.ktor.server.application.call
 import io.ktor.server.request.header
@@ -47,6 +48,11 @@ sealed interface AccessDecision {
 class AccessControl(
     private val path: Path,
     private val whitelistDir: Path = Whitelist.defaultDir(),
+    /**
+     * The caller's source address; production reads the socket peer, tests may pin it so a
+     * whitelisted machine principal can be exercised over Ktor's loopback test host.
+     */
+    internal val sourceAddressOf: (ApplicationCall) -> String? = { it.request.local.remoteAddress },
 ) {
     @Volatile private var table: AccessTable? = AccessFile.load(path)
     @Volatile private var stamp: Long = AccessFile.fingerprintOf(path)
@@ -218,6 +224,7 @@ class AccessControl(
         LEASE_WRITE("lease:write"),
         EMULATOR_CONTROL("emulator:control"),
         MCP("mcp:use"),
+        MACHINE_ADMIN("machine:admin"),
     }
 
     private data class RouteRule(val capability: Capability, val serial: String? = null)
@@ -296,7 +303,7 @@ fun Application.installAccessControl(access: AccessControl) = intercept(Applicat
     val principal = access.resolve(
         current,
         bearerToken(call.request.header(HttpHeaders.Authorization)),
-        call.request.local.remoteAddress,
+        access.sourceAddressOf(call),
     )
     if (principal == null) {
         call.respondText(MISSING_TOKEN_BODY, status = HttpStatusCode.Unauthorized)

@@ -29,6 +29,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.jsonArray
@@ -2290,6 +2291,97 @@ class ApiTest {
         val reason: CloseReason? = withTimeout(5000) { session.closeReason.await() }
         assertEquals(CloseReason.Codes.VIOLATED_POLICY, reason?.knownReason)
         assertEquals("corral: events not configured", reason?.message)
+    }
+
+    // ---- /api/whoami machine identity and machine:admin capability -------------------------
+
+    private val apiRuleToken = "rule-token-aaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    private val apiMonitorToken = "monitor-token-bbbbbbbbbbbbbbbbbbbbbbbbb"
+
+    private fun apiAccessFile(): Path {
+        val path = createTempDirectory("api-access").resolve("access")
+        Files.writeString(path, "${AccessFile.RULE_KEY}=$apiRuleToken\n${AccessFile.MONITOR_KEY}=$apiMonitorToken\n")
+        return path
+    }
+
+    private fun apiWhitelistDir(): Path = createTempDirectory("api-whitelist").resolve("whitelist.d")
+
+    @Test fun legacyLocalWhoamiIsRuleWithNullMachineAndMachineAdmin() = withApi { c ->
+        val r = c.get("/api/whoami")
+        assertEquals(HttpStatusCode.OK, r.status)
+        val raw = Json.parseToJsonElement(r.bodyAsText()).jsonObject
+        assertEquals("rule", raw["role"]!!.jsonPrimitive.content)
+        assertTrue("machine" in raw, "whoami wire must carry machine: ${r.bodyAsText()}")
+        assertEquals(JsonNull, raw["machine"])
+        val caps = raw["capabilities"]!!.jsonObject
+        assertEquals(true, caps["machine:admin"]!!.jsonPrimitive.boolean)
+        assertEquals(true, caps["config:write"]!!.jsonPrimitive.boolean)
+    }
+
+    @Test fun bearerWhoamiHasNullMachineAndRoleCapabilities() = testApplication {
+        val access = AccessControl(apiAccessFile(), apiWhitelistDir())
+        application { corralModule(AppEnv(testDevices, LeaseManager(testDevices, db = null), access = access)) }
+
+        val ruleRes = client.get("/api/whoami") { header(HttpHeaders.Authorization, "Bearer $apiRuleToken") }
+        assertEquals(HttpStatusCode.OK, ruleRes.status)
+        val ruleRaw = Json.parseToJsonElement(ruleRes.bodyAsText()).jsonObject
+        assertEquals("rule", ruleRaw["role"]!!.jsonPrimitive.content)
+        assertTrue("machine" in ruleRaw, "whoami wire must carry machine: ${ruleRes.bodyAsText()}")
+        assertEquals(JsonNull, ruleRaw["machine"])
+        val ruleCaps = ruleRaw["capabilities"]!!.jsonObject
+        assertEquals(true, ruleCaps["machine:admin"]!!.jsonPrimitive.boolean)
+        assertEquals(true, ruleCaps["config:write"]!!.jsonPrimitive.boolean)
+
+        val monRes = client.get("/api/whoami") { header(HttpHeaders.Authorization, "Bearer $apiMonitorToken") }
+        assertEquals(HttpStatusCode.OK, monRes.status)
+        val monRaw = Json.parseToJsonElement(monRes.bodyAsText()).jsonObject
+        assertEquals("monitor", monRaw["role"]!!.jsonPrimitive.content)
+        assertTrue("machine" in monRaw, "whoami wire must carry machine: ${monRes.bodyAsText()}")
+        assertEquals(JsonNull, monRaw["machine"])
+        val monCaps = monRaw["capabilities"]!!.jsonObject
+        assertEquals(false, monCaps["machine:admin"]!!.jsonPrimitive.boolean)
+        assertEquals(true, monCaps["pool:read"]!!.jsonPrimitive.boolean)
+    }
+
+    @Test fun whitelistedMachineWhoamiCarriesItsNameRoleAndCapabilities() = testApplication {
+        val wl = apiWhitelistDir()
+        Whitelist.write(wl, MachineEntry(name = "desk-rule", ip = "100.64.0.10", role = DaemonRole.RULE))
+        Whitelist.write(wl, MachineEntry(name = "desk-monitor", ip = "100.64.0.11", role = DaemonRole.MONITOR))
+        var source: String? = "100.64.0.10"
+        val access = AccessControl(apiAccessFile(), wl, sourceAddressOf = { source })
+        application { corralModule(AppEnv(testDevices, LeaseManager(testDevices, db = null), access = access)) }
+
+        val ruleRes = client.get("/api/whoami")
+        assertEquals(HttpStatusCode.OK, ruleRes.status)
+        val ruleRaw = Json.parseToJsonElement(ruleRes.bodyAsText()).jsonObject
+        assertEquals("rule", ruleRaw["role"]!!.jsonPrimitive.content)
+        assertEquals(JsonPrimitive("desk-rule"), ruleRaw["machine"])
+        assertEquals(true, ruleRaw["capabilities"]!!.jsonObject["machine:admin"]!!.jsonPrimitive.boolean)
+
+        source = "100.64.0.11"
+        val monRes = client.get("/api/whoami")
+        assertEquals(HttpStatusCode.OK, monRes.status)
+        val monRaw = Json.parseToJsonElement(monRes.bodyAsText()).jsonObject
+        assertEquals("monitor", monRaw["role"]!!.jsonPrimitive.content)
+        assertEquals(JsonPrimitive("desk-monitor"), monRaw["machine"])
+        assertEquals(false, monRaw["capabilities"]!!.jsonObject["machine:admin"]!!.jsonPrimitive.boolean)
+
+        // a valid bearer wins over the whitelisted source and stays machine-less
+        source = "100.64.0.10"
+        val bearerRes = client.get("/api/whoami") { header(HttpHeaders.Authorization, "Bearer $apiRuleToken") }
+        assertEquals(HttpStatusCode.OK, bearerRes.status)
+        val bearerRaw = Json.parseToJsonElement(bearerRes.bodyAsText()).jsonObject
+        assertEquals("rule", bearerRaw["role"]!!.jsonPrimitive.content)
+        assertEquals(JsonNull, bearerRaw["machine"])
+    }
+
+    @Test fun whoamiResponseDecodesLegacyPayloadsWithoutMachine() {
+        val legacy = Json.decodeFromString<WhoamiResponse>(
+            """{"role":"monitor","capabilities":{"pool:read":true}}""")
+        assertEquals("monitor", legacy.role)
+        assertEquals(mapOf("pool:read" to true), legacy.capabilities)
+        assertNull(legacy.machine)
+        assertNull(WhoamiResponse("rule", emptyMap()).machine)
     }
 
     private suspend fun WebSocketSession.nextText() =

@@ -22,6 +22,9 @@ SHIM=1
 SHIM_ACTIVE=0
 SHIM_STASH=""
 INSTALL_UI=auto
+# Companion suggestions after a successful core install: auto (default), on (--suggest-tools),
+# off (--no-suggest). Corral is fully installed before this block runs.
+SUGGEST=auto
 
 # Row 110 non-interactive preset state. With no preset flags and no answers file PRESET stays 0
 # and every legacy code path below is byte-for-byte the shipped behaviour.
@@ -244,6 +247,8 @@ Usage: install.sh [options]
   --no-sdk-shim   do NOT shim the SDK's platform-tools/adb (needed to gate gradle/AGP installs)
   --uninstall     stop + remove the daemon service, shims, and ~/.corral; with --client, remove
                   only the device host's own artifacts and leave the daemon host's files alone
+  --suggest-tools  offer optional companion tools after a successful install (default: prompt on a TTY, hints otherwise)
+  --no-suggest    no companion suggestions or hints
 
   Non-interactive presets: flag > answers file > prompt (skipped with no TTY) > default. Every
   supplied answer is validated before the first write; a missing/invalid required answer exits 2
@@ -314,6 +319,8 @@ while [[ $# -gt 0 ]]; do
     --ui) INSTALL_UI=1; UI_FLAG=1; shift;;
     --no-ui) INSTALL_UI=0; UI_FLAG=1; shift;;
     --uninstall) UNINSTALL=1; shift;;
+    --suggest-tools) SUGGEST=on; shift;;
+    --no-suggest) SUGGEST=off; shift;;
     -h|--help) usage; exit 0;;
     *) echo "unknown option: $1" >&2; usage; exit 2;;
   esac
@@ -329,6 +336,87 @@ IS_WINDOWS=0
 case "$UNAME_S" in
   MINGW*|MSYS*|CYGWIN*) IS_WINDOWS=1;;
 esac
+
+# --- optional companion tools (post-install, Corral is fully installed without them) -----------
+# Printed on every decline/hint. The anchor is pinned by the docs rows (CUTOVER.md#companion-tools).
+COMPANION_DOC=CUTOVER.md#companion-tools
+
+# companion_candidates prints one line per candidate for this OS, six pipe-separated fields:
+#   <id>|<display name>|<one-line benefit>|<recommended>|<optional>|<manual install command>
+# Field 4 is the word "recommended" for a recommended tool (empty otherwise); field 5 is the word
+# "optional" for an optional tool (empty otherwise). The manual command is last so a pipe inside it
+# (Tailscale's official Linux script) stays in that field. Hint-only ids (openssh-server,
+# emulator-accel) come last and never get a package-manager command. Linux udev rules are listed
+# only on POSIX. The Linux Tailscale manual command is the official script deterministically:
+# the hints path must not probe apt (no package-manager calls when hints-only); the interactive
+# path (later task) may prefer a distro package when apt-cache reports one.
+companion_candidates() {
+  if [[ $IS_WINDOWS -eq 1 ]]; then
+    cat <<'EOF'
+scrcpy|scrcpy|console live view|recommended||winget install -e --id Genymobile.scrcpy
+tailscale|Tailscale|remote access to the lab|recommended||winget install -e --id Tailscale.Tailscale
+jq|jq|JSON for scripts||optional|winget install -e --id jqlang.jq
+openssh-server|OpenSSH server|remote shell into the lab box||optional|Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0
+emulator-accel|emulator acceleration|faster emulators (Windows Hypervisor Platform)||optional|Turn Windows features on: Windows Hypervisor Platform
+EOF
+  else
+    cat <<'EOF'
+scrcpy|scrcpy|console live view|recommended||sudo apt-get install -y scrcpy
+tailscale|Tailscale|remote access to the lab|recommended||curl -fsSL https://tailscale.com/install.sh | sh
+udev-rules|Android udev rules|Android USB access without root|recommended||sudo apt-get install -y android-sdk-platform-tools-common
+jq|jq|JSON for scripts||optional|sudo apt-get install -y jq
+openssh-server|OpenSSH server|remote shell into the lab box||optional|sudo apt-get install -y openssh-server
+emulator-accel|emulator acceleration|faster emulators (KVM)||optional|install KVM (kvm package, /dev/kvm) and join the kvm group
+EOF
+  fi
+}
+
+# companion_present <id>: 0 when the tool is already installed, 1 when it is missing. Hint-only ids
+# always return 1 so they are always listed as hints; an unknown id also returns 1.
+companion_present() {
+  case "$1" in
+    scrcpy|tailscale|jq) command -v "$1" >/dev/null 2>&1;;
+    udev-rules)
+      local f
+      for f in /etc/udev/rules.d/51-android.rules /usr/lib/udev/rules.d/51-android.rules \
+               /lib/udev/rules.d/51-android.rules /run/udev/rules.d/51-android.rules; do
+        [[ -e "$f" ]] && return 0
+      done
+      return 1;;
+    openssh-server|emulator-accel) return 1;;
+    *) return 1;;
+  esac
+}
+
+# Hints-only body: the non-interactive / unattended output (no prompt, no package-manager call).
+companions_hints() {
+  local id name benefit rec opt manual tier
+  echo
+  echo "==> Optional companion tools - Corral works without them"
+  while IFS='|' read -r id name benefit rec opt manual; do
+    [[ -n "$id" ]] || continue
+    companion_present "$id" && continue
+    if [[ -n "$rec" ]]; then tier=recommended; else tier=optional; fi
+    echo "  $name - $benefit [$tier]"
+  done < <(companion_candidates)
+  echo
+  echo "Install manually later:"
+  while IFS='|' read -r id name benefit rec opt manual; do
+    [[ -n "$id" ]] || continue
+    companion_present "$id" && continue
+    echo "  $manual"
+  done < <(companion_candidates)
+  echo "Docs: $COMPANION_DOC"
+}
+
+# suggest_companions: the optional post-install block. Skipped on --uninstall, in a sandbox
+# (--home DIR different from $HOME), with --no-suggest, and after an INCOMPLETE core install.
+suggest_companions() {
+  [[ $UNINSTALL -eq 1 || $SANDBOX -eq 1 || $SUGGEST == off ]] && return 0
+  [[ ${JAR_FAILED:-0} -eq 1 || ${UI_JAR_FAILED:-0} -eq 1 || ${UI_LAUNCHER_FAILED:-0} -eq 1 || ${CLIENT_JAR_FAILED:-0} -eq 1 ]] && return 0
+  companions_hints
+  return 0
+}
 
 PRESET=0
 if [[ -n "$ANSWERS_FILE" || $RULE_TOKEN_FLAG -eq 1 || $MONITOR_TOKEN_FLAG -eq 1 ]]; then PRESET=1; fi
@@ -2836,6 +2924,8 @@ if [[ $CLIENT_MODE -eq 1 ]]; then
     }
   fi
 
+  suggest_companions
+
   echo
   echo "==> Installed the corral device host to $TARGET_HOME:"
   if [[ $IS_WINDOWS -eq 1 ]]; then
@@ -2909,6 +2999,8 @@ if [[ $PROFILE == monitor ]]; then
       > "$TARGET_HOME/.config/corral/url" \
       || { echo "ERROR: cannot write $TARGET_HOME/.config/corral/url." >&2; exit 1; }
   fi
+  suggest_companions
+
   echo
   echo "==> Installed the corral monitor to $TARGET_HOME:"
   if [[ $IS_WINDOWS -eq 1 ]]; then
@@ -3125,6 +3217,7 @@ ADB_LINE="export CORRAL_REAL_ADB=\"$ADB\""
 write_shell_exports
 service_activate
 
+suggest_companions
 
 if [[ $IS_WINDOWS -eq 1 ]]; then
   echo

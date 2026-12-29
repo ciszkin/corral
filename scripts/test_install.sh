@@ -113,6 +113,9 @@ unset CORRAL_REAL_ADB
 export PATH="$STUB:$PATH"
 
 install_run() {
+  bash "$SRC/install.sh" --java "$FAKE_JAVA" --adb "$FAKE_ADB" --jar "$JAR" --home "$TMPHOME" --no-suggest
+}
+install_run_suggest() {
   bash "$SRC/install.sh" --java "$FAKE_JAVA" --adb "$FAKE_ADB" --jar "$JAR" --home "$TMPHOME"
 }
 uninstall_run() { bash "$SRC/install.sh" --home "$TMPHOME" --uninstall; }
@@ -1610,16 +1613,17 @@ else
   cp "$SRC/install.sh" "$TMP/posix-new-bundle/install.sh"
 
   CMP_HOME="$TMP/cmp-home"
-  posix_snapshot() { # posix_snapshot <bundle-dir> <label>
+  posix_snapshot() { # posix_snapshot <bundle-dir> <label> [extra installer args...]
+    local bundle="$1" label="$2"; shift 2
     rm -rf "$CMP_HOME"
     mkdir -p "$CMP_HOME/Android/Sdk/platform-tools" "$CMP_HOME/bin"
     printf '%s\n' '#!/bin/sh' 'echo "cmp-adb $@"' > "$CMP_HOME/Android/Sdk/platform-tools/adb"
     chmod +x "$CMP_HOME/Android/Sdk/platform-tools/adb"
     : > "$CMP_HOME/.bashrc"
-    env HOME="$CMP_HOME" PATH="$STUB:$PATH" bash "$1/install.sh" --java "$FAKE_JAVA" \
-      --adb "$CMP_HOME/Android/Sdk/platform-tools/adb" --jar "$JAR" --no-ui --home "$CMP_HOME" \
-      > "$TMP/$2.log" 2>&1
-    echo "$?" > "$TMP/$2.rc"
+    env HOME="$CMP_HOME" PATH="$STUB:$PATH" bash "$bundle/install.sh" --java "$FAKE_JAVA" \
+      --adb "$CMP_HOME/Android/Sdk/platform-tools/adb" --jar "$JAR" --no-ui --home "$CMP_HOME" "$@" \
+      > "$TMP/$label.log" 2>&1
+    echo "$?" > "$TMP/$label.rc"
     # ~/.agents and ~/.claude are this change's deliberate POSIX delta — a fresh host now gets the
     # skill and the Claude Code link — and are pinned by the row-90 rows above, so they are the one
     # thing this guard does not compare. Everything else must still match byte for byte.
@@ -1629,10 +1633,10 @@ else
     # upgrade case are pinned by the F3 rows above instead.
     ( cd "$CMP_HOME" && find . -type f | sort \
         | grep -vE '^\./(\.agents|\.claude)/|^\./\.config/systemd/user/corral\.service$|^\./\.config/corral/access$' \
-        | xargs sha256sum ) > "$TMP/$2.files"
+        | xargs sha256sum ) > "$TMP/$label.files"
   }
   posix_snapshot "$TMP/posix-pre-bundle" posix-pre
-  posix_snapshot "$TMP/posix-new-bundle" posix-new
+  posix_snapshot "$TMP/posix-new-bundle" posix-new --no-suggest
   check "POSIX: exit code matches the pre-change installer" cmp -s "$TMP/posix-pre.rc" "$TMP/posix-new.rc"
   # The closing hint is deliberately rewritten (review 44 §5: the old one pointed at a checklist the
   # guide no longer has). Everything else stays byte-pinned, including the whole install summary
@@ -4440,22 +4444,23 @@ else
   git -C "$ROOT" show "$R110_BASE:scripts/install.sh" > "$R110/posix-pre-bundle/install.sh"
   cp "$SRC/install.sh" "$R110/posix-new-bundle/install.sh"
   R110_CMP_HOME="$R110/home-no-preset"
-  row110_no_preset_snapshot() { # <bundle> <label>
+  row110_no_preset_snapshot() { # <bundle> <label> [extra installer args...]
+    local bundle="$1" label="$2"; shift 2
     rm -rf "$R110_CMP_HOME"
     mkdir -p "$R110_CMP_HOME/Android/Sdk/platform-tools" "$R110_CMP_HOME/bin"
     printf '%s\n' '#!/bin/sh' 'echo "cmp-adb $@"' > "$R110_CMP_HOME/Android/Sdk/platform-tools/adb"
     chmod +x "$R110_CMP_HOME/Android/Sdk/platform-tools/adb"
     : > "$R110_CMP_HOME/.bashrc"
-    env HOME="$R110_CMP_HOME" PATH="$STUB:$PATH" bash "$1/install.sh" --java "$FAKE_JAVA" \
+    env HOME="$R110_CMP_HOME" PATH="$STUB:$PATH" bash "$bundle/install.sh" --java "$FAKE_JAVA" \
       --adb "$R110_CMP_HOME/Android/Sdk/platform-tools/adb" --jar "$JAR" --no-ui --home "$R110_CMP_HOME" \
-      </dev/null > "$R110/no-preset-$2.log" 2>&1
-    echo "$?" > "$R110/no-preset-$2.rc"
+      "$@" </dev/null > "$R110/no-preset-$label.log" 2>&1
+    echo "$?" > "$R110/no-preset-$label.rc"
     ( cd "$R110_CMP_HOME" && find . -type f | sort \
-        | grep -v '^\./\.config/corral/access$' | xargs sha256sum ) > "$R110/no-preset-$2.files"
+        | grep -v '^\./\.config/corral/access$' | xargs sha256sum ) > "$R110/no-preset-$label.files"
   }
   row110_no_preset_snapshot "$R110/posix-pre-bundle" pre
-  row110_no_preset_snapshot "$R110/posix-new-bundle" new
-  row110_no_preset_snapshot "$R110/posix-new-bundle" new2
+  row110_no_preset_snapshot "$R110/posix-new-bundle" new --no-suggest
+  row110_no_preset_snapshot "$R110/posix-new-bundle" new2 --no-suggest
   check "110 T7: no-preset install matches the pre-change installer byte-for-byte (exit code, log, file hashes)" bash -c \
     "cmp -s '$R110/no-preset-pre.rc' '$R110/no-preset-new.rc' && cmp -s '$R110/no-preset-pre.log' '$R110/no-preset-new.log' && cmp -s '$R110/no-preset-pre.files' '$R110/no-preset-new.files' && cmp -s '$R110/no-preset-new.files' '$R110/no-preset-new2.files'"
   check "110 T7: no-preset manifest has content (a broken snapshot cannot pass vacuously)" test -s "$R110/no-preset-new.files"
@@ -5329,6 +5334,31 @@ check "114 POSIX full uninstall: never touches a planted corral-ui.bat (no Windo
   "[ '$rc_r114_pu' -eq 0 ] && [ -f '$R114_POS/bin/corral-ui.bat' ] && [ \"\$(sha256sum '$R114_POS/bin/corral-ui.bat' | cut -d' ' -f1)\" = '$R114_POS_SHA' ]"
 check "114 POSIX monitor: still prints the ~/bin/corral-ui handoff and creates no Windows launcher" bash -c \
   "grep -qF '$R110_MONH/bin/corral-ui --monitor-token-stdin' '$R110/monitor.log' && [ ! -e '$R110_MONH/bin/corral-ui.bat' ]"
+
+# ===== companions: optional post-install suggestions (Task 1: flags + unattended hints) =====
+# Q4: the unattended default now prints hints only (no prompt, no package-manager call, core exit
+# code unchanged); --no-suggest keeps the old output shape for every pre-existing row (install_run
+# appends it). --suggest-tools in a non-TTY is hints only too, and a sandbox never prints the block.
+install_run_suggest >"$TMP/c1.log" 2>&1; rc_c1=$?
+dump_on_fail "$rc_c1" "$TMP/c1.log"
+check "companions: non-TTY default prints hints and the doc link" bash -c \
+  "[ '$rc_c1' -eq 0 ] && grep -q 'Optional companion tools' '$TMP/c1.log' && grep -q 'CUTOVER.md#companion-tools' '$TMP/c1.log'"
+check "companions: --no-suggest prints no companion block" bash -c \
+  "! grep -q 'Optional companion tools' '$TMP/install1.log'"
+bash "$SRC/install.sh" --java "$FAKE_JAVA" --adb "$FAKE_ADB" --jar "$JAR" --home "$TMPHOME" --suggest-tools >"$TMP/c2.log" 2>&1; rc_c2=$?
+dump_on_fail "$rc_c2" "$TMP/c2.log"
+check "companions: --suggest-tools non-TTY is hints only and runs no package manager" bash -c \
+  "[ '$rc_c2' -eq 0 ] && grep -q 'Optional companion tools' '$TMP/c2.log' && [ ! -e '$TMP/pkg.log' ]"
+mkdir -p "$TMP/other-home"; : > "$TMP/other-home/.bashrc"
+env HOME="$TMP/other-home" PATH="$STUB:$PATH" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
+  --adb "$FAKE_ADB" --jar "$JAR" --home "$TMPHOME" --suggest-tools >"$TMP/c-sandbox.log" 2>&1; rc_csb=$?
+dump_on_fail "$rc_csb" "$TMP/c-sandbox.log"
+check "companions: sandbox suppresses the block even with --suggest-tools" bash -c \
+  "[ '$rc_csb' -eq 0 ] && ! grep -q 'Optional companion tools' '$TMP/c-sandbox.log'"
+uninstall_run >"$TMP/c3.log" 2>&1; rc_c3=$?
+dump_on_fail "$rc_c3" "$TMP/c3.log"
+check "companions: uninstall prints no companion block" bash -c \
+  "[ '$rc_c3' -eq 0 ] && ! grep -q 'Optional companion tools' '$TMP/c3.log'"
 
 # ===== review 43 §3: the README's cutover links must resolve where the README is =====
 # README.md is shipped verbatim in the bundle, so its [CUTOVER.md](CUTOVER.md#updates) link has to

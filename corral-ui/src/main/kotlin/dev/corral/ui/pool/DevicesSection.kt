@@ -114,8 +114,11 @@ fun DevicesSection(
                             canForceFree = state.capabilities.canForceFree,
                             canLive = !state.demo,
                             scrcpyReason = scrcpyFailure?.takeIf { it.first == view.d.serial }?.second,
+                            buildInfo = state.buildInfo[view.d.serial],
+                            buildError = state.buildError[view.d.serial],
                             onLive = { onScrcpy(view.d.serial) },
                             onForceFree = { onIntent(PoolIntent.AskForceFree(view.d.serial)) },
+                            onCheckBuild = { onIntent(PoolIntent.CheckBuild(view.d.serial)) },
                             onDismissScrcpy = onDismissScrcpy,
                         )
                     }

@@ -72,11 +72,13 @@ class McpTest {
         sessions: ConcurrentHashMap<String, ServerSession>,
         devices: List<Device> = listOf(Device("dev1", "device")),
         policy: ScreenshotPolicy? = ScreenshotPolicy("open"),
+        provenance: BuildProvenance? = null,
     ): Pair<Server, LeaseManager> {
         val devs = { devices }
         val leases = LeaseManager(devs, null)
         val s = corralMcpServer(
-            AppEnv(devs, leases, screenshotter = fakeScreenshotter(devices), policy = policy), sessions)
+            AppEnv(devs, leases, screenshotter = fakeScreenshotter(devices), policy = policy,
+                provenance = provenance), sessions)
         return s to leases
     }
 
@@ -160,6 +162,93 @@ class McpTest {
         assertEquals("fake-screen", Base64.getDecoder().decode(img.data).decodeToString())
         val text = r.content.filterIsInstance<TextContent>().single().text
         assertTrue(text.contains("dev1") && text.contains("png"))
+        client.close(); s.close()
+    }
+
+    @Test
+    fun screenshotCarriesStaleProvenanceDocument() = runBlocking {
+        val sessions = ConcurrentHashMap<String, ServerSession>()
+        val calls = mutableListOf<List<String>>()
+        val provenance = BuildProvenance("/fake/adb", { now }) { argv ->
+            calls += argv
+            0 to "versionCode=11\nversionName=2.0\n"
+        }
+        provenance.record("dev1", InstallRecord("com.example.app", "1.0", "10", 1L, "tester"))
+        val (s, _) = screenshotServer(sessions, provenance = provenance)
+        val client = harness(sessions, s, "shot-harness")
+
+        val r = client.tool("screenshot", obj("serial" to "dev1"))
+
+        assertFalse(r.isError == true)
+        assertEquals(3, r.content.size)
+        val existing = r.content.filterIsInstance<TextContent>().first().text
+        assertTrue(existing.contains("dev1") && existing.contains("png"), existing)
+        assertTrue(r.content[1] is ImageContent)
+        val doc = r.content.filterIsInstance<TextContent>().last().text
+        assertTrue(doc.contains("\"stale\":true"), doc)
+        assertTrue(doc.contains("\"trackedPackages\":1"), doc)
+        assertTrue(doc.contains("\"status\":\"stale\""), doc)
+        assertTrue(doc.contains("\"versionCode\":\"10\""), doc)
+        assertTrue(doc.contains("\"versionName\":\"1.0\""), doc)
+        assertTrue(doc.contains("\"installedVersionCode\":\"11\""), doc)
+        assertTrue(doc.contains("\"installedVersionName\":\"2.0\""), doc)
+        assertEquals(listOf("/fake/adb", "-s", "dev1", "shell", "dumpsys", "package",
+            "com.example.app"), calls.single())
+        client.close(); s.close()
+    }
+
+    @Test
+    fun screenshotCarriesFreshProvenanceWhenIdsMatch() = runBlocking {
+        val sessions = ConcurrentHashMap<String, ServerSession>()
+        val provenance = BuildProvenance("/fake/adb", { now }) {
+            0 to "versionCode=10\nversionName=1.0\n"
+        }
+        provenance.record("dev1", InstallRecord("com.example.app", "1.0", "10", 1L, "tester"))
+        val (s, _) = screenshotServer(sessions, provenance = provenance)
+        val client = harness(sessions, s, "shot-harness")
+
+        val r = client.tool("screenshot", obj("serial" to "dev1"))
+
+        assertFalse(r.isError == true)
+        val doc = r.content.filterIsInstance<TextContent>().last().text
+        assertTrue(doc.contains("\"stale\":false"), doc)
+        assertTrue(doc.contains("\"status\":\"match\""), doc)
+        client.close(); s.close()
+    }
+
+    @Test
+    fun screenshotProvenanceWithNoRecordsReportsZeroTracked() = runBlocking {
+        val sessions = ConcurrentHashMap<String, ServerSession>()
+        val calls = mutableListOf<List<String>>()
+        val provenance = BuildProvenance("/fake/adb", { now }) { argv ->
+            calls += argv
+            0 to ""
+        }
+        val (s, _) = screenshotServer(sessions, provenance = provenance)
+        val client = harness(sessions, s, "shot-harness")
+
+        val r = client.tool("screenshot", obj("serial" to "dev1"))
+
+        assertFalse(r.isError == true)
+        assertEquals(3, r.content.size)
+        val doc = r.content.filterIsInstance<TextContent>().last().text
+        assertTrue(doc.contains("\"trackedPackages\":0"), doc)
+        assertTrue(calls.isEmpty())
+        client.close(); s.close()
+    }
+
+    @Test
+    fun screenshotWithoutProvenanceAddsNoBlock() = runBlocking {
+        val sessions = ConcurrentHashMap<String, ServerSession>()
+        val (s, _) = screenshotServer(sessions, provenance = null)
+        val client = harness(sessions, s, "shot-harness")
+
+        val r = client.tool("screenshot", obj("serial" to "dev1"))
+
+        assertFalse(r.isError == true)
+        assertEquals(2, r.content.size)
+        assertEquals(1, r.content.filterIsInstance<TextContent>().size)
+        assertEquals(1, r.content.filterIsInstance<ImageContent>().size)
         client.close(); s.close()
     }
 

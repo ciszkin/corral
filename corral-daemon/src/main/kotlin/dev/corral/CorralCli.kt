@@ -48,6 +48,8 @@ import kotlin.system.exitProcess
  *   a seconds-long bound would cut a legitimate boot short.
  * - [UPDATE_CHECK_TIMEOUT_SECONDS] for the daemon's cached update check, [SCREENSHOT_TIMEOUT_SECONDS]
  *   for a device screenshot, and [EVENTS_CONNECT_TIMEOUT_SECONDS] for the events socket handshake.
+ * - [BUILD_PROVENANCE_TIMEOUT_SECONDS] for the provenance sidecar: the daemon runs one 3 s-bounded
+ *   `dumpsys` per tracked package (max 4 packages per serial), plus margin.
  */
 internal const val EXIT_PATH_TIMEOUT_SECONDS = 2L
 internal const val DAEMON_CALL_TIMEOUT_SECONDS = 5L
@@ -55,6 +57,7 @@ internal const val EMULATOR_CALL_TIMEOUT_SECONDS = 600L
 internal const val UPDATE_CHECK_TIMEOUT_SECONDS = 15L
 internal const val SCREENSHOT_TIMEOUT_SECONDS = 30L
 internal const val EVENTS_CONNECT_TIMEOUT_SECONDS = 10L
+internal const val BUILD_PROVENANCE_TIMEOUT_SECONDS = 17L
 
 /**
  * Bounded grace for a daemon that has just been started: the JVM needs ~1.7 s to bind its port and
@@ -1162,8 +1165,41 @@ object CorralCli {    // A record file means this is a device host (client mode)
         } catch (e: IOException) {
             System.err.println("corral: cannot write $out (${e.message})"); exitProcess(1)
         }
+        writeProvenanceSidecar(serial, out)
         println("$out (${resp.body().size} bytes)")
         exitProcess(0)
+    }
+
+    /**
+     * Record the device's build provenance beside the PNG (DN-1). The screenshot is already
+     * written, so a provenance failure is recorded in the sidecar and warned on stderr, never
+     * allowed to change the exit code: provenance is observational data.
+     */
+    private fun writeProvenanceSidecar(serial: String, out: String) {
+        val sidecar = Path.of("$out.provenance.json")
+        val (body, error) = try {
+            val r = sendGet(
+                "/api/devices/${URLEncoder.encode(serial, StandardCharsets.UTF_8)}/build-provenance",
+                BUILD_PROVENANCE_TIMEOUT_SECONDS,
+            )
+            if (r.statusCode() == 200) r.body() to null
+            else null to "HTTP ${r.statusCode()}: ${r.body()}"
+        } catch (e: Exception) {
+            null to (e.message ?: e.javaClass.simpleName)
+        }
+        val text = body ?: corralJson.encodeToString(JsonObject(mapOf(
+            "serial" to JsonPrimitive(serial),
+            "checkedAt" to JsonPrimitive(System.currentTimeMillis()),
+            "error" to JsonPrimitive(error!!.replace('\n', ' ').replace('\r', ' ')),
+        )))
+        try {
+            Files.writeString(sidecar, text)
+        } catch (e: Exception) {
+            System.err.println("corral: cannot write provenance sidecar $sidecar (${e.message})")
+        }
+        if (error != null) {
+            System.err.println("corral: provenance sidecar failed: ${error.replace('\n', ' ').replace('\r', ' ')}")
+        }
     }
 
     /**

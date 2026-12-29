@@ -2298,10 +2298,187 @@ class ApiTest {
     private val apiRuleToken = "rule-token-aaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     private val apiMonitorToken = "monitor-token-bbbbbbbbbbbbbbbbbbbbbbbbb"
 
-    private fun apiAccessFile(): Path {
+    private fun apiAccessFile(grants: String? = null): Path {
         val path = createTempDirectory("api-access").resolve("access")
-        Files.writeString(path, "${AccessFile.RULE_KEY}=$apiRuleToken\n${AccessFile.MONITOR_KEY}=$apiMonitorToken\n")
+        val lines = buildList {
+            add("${AccessFile.RULE_KEY}=$apiRuleToken")
+            add("${AccessFile.MONITOR_KEY}=$apiMonitorToken")
+            grants?.let { add("${AccessFile.SCREENSHOTS_KEY}=$it") }
+        }
+        Files.writeString(path, lines.joinToString("\n", postfix = "\n"))
         return path
+    }
+
+    private fun fakeProvenance(vararg pairs: Pair<String, String>): BuildProvenance {
+        val byPkg = pairs.toMap()
+        return BuildProvenance("adb", now = { 1000L }) { argv ->
+            val out = byPkg[argv.last()]
+            if (out == null) 1 to "error: package not found" else 0 to out
+        }
+    }
+
+    private suspend fun HttpClient.postInstall(serial: String, body: String, token: String? = null) =
+        post("/api/devices/$serial/installs") {
+            token?.let { header(HttpHeaders.Authorization, "Bearer $it") }
+            contentType(ContentType.Application.Json)
+            setBody(body)
+        }
+
+    private suspend fun HttpClient.getProvenance(serial: String, token: String? = null) =
+        get("/api/devices/$serial/build-provenance") {
+            token?.let { header(HttpHeaders.Authorization, "Bearer $it") }
+        }
+
+    // ---- install records and build provenance ---------------------------------------------
+
+    @Test fun installRecordThenProvenanceComputesStatusFromShell() = testApplication {
+        val provenance = fakeProvenance(
+            "com.example.match" to "versionCode=42 versionName=1.2.3\n",
+            "com.example.stale" to "versionCode=41 versionName=1.0.0\n",
+        )
+        application {
+            corralModule(AppEnv(testDevices, LeaseManager(testDevices, db = null), provenance = provenance))
+        }
+        val recMatch = """{"packageName":"com.example.match","versionName":"1.2.3","versionCode":"42","installedAt":5,"owner":"agent-a"}"""
+        val recStale = """{"packageName":"com.example.stale","versionName":"1.3.0","versionCode":"43","installedAt":6,"owner":"agent-b"}"""
+        val post1 = client.postInstall("dev1", recMatch)
+        assertEquals(HttpStatusCode.OK, post1.status, post1.bodyAsText())
+        assertEquals("""{"recorded":true}""", post1.bodyAsText())
+        assertEquals(HttpStatusCode.OK, client.postInstall("dev1", recStale).status)
+
+        val r = client.getProvenance("dev1")
+        assertEquals(HttpStatusCode.OK, r.status, r.bodyAsText())
+        val body = Json.decodeFromString<BuildProvenanceResponse>(r.bodyAsText())
+        assertEquals("dev1", body.serial)
+        assertEquals(1000L, body.checkedAt)
+        assertTrue(body.stale)
+        assertEquals(2, body.trackedPackages)
+        val match = body.packages.single { it.packageName == "com.example.match" }
+        assertEquals("match", match.status)
+        assertEquals("42", match.installedVersionCode)
+        assertEquals("1.2.3", match.installedVersionName)
+        assertEquals("agent-a", match.expected?.owner)
+        assertEquals(5L, match.expected?.installedAt)
+        val stale = body.packages.single { it.packageName == "com.example.stale" }
+        assertEquals("stale", stale.status)
+        assertEquals("41", stale.installedVersionCode)
+        assertEquals("1.0.0", stale.installedVersionName)
+        assertEquals("agent-b", stale.expected?.owner)
+
+        val unknown = Json.decodeFromString<BuildProvenanceResponse>(client.getProvenance("dev9").bodyAsText())
+        assertEquals(0, unknown.trackedPackages)
+        assertFalse(unknown.stale)
+    }
+
+    @Test fun provenanceAndInstallsRequireScreenshotGrantForMonitor() = testApplication {
+        val access = AccessControl(apiAccessFile(), apiWhitelistDir())
+        application {
+            corralModule(AppEnv(testDevices, LeaseManager(testDevices, db = null),
+                access = access, provenance = fakeProvenance()))
+        }
+        val body = """{"packageName":"com.example.app","versionCode":"1","installedAt":1,"owner":"agent-a"}"""
+        val prov = client.getProvenance("dev1", apiMonitorToken)
+        assertEquals(HttpStatusCode.Forbidden, prov.status, prov.bodyAsText())
+        assertContains(prov.bodyAsText(), "screenshot:read")
+        val post = client.postInstall("dev1", body, apiMonitorToken)
+        assertEquals(HttpStatusCode.Forbidden, post.status, post.bodyAsText())
+        assertContains(post.bodyAsText(), "lease:write")
+        // the refused install recorded nothing
+        val after = Json.decodeFromString<BuildProvenanceResponse>(client.getProvenance("dev1", apiRuleToken).bodyAsText())
+        assertEquals(0, after.trackedPackages)
+    }
+
+    @Test fun grantedMonitorReadsProvenanceButCannotPostInstalls() = testApplication {
+        val access = AccessControl(apiAccessFile(grants = "dev1"), apiWhitelistDir())
+        application {
+            corralModule(AppEnv(testDevices, LeaseManager(testDevices, db = null),
+                access = access, provenance = fakeProvenance()))
+        }
+        val ok = client.getProvenance("dev1", apiMonitorToken)
+        assertEquals(HttpStatusCode.OK, ok.status, ok.bodyAsText())
+        assertEquals(0, Json.decodeFromString<BuildProvenanceResponse>(ok.bodyAsText()).trackedPackages)
+        assertEquals(HttpStatusCode.Forbidden, client.getProvenance("dev2", apiMonitorToken).status)
+
+        val body = """{"packageName":"com.example.app","versionCode":"1","installedAt":1,"owner":"agent-a"}"""
+        val post = client.postInstall("dev1", body, apiMonitorToken)
+        assertEquals(HttpStatusCode.Forbidden, post.status, post.bodyAsText())
+        assertContains(post.bodyAsText(), "lease:write")
+    }
+
+    @Test fun provenanceAndInstallsAre401WithoutBearerInTokenMode() = testApplication {
+        val access = AccessControl(apiAccessFile(), apiWhitelistDir())
+        application {
+            corralModule(AppEnv(testDevices, LeaseManager(testDevices, db = null),
+                access = access, provenance = fakeProvenance()))
+        }
+        val get = client.getProvenance("dev1")
+        assertEquals(HttpStatusCode.Unauthorized, get.status)
+        assertEquals(MISSING_TOKEN_BODY, get.bodyAsText())
+        val post = client.postInstall("dev1",
+            """{"packageName":"com.example.app","versionCode":"1","installedAt":1,"owner":"agent-a"}""")
+        assertEquals(HttpStatusCode.Unauthorized, post.status)
+        assertEquals(MISSING_TOKEN_BODY, post.bodyAsText())
+    }
+
+    @Test fun installValidationRejectsBlankControlCharsAndMalformedWithoutRecording() = testApplication {
+        val provenance = fakeProvenance()
+        application {
+            corralModule(AppEnv(testDevices, LeaseManager(testDevices, db = null), provenance = provenance))
+        }
+        for (body in listOf(
+            """{"packageName":"   ","versionCode":"1","installedAt":1,"owner":"agent-a"}""",
+            """{"packageName":"","versionCode":"1","installedAt":1,"owner":"agent-a"}""",
+            """{"packageName":"com.example.app","owner":"bad\u0000owner","installedAt":1}""",
+            """{"packageName":"com.example.app","apk":"bad\npath","installedAt":1,"owner":"agent-a"}""",
+            """{"packageName":"com.example.app","versionName":"1.0","installedAt":1,"owner":"o\u007f"}""",
+            """{"not json"""",
+        )) {
+            val r = client.postInstall("dev1", body)
+            assertEquals(HttpStatusCode.BadRequest, r.status, "expected 400 for $body -> ${r.bodyAsText()}")
+        }
+        assertEquals(emptyList(), provenance.expected("dev1"))
+        val prov = Json.decodeFromString<BuildProvenanceResponse>(client.getProvenance("dev1").bodyAsText())
+        assertEquals(0, prov.trackedPackages)
+    }
+
+    @Test fun demoAnswersEmptyProvenanceAnd409OnInstalls() = testApplication {
+        application {
+            corralModule(AppEnv(testDevices, LeaseManager(testDevices, db = null),
+                demo = true, provenance = null))
+        }
+        val r = client.getProvenance("dev1")
+        assertEquals(HttpStatusCode.OK, r.status, r.bodyAsText())
+        val body = Json.decodeFromString<BuildProvenanceResponse>(r.bodyAsText())
+        assertEquals(0, body.trackedPackages)
+        assertEquals(emptyList(), body.packages)
+        assertFalse(body.stale)
+        val post = client.postInstall("dev1",
+            """{"packageName":"com.example.app","versionCode":"1","installedAt":1,"owner":"agent-a"}""")
+        assertEquals(HttpStatusCode.Conflict, post.status, post.bodyAsText())
+        assertEquals("corral: install records are not available in demo", post.bodyAsText())
+    }
+
+    @Test fun unknownMethodsOnProvenanceRoutesStayDeniedByDefault() = testApplication {
+        val access = AccessControl(apiAccessFile(), apiWhitelistDir())
+        application {
+            corralModule(AppEnv(testDevices, LeaseManager(testDevices, db = null),
+                access = access, provenance = fakeProvenance()))
+        }
+        val body = """{"packageName":"com.example.app","versionCode":"1","installedAt":1,"owner":"agent-a"}"""
+        val cases = listOf(
+            client.ruleGet("/api/devices/dev1/installs"),
+            client.ruleDelete("/api/devices/dev1/installs"),
+            client.put("/api/devices/dev1/build-provenance") {
+                header(HttpHeaders.Authorization, "Bearer $apiRuleToken")
+                contentType(ContentType.Application.Json)
+                setBody(body)
+            },
+            client.rulePost("/api/devices/dev1/build-provenance", body),
+        )
+        for (r in cases) {
+            assertEquals(HttpStatusCode.Forbidden, r.status, r.bodyAsText())
+            assertContains(r.bodyAsText(), "unknown route")
+        }
     }
 
     private fun apiWhitelistDir(): Path = createTempDirectory("api-whitelist").resolve("whitelist.d")

@@ -5507,5 +5507,11 @@ check "docs: SECURITY documents whitelist.d exact-IP matching, loopback exclusio
 check "docs: CUTOVER documents corral machines add/enable/disable/remove and when bearer tokens are still required" bash -c \
   "grep -qF 'corral machines add' '$DOCDIR/CUTOVER.md' && grep -qF 'corral machines list' '$DOCDIR/CUTOVER.md' && grep -qF 'corral machines show' '$DOCDIR/CUTOVER.md' && grep -qF 'corral machines enable' '$DOCDIR/CUTOVER.md' && grep -qF 'corral machines disable' '$DOCDIR/CUTOVER.md' && grep -qF 'corral machines remove' '$DOCDIR/CUTOVER.md' && grep -qF 'X-Forwarded-For' '$DOCDIR/CUTOVER.md' && grep -qF 'bearer token' '$DOCDIR/CUTOVER.md' && grep -qF 'zero-migration' '$DOCDIR/CUTOVER.md' && grep -qF 'Machines' '$DOCDIR/CUTOVER.md'"
 
+# Build provenance visibility, sidecar format and no-gate semantics (docs).
+check "docs: SECURITY states which install channels provenance can and cannot see" bash -c \
+  "grep -q 'build-provenance\|Build provenance' '$DOCDIR/SECURITY.md' && grep -q 'ddmlib' '$DOCDIR/SECURITY.md'"
+check "docs: CUTOVER documents the sidecar file, stale semantics and that provenance never gates" bash -c \
+  "grep -q 'provenance.json' '$DOCDIR/CUTOVER.md' && grep -q 'untracked' '$DOCDIR/CUTOVER.md'"
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 exit "$fail"

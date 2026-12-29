@@ -18,6 +18,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.IconButton
 import androidx.compose.material.MaterialTheme
 import androidx.compose.material.Text
+import androidx.compose.material.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -37,6 +38,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import dev.corral.Lease
+import dev.corral.ui.data.BuildProvenanceInfo
+import dev.corral.ui.data.PackageProvenanceInfo
 import dev.corral.ui.icons.AppIcon
 import dev.corral.ui.icons.Icons
 import dev.corral.ui.pool.DeviceView
@@ -76,8 +79,11 @@ fun DeviceCard(
     /** False on a demo daemon: a live view would spawn a real scrcpy (I1). */
     canLive: Boolean,
     scrcpyReason: String?,
+    buildInfo: BuildProvenanceInfo?,
+    buildError: String?,
     onLive: () -> Unit,
     onForceFree: () -> Unit,
+    onCheckBuild: () -> Unit,
     onDismissScrcpy: () -> Unit,
 ) {
     val colors = LocalExtendedColors.current
@@ -146,8 +152,12 @@ fun DeviceCard(
             Spacer(Modifier.width(Dimens.space12))
             Thumbnail(bytes, denied)
         }
+        BuildProvenanceBlock(buildInfo, buildError)
         Spacer(Modifier.weight(1f))
         Row(verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onCheckBuild) {
+                Text("Check build", style = MaterialTheme.typography.caption)
+            }
             if (view.usable && canLive) {
                 IconButton(onLive) {
                     AppIcon(Icons.Airplay, contentDescription = stringResource(Res.string.action_live_view))
@@ -162,6 +172,53 @@ fun DeviceCard(
             Spacer(Modifier.weight(1f))
         }
     }
+}
+
+/**
+ * The last on-demand build check result for this device (DN-3: last fetch only, no polling).
+ * A stale package shows a warning badge; unreadable packages show their detail without one.
+ */
+@Composable
+private fun BuildProvenanceBlock(info: BuildProvenanceInfo?, error: String?) {
+    if (info == null && error == null) return
+    val colors = LocalExtendedColors.current
+    Column(verticalArrangement = Arrangement.spacedBy(Dimens.space4)) {
+        if (error != null) {
+            Text(error, style = MaterialTheme.typography.caption, color = MaterialTheme.colors.error)
+        }
+        if (info != null) {
+            if (info.stale) {
+                CorralPill(
+                    text = "stale build",
+                    container = colors.warningContainer,
+                    content = colors.onWarningContainer,
+                    icon = Icons.AlertTriangle,
+                )
+            }
+            if (info.trackedPackages == 0) {
+                Text("no installs recorded", style = MaterialTheme.typography.caption,
+                    color = colors.onSurfaceVariant)
+            } else {
+                info.packages.forEach { pkg ->
+                    Text(packageLine(pkg), fontFamily = LocalMonoFont.current,
+                        style = MaterialTheme.typography.caption, color = colors.onSurfaceVariant)
+                    if (pkg.status == "unreadable" && pkg.detail.isNotBlank()) {
+                        Text(pkg.detail, style = MaterialTheme.typography.caption,
+                            color = colors.onSurfaceVariant)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun packageLine(pkg: PackageProvenanceInfo): String {
+    fun ver(name: String?, code: String?): String =
+        listOfNotNull(name?.takeIf(String::isNotBlank), code?.takeIf(String::isNotBlank)?.let { "($it)" })
+            .joinToString(" ").ifEmpty { "-" }
+    val expected = ver(pkg.expected?.versionName, pkg.expected?.versionCode)
+    val installed = ver(pkg.installedVersionName, pkg.installedVersionCode)
+    return "${pkg.packageName} [${pkg.status}]: expected $expected, installed $installed"
 }
 
 @Composable

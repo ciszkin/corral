@@ -752,6 +752,76 @@ The console is verified on JDK 17 (Linux) and on Windows with JDK 25 — see
 [Windows](#windows); other very new JDKs are untested. The daemon and CLI are unaffected
 either way.
 
+## Build provenance on screenshots
+
+When a screenshot is captured while a tracked install is known for the device, Corral
+records the installed build ID and the last-known-expected build ID alongside the image.
+Provenance is recorded as data and a warning only; it never gates anything (see
+[Build provenance visibility](SECURITY.md#build-provenance-visibility)).
+
+### Status values
+
+| status | meaning |
+|---|---|
+| `match` | `dumpsys` read succeeded and both versionCode and versionName equal the expected record. |
+| `stale` | An expected record exists and `dumpsys` read succeeded, but versionCode or versionName differs. A warning only. |
+| `unreadable` | The device query failed or the package is gone / version lines are absent. Never claimed `stale`. |
+| `untracked` | No installs recorded for that serial (fresh device, out-of-band installs, or a daemon restart). Informational, not a warning; `packages` is empty and `trackedPackages` is 0. |
+
+### The sidecar file (DN-1)
+
+`corral screenshot <serial> --out x.png` writes the PNG and, next to it,
+`x.png.provenance.json`, holding the full `GET /api/devices/{serial}/build-provenance`
+response verbatim:
+
+```json
+{"serial":"emulator-5554","checkedAt":1798560000,"stale":true,"trackedPackages":1,"packages":[{"packageName":"dev.example.app","expected":{"packageName":"dev.example.app","versionName":"1.2.3","versionCode":"42","installedAt":1798556400,"owner":"user:dev","source":"adb-wrapper","apk":"app-release.apk"},"installedVersionName":"1.2.4","installedVersionCode":"43","status":"stale","detail":"versionCode 42 -> 43; versionName 1.2.3 -> 1.2.4"}]}
+```
+
+If the provenance fetch fails, the sidecar instead contains
+`{"serial":"...","checkedAt":...,"error":"..."}` and the CLI prints one warning on
+stderr; the screenshot still exits 0.
+
+### MCP and console
+
+- **MCP** - the `screenshot` tool keeps its existing text and image content blocks and
+  appends one TextContent carrying the same `BuildProvenanceResponse` JSON when provenance
+  is configured; a mismatch never sets `isError`.
+- **Console** - an explicit per-device **Check build** button in the Devices section
+  (DN-3: shows the last fetch only, no background polling). It lists per-package expected
+  vs installed IDs and shows a `stale build` warning badge when stale; an untracked serial
+  shows `no installs recorded` (neutral); an `unreadable` package shows its detail without
+  a stale badge; a `403` on an ungranted serial surfaces as an error entry, not a stale
+  badge.
+
+### Cost and caps
+
+At most 4 tracked packages per serial. Each screenshot or console check runs one
+`dumpsys package <pkg>` query per tracked package with a 3 s timeout, and nothing is
+cached (a cache would hide the out-of-band installs this feature exists to catch). Install
+recording adds one `aapt dump badging` parse and one 2 s-bounded
+`POST /api/devices/{serial}/installs` after a successful wrapper install.
+
+### In-memory expectations (DN-2)
+
+Expected-install records live in daemon memory only (DN-2: no persistence); a daemon
+restart means devices report `untracked` until a new install. Records survive claim/free
+and are never shared across serials.
+
+### Visibility honesty
+
+Seen: only installs issued through the adb wrapper / POSIX SDK shim (`scripts/adb-wrapper`,
+installed as the SDK `platform-tools/adb` shim or on `PATH`). Invisible: AGP/ddmlib
+(Gradle installs, Android Studio), `platform-tools/adb.real`, other adb binaries, direct
+adb-server clients, scrcpy, and the Windows `adb-wrapper.bat` in v1 (not instrumented).
+Out-of-band installs are never claimed as seen.
+
+### Nothing is gated
+
+This never blocks or fails anything: no install, claim, screenshot, CLI command or MCP
+call fails or exits non-zero because of a mismatch or an unreadable check; `stale` is data
+and a warning only.
+
 ## Configuration
 
 Daemon settings persist to `~/.config/corral/daemon.env` (override with

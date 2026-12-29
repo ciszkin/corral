@@ -8,6 +8,7 @@ import dev.corral.ui.Capabilities
 import dev.corral.ui.architecture.MviEffect
 import dev.corral.ui.architecture.MviIntent
 import dev.corral.ui.architecture.MviState
+import dev.corral.ui.data.BuildProvenanceInfo
 import dev.corral.ui.data.ClientLinkSnapshot
 import dev.corral.ui.data.DoctorResponse
 
@@ -27,6 +28,9 @@ data class PoolState(
     /** A Re-check is gathering the local facts; the header shows the spinner. */
     val clientLinkChecking: Boolean = false,
     val thumbnails: Map<String, ByteArray?> = emptyMap(),
+    /** Last on-demand build provenance check per serial (DN-3: last fetch only, no polling). */
+    val buildInfo: Map<String, BuildProvenanceInfo> = emptyMap(),
+    val buildError: Map<String, String> = emptyMap(),
     val denied: Boolean = false,
     val deniedReason: String? = null,
     val confirmFree: String? = null,
@@ -45,6 +49,7 @@ sealed interface PoolIntent : MviIntent {
     data class StartEmulator(val avd: String) : PoolIntent
     data class StopEmulator(val avd: String, val force: Boolean) : PoolIntent
     data class FetchThumbnail(val serial: String) : PoolIntent
+    data class CheckBuild(val serial: String) : PoolIntent
     data class AskForceFree(val serial: String) : PoolIntent
     data object ConfirmForceFree : PoolIntent
     data object CancelForceFree : PoolIntent

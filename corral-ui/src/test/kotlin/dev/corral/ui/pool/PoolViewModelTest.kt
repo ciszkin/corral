@@ -19,13 +19,16 @@ import dev.corral.ui.components.SelectorPart
 import dev.corral.ui.components.selectorParts
 import dev.corral.ui.data.ConfigResponse
 import dev.corral.ui.data.ConfigRules
+import dev.corral.ui.data.BuildProvenanceInfo
 import dev.corral.ui.data.ClientLinkCopy
 import dev.corral.ui.data.ClientLinkKey
 import dev.corral.ui.data.ClientLinkSource
 import dev.corral.ui.data.ClientLinkStatus
 import dev.corral.ui.data.DoctorLayer
 import dev.corral.ui.data.DoctorResponse
+import dev.corral.ui.data.ExpectedInstallInfo
 import dev.corral.ui.data.LinkSource
+import dev.corral.ui.data.PackageProvenanceInfo
 import dev.corral.ui.data.Prefs
 import dev.corral.ui.data.ProbeOutcome
 import dev.corral.ui.data.PutConfigResponse
@@ -57,12 +60,15 @@ class PoolViewModelTest {
         var caps: Capabilities = Capabilities(true),
         var emulatorsResponse: List<AvdStatus> = emptyList(),
         var doctorFail: Boolean = false,
+        var buildResponse: BuildProvenanceInfo = BuildProvenanceInfo(serial = "dev1"),
     ) : CorralApi {
         var devicesCalls = 0
         var statusCalls = 0
         var queueCalls = 0
         var doctorCalls = 0
         var emulatorsCalls = 0
+        val buildCalls = mutableListOf<String>()
+        var buildFail: Exception? = null
         val screenshots = mutableListOf<String>()
         val forced = mutableListOf<String>()
         val denied = mutableSetOf<String>()
@@ -84,6 +90,11 @@ class PoolViewModelTest {
             doctorCalls++
             if (doctorFail) error("daemon down")
             return doctorResponse
+        }
+        override suspend fun buildProvenance(serial: String): BuildProvenanceInfo {
+            buildCalls += serial
+            buildFail?.let { throw it }
+            return buildResponse
         }
         override suspend fun screenshot(serial: String): ByteArray {
             screenshots += serial
@@ -721,6 +732,114 @@ class PoolViewModelTest {
         app.onIntent(AppIntent.Frame(hello)); runCurrent()
         assertFalse(app.state.value.demo)
         assertFalse(pool.state.value.demo)
+    }
+
+    @Test fun checkBuildStoresTheResponseAndFlagsStale() = runTest {
+        val api = FakeApi(
+            buildResponse = BuildProvenanceInfo(
+                serial = "dev1",
+                checkedAt = 100,
+                stale = true,
+                trackedPackages = 1,
+                packages = listOf(
+                    PackageProvenanceInfo(
+                        packageName = "com.example.app",
+                        expected = ExpectedInstallInfo("com.example.app", "1.0", "10", 1, "rule"),
+                        installedVersionName = "1.1",
+                        installedVersionCode = "11",
+                        status = "stale",
+                        detail = "versionCode 10 -> 11",
+                    ),
+                ),
+            ),
+        )
+        val (pool, _) = newPool(api)
+        runCurrent()
+        pool.onIntent(PoolIntent.CheckBuild("dev1")); runCurrent()
+
+        assertEquals(listOf("dev1"), api.buildCalls)
+        val info = pool.state.value.buildInfo["dev1"]
+        assertNotNull(info)
+        assertTrue(info.stale)
+        assertEquals("com.example.app", info.packages.single().packageName)
+        assertNull(pool.state.value.buildError["dev1"])
+    }
+
+    @Test fun checkBuildLeavesStaleClearForMatchAndUntracked() = runTest {
+        val api = FakeApi(
+            buildResponse = BuildProvenanceInfo(
+                serial = "dev1",
+                checkedAt = 100,
+                stale = false,
+                trackedPackages = 1,
+                packages = listOf(
+                    PackageProvenanceInfo(
+                        packageName = "com.example.app",
+                        expected = ExpectedInstallInfo("com.example.app", "1.0", "10", 1, "rule"),
+                        installedVersionName = "1.0",
+                        installedVersionCode = "10",
+                        status = "match",
+                    ),
+                ),
+            ),
+        )
+        val (pool, _) = newPool(api)
+        runCurrent()
+        pool.onIntent(PoolIntent.CheckBuild("dev1")); runCurrent()
+        assertFalse(pool.state.value.buildInfo.getValue("dev1").stale)
+
+        api.buildResponse = BuildProvenanceInfo("dev2", 101, stale = false, trackedPackages = 0, packages = emptyList())
+        pool.onIntent(PoolIntent.CheckBuild("dev2")); runCurrent()
+        val untracked = pool.state.value.buildInfo.getValue("dev2")
+        assertFalse(untracked.stale)
+        assertEquals(0, untracked.trackedPackages)
+        assertTrue(untracked.packages.isEmpty())
+    }
+
+    @Test fun checkBuild403RecordsErrorWithoutInventingAStaleBadge() = runTest {
+        val api = FakeApi(
+            caps = Capabilities(false),
+            buildResponse = BuildProvenanceInfo(
+                serial = "dev1",
+                checkedAt = 100,
+                stale = true,
+                trackedPackages = 1,
+                packages = listOf(PackageProvenanceInfo("com.example.app", status = "stale")),
+            ),
+        )
+        val (pool, _) = newPool(api, role = Role.MONITOR)
+        runCurrent()
+        pool.onIntent(PoolIntent.CheckBuild("dev1")); runCurrent()
+        assertTrue(pool.state.value.buildInfo.containsKey("dev1"), "the action is not gated on canForceFree")
+
+        api.buildFail = DaemonRefusedException(403, "corral: monitor cannot screenshot:read dev1")
+        pool.onIntent(PoolIntent.CheckBuild("dev1")); runCurrent()
+        assertEquals(listOf("dev1", "dev1"), api.buildCalls)
+        assertNull(pool.state.value.buildInfo["dev1"], "a failed check never leaves a stale badge behind")
+        assertEquals(
+            "corral: monitor cannot screenshot:read dev1",
+            pool.state.value.buildError["dev1"],
+        )
+    }
+
+    @Test fun ordinaryRefreshesNeverCallBuildProvenance() = runTest {
+        val api = FakeApi(
+            devicesResponse = devicesOf("dev1"),
+            statusResponse = StatusResponse(listOf(DeviceStatus("dev1", null)), "/adb"),
+        )
+        val (pool, app) = newPool(api)
+        runCurrent()
+        app.onIntent(AppIntent.Frame(hello)); runCurrent()
+        pool.onIntent(PoolIntent.RefreshDevices); runCurrent()
+        pool.onIntent(PoolIntent.RefreshQueue); runCurrent()
+        pool.onIntent(PoolIntent.RefreshDoctor); runCurrent()
+        pool.onIntent(PoolIntent.RefreshEmulators); runCurrent()
+        pool.onIntent(PoolIntent.Tick(5000)); runCurrent()
+        app.onIntent(AppIntent.Frame(EventFrame("state.changed", listOf("devices"), 2))); runCurrent()
+
+        assertTrue(api.buildCalls.isEmpty(), "ordinary pool refreshes never trigger build checks")
+        assertTrue(pool.state.value.buildInfo.isEmpty())
+        assertTrue(pool.state.value.buildError.isEmpty())
     }
 
     @Test fun selectorPartsParseTheDaemonShape() {

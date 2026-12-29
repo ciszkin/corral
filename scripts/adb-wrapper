@@ -336,6 +336,47 @@ curl_token_config() {
   printf 'header = "Authorization: Bearer %s"\n' "$safe"
 }
 
+# Build provenance: the wrapper OBSERVES gate-allowed installs and reports them to the daemon.
+# Record, never gate: recording runs after the real adb, never changes its exit code and prints
+# nothing. Only wrapper/SDK-shim installs are observed (adb-wrapper.bat is out of scope).
+json_escape() { local s=${1//\\/\\\\}; printf '%s' "${s//\"/\\\"}"; }
+
+# The APK an `install` argv names: the last non-flag argument after the install verb, so
+# `adb install -r app.apk` and flag forms both resolve; no APK argument -> nothing to record.
+install_apk_arg() {
+  local i seen=0 apk=''
+  for ((i = 0; i < ${#args[@]}; i++)); do
+    [[ $seen -eq 1 && ${args[i]} != -* ]] && apk=${args[i]}
+    [[ ${args[i]} == install ]] && seen=1
+  done
+  printf '%s' "$apk"
+}
+
+# record_install <apk>: parse the first badging line and POST the record. Every failure (no
+# parseable line, daemon down, 4xx/5xx) is swallowed: return 0 and print nothing, so the
+# install's own exit code and output are untouched.
+record_install() {
+  local apk=$1 line pkg vname vcode body
+  line=$("$aapt_bin" dump badging "$apk" 2>/dev/null | head -n 1)
+  pkg=$(sed -n "s/^package: name='\([^']*\)'.*/\1/p" 2>/dev/null <<<"$line")
+  vcode=$(sed -n "s/.* versionCode='\([^']*\)'.*/\1/p" 2>/dev/null <<<"$line")
+  vname=$(sed -n "s/.* versionName='\([^']*\)'.*/\1/p" 2>/dev/null <<<"$line")
+  [[ -n $pkg ]] || return 0
+  body=$(printf '{"packageName":"%s","versionName":"%s","versionCode":"%s","installedAt":%s,"owner":"%s","source":"adb-wrapper","apk":"%s"}' \
+    "$(json_escape "$pkg")" "$(json_escape "$vname")" "$vcode" "$(date +%s)" \
+    "$(json_escape "$OWNER")" "$(json_escape "${apk##*/}")")
+  # the token rides the stdin config like every other daemon call, never curl's argv
+  if [[ -n $rule_token ]]; then
+    curl_token_config | curl -s -K - --max-time 2 -o /dev/null \
+      -H 'Content-Type: application/json' -d "$body" \
+      "$CORRAL_URL/api/devices/$serial/installs" >/dev/null 2>&1
+  else
+    curl -s --max-time 2 -o /dev/null -H 'Content-Type: application/json' -d "$body" \
+      "$CORRAL_URL/api/devices/$serial/installs" >/dev/null 2>&1
+  fi
+  return 0
+}
+
 if [[ -n $serial ]]; then
   unreachable="daemon unreachable at $CORRAL_URL — failing closed (no daemon, no leasing). Start it: $(daemon_hint)"
   [[ -n $adb_socket_derived ]] && unreachable="$unreachable (adb server: $ADB_SERVER_SOCKET)"
@@ -361,5 +402,23 @@ if [[ -n $serial ]]; then
   esac
 elif [[ -n $sub ]] && [[ ! $readonly_list == *" $sub "* ]]; then
   deny "no device pinned (no -s, no ANDROID_SERIAL)"
+fi
+# Gate-allowed install: run the real adb, keep its code, then try to record the APK. aapt is
+# resolved ONLY here (cheap and silent): PATH first, else the newest executable build-tools
+# sibling of the real adb (the SDK layout); the glob sorts lexically, so the last match wins.
+if [[ $sub == install && -n $serial ]]; then
+  "$REAL_ADB" "${args[@]}"
+  rc=$?
+  if [[ $rc -eq 0 ]]; then
+    apk=$(install_apk_arg)
+    aapt_bin=$(command -v aapt)
+    if [[ -z $aapt_bin ]]; then
+      for cand in "$(dirname "$REAL_ADB")/../build-tools/"*/aapt; do
+        [[ -x $cand ]] && aapt_bin=$cand
+      done
+    fi
+    if [[ -n $apk && -n $aapt_bin ]]; then record_install "$apk"; fi
+  fi
+  exit $rc
 fi
 exec "$REAL_ADB" "${args[@]}"

@@ -5,6 +5,7 @@ import dev.corral.QueueEntry
 import dev.corral.StatusResponse
 import dev.corral.UpdateInfo
 import dev.corral.UpdateState
+import dev.corral.ui.data.BuildProvenanceInfo
 import dev.corral.ui.data.ConfigResponse
 import dev.corral.ui.data.ConfigRules
 import dev.corral.ui.data.DoctorResponse
@@ -72,6 +73,8 @@ interface CorralApi {
         UpdateInfo(currentVersion = "", state = UpdateState.DISABLED)
     suspend fun doctor(): DoctorResponse
     suspend fun emulators(): List<AvdStatus>
+    /** On-demand check of the device's installed packages against the daemon's install records. */
+    suspend fun buildProvenance(serial: String): BuildProvenanceInfo = BuildProvenanceInfo(serial = serial)
     suspend fun emulatorStart(avd: String)
     suspend fun emulatorStop(avd: String, force: Boolean)
     /** The whitelisted machines; defaults keep fakes that predate machine management compiling. */

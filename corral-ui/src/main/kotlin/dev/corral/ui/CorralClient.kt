@@ -5,6 +5,7 @@ import dev.corral.QueueEntry
 import dev.corral.StatusResponse
 import dev.corral.UpdateInfo
 import dev.corral.corralJson
+import dev.corral.ui.data.BuildProvenanceInfo
 import dev.corral.ui.data.ConfigErrors
 import dev.corral.ui.data.ConfigResponse
 import dev.corral.ui.data.ConfigRules
@@ -186,6 +187,20 @@ class CorralClient internal constructor(
     override suspend fun doctor(): DoctorResponse = http.get("$baseUrl/api/doctor").body()
 
     override suspend fun emulators(): List<AvdStatus> = http.get("$baseUrl/api/emulators").body()
+
+    override suspend fun buildProvenance(serial: String): BuildProvenanceInfo = try {
+        http.get("$baseUrl/api/devices/${serial.encodeURLParameter()}/build-provenance").body()
+    } catch (e: ClientRequestException) {
+        if (e.response.status != HttpStatusCode.Forbidden) throw e
+        val reason = try {
+            e.response.bodyAsText().trim().takeIf(String::isNotEmpty)
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Exception) {
+            null
+        }
+        throw DaemonRefusedException(403, reason, e)
+    }
 
     override suspend fun machines(): List<MachineInfo> = http.get("$baseUrl/api/machines").body()
 

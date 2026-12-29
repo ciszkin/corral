@@ -1672,6 +1672,137 @@ curl -sf -X DELETE "$CORRAL_URL/api/leases/dev1" -H "Authorization: Bearer $rule
   -H "Content-Type: application/json" -d '{"owner":"tester","force":true}' >/dev/null 2>&1
 DAEMON_ACCESS_FILE="${TMP:-${TMPDIR:-/tmp}}/no-access"
 
+# --- Build provenance: the wrapper records gate-allowed installs with the daemon ------------------
+# Screenshot-build-provenance rows. After a gate-allowed `adb -s <serial> install <apk>` the
+# wrapper reports the package to POST /api/devices/<serial>/installs, and the daemon's
+# build-provenance GET shows it. Recording is best-effort by design (record, never gate), so
+# these rows pin the contract: exit code and output untouched, nothing recorded on a failed
+# install or with no aapt anywhere, a daemon that dies after the install is not a failed install,
+# and an unleased install is still denied before any recording. They run at the suite's END in
+# legacy-local mode on a fresh database, so the POST needs no token and no earlier row's state
+# is disturbed (the token-mode daemon above is replaced here).
+DAEMON_ACCESS_FILE="${TMP:-${TMPDIR:-/tmp}}/no-access"
+restart_daemon_clean || exit 1
+# the fresh database has no leases: dev1 is the install target for the first rows
+corral claim dev1 >/dev/null || { echo "claim dev1 failed"; exit 1; }
+export prov="$TMP/prov"
+rm -rf "$prov"
+mkdir -p "$prov/sdk/platform-tools" "$prov/sdk/build-tools/33.0.0" "$prov/sdk/build-tools/34.0.0" \
+  "$prov/pathbin" "$prov/noaapt/platform-tools" "$prov/fail/platform-tools" \
+  "$prov/fail/build-tools/34.0.0" "$prov/kill/platform-tools" "$prov/kill/build-tools/34.0.0" \
+  "$prov/fresh/platform-tools" "$prov/fresh/build-tools/34.0.0"
+mk_aapt() { # mk_aapt <path> <pkg> <code> <name>: one badging line, like `aapt dump badging` prints
+  cat > "$1" <<EOF
+#!/bin/sh
+echo "package: name='$2' versionCode='$3' versionName='$4'"
+EOF
+  chmod +x "$1"
+}
+mk_aapt "$prov/sdk/build-tools/33.0.0/aapt" dev.example.app 41 1.2.1
+mk_aapt "$prov/sdk/build-tools/34.0.0/aapt" dev.example.app 42 1.2.3
+mk_aapt "$prov/pathbin/aapt" dev.example.app 43 2.0.0
+mk_aapt "$prov/fail/build-tools/34.0.0/aapt" fail.pkg 7 0.7
+mk_aapt "$prov/kill/build-tools/34.0.0/aapt" kill.pkg 9 0.9
+mk_aapt "$prov/fresh/build-tools/34.0.0/aapt" fresh.pkg 11 0.11
+cp "$TMP/fake-adb" "$prov/sdk/platform-tools/adb"
+cp "$TMP/fake-adb" "$prov/noaapt/platform-tools/adb"
+cp "$TMP/fake-adb" "$prov/fresh/platform-tools/adb"
+printf '#!/bin/sh\nexit 1\n' > "$prov/fail/platform-tools/adb"
+# the kill-tree real adb stops the daemon BETWEEN the gate check and the recording POST, the
+# deterministic way to test "daemon down after a successful install"
+printf '#!/bin/sh\nkill -9 %s 2>/dev/null\nexit 0\n' "$DAEMON_PID" > "$prov/kill/platform-tools/adb"
+chmod +x "$prov/sdk/platform-tools/adb" "$prov/noaapt/platform-tools/adb" \
+  "$prov/fail/platform-tools/adb" "$prov/kill/platform-tools/adb" "$prov/fresh/platform-tools/adb"
+
+check "provenance: a gate-allowed install is recorded via the newest build-tools aapt" bash -c '
+  out=$(CORRAL_REAL_ADB="$prov/sdk/platform-tools/adb" "$TMP/bin/adb" -s dev1 install app.apk 2>&1); rc=$?
+  [ "$rc" -eq 0 ] || { echo "install rc=$rc: $out" >&2; exit 1; }
+  echo "$out" | grep -q "fake-adb -s dev1 install app.apk" || { echo "real adb did not run: $out" >&2; exit 1; }
+  echo "$out" | grep -qiE "corral|provenance" && { echo "chatter on the install path: $out" >&2; exit 1; }
+  p=""
+  for i in $(seq 1 10); do
+    p=$(curl -sf "$CORRAL_URL/api/devices/dev1/build-provenance" 2>/dev/null) && break
+    sleep 0.2
+  done
+  echo "$p" | grep -q "\"packageName\":\"dev.example.app\"" || { echo "not recorded: $p" >&2; exit 1; }
+  echo "$p" | grep -q "\"versionCode\":\"42\"" || { echo "not the newest build-tools aapt: $p" >&2; exit 1; }
+  echo "$p" | grep -q "\"versionName\":\"1.2.3\"" || { echo "versionName wrong: $p" >&2; exit 1; }
+  echo "$p" | grep -q "\"apk\":\"app.apk\"" || { echo "apk basename wrong: $p" >&2; exit 1; }
+  echo "$p" | grep -q "\"owner\":\"tester\"" || { echo "owner wrong: $p" >&2; exit 1; }
+  echo "$p" | grep -qE "\"installedAt\":[0-9]+" || { echo "installedAt missing: $p" >&2; exit 1; }
+  exit 0
+'
+
+check "provenance: an aapt on PATH is used and re-recording replaces the package" bash -c '
+  out=$(PATH="$prov/pathbin:$PATH" "$TMP/bin/adb" -s dev1 install other.apk 2>&1); rc=$?
+  [ "$rc" -eq 0 ] || { echo "install rc=$rc: $out" >&2; exit 1; }
+  echo "$out" | grep -qiE "corral|provenance" && { echo "chatter on the install path: $out" >&2; exit 1; }
+  p=$(curl -sf "$CORRAL_URL/api/devices/dev1/build-provenance")
+  echo "$p" | grep -q "\"versionCode\":\"43\"" || { echo "PATH-aapt record missing: $p" >&2; exit 1; }
+  echo "$p" | grep -q "\"versionName\":\"2.0.0\"" || { echo "PATH-aapt versionName wrong: $p" >&2; exit 1; }
+  echo "$p" | grep -q "\"apk\":\"other.apk\"" || { echo "apk basename wrong: $p" >&2; exit 1; }
+  echo "$p" | grep -q "\"versionCode\":\"42\"" && { echo "the earlier record was not replaced: $p" >&2; exit 1; }
+  exit 0
+'
+
+check "provenance: a failed install records nothing" bash -c '
+  if CORRAL_REAL_ADB="$prov/fail/platform-tools/adb" "$TMP/bin/adb" -s dev1 install app.apk \
+      >/dev/null 2>&1; then
+    echo "a failing real adb exited 0" >&2; exit 1
+  fi
+  p=$(curl -sf "$CORRAL_URL/api/devices/dev1/build-provenance")
+  echo "$p" | grep -q "fail.pkg" && { echo "a failed install was recorded: $p" >&2; exit 1; }
+  echo "$p" | grep -q "\"trackedPackages\":1" || { echo "unexpected record count: $p" >&2; exit 1; }
+  exit 0
+'
+
+check "provenance: no aapt anywhere still installs cleanly and records nothing" bash -c '
+  out=$(CORRAL_REAL_ADB="$prov/noaapt/platform-tools/adb" "$TMP/bin/adb" -s dev1 install app.apk 2>&1); rc=$?
+  [ "$rc" -eq 0 ] || { echo "install rc=$rc (a missing aapt must not fail it): $out" >&2; exit 1; }
+  echo "$out" | grep -q "fake-adb -s dev1 install app.apk" || { echo "real adb did not run: $out" >&2; exit 1; }
+  echo "$out" | grep -qiE "corral|provenance" && { echo "chatter on the install path: $out" >&2; exit 1; }
+  p=$(curl -sf "$CORRAL_URL/api/devices/dev1/build-provenance")
+  echo "$p" | grep -q "\"trackedPackages\":1" || { echo "something was recorded without aapt: $p" >&2; exit 1; }
+  exit 0
+'
+
+check "provenance: a daemon that dies after the install is not a failed install" bash -c '
+  corral claim dev2 >/dev/null || { echo "claim dev2 failed" >&2; exit 1; }
+  out=$(CORRAL_REAL_ADB="$prov/kill/platform-tools/adb" "$TMP/bin/adb" -s dev2 install app.apk 2>&1); rc=$?
+  [ "$rc" -eq 0 ] || { echo "install rc=$rc (a dead daemon after the gate must not fail it): $out" >&2; exit 1; }
+  echo "$out" | grep -qiE "corral|provenance" && { echo "chatter on the install path: $out" >&2; exit 1; }
+  exit 0
+'
+
+# the daemon comes back (same database; the provenance store itself is in-memory and starts
+# empty, so a fresh install re-proves the path and the absence of kill.pkg proves the
+# dead-daemon install recorded nothing)
+DAEMON_PID=""; DAEMON_PIDS=""
+start_daemon || exit 1
+check "provenance: the dead-daemon install recorded nothing (fresh records work after restart)" bash -c '
+  out=$(CORRAL_REAL_ADB="$prov/fresh/platform-tools/adb" "$TMP/bin/adb" -s dev2 install fresh.apk 2>&1); rc=$?
+  [ "$rc" -eq 0 ] || { echo "post-restart install rc=$rc: $out" >&2; exit 1; }
+  d2=$(curl -sf "$CORRAL_URL/api/devices/dev2/build-provenance")
+  echo "$d2" | grep -q "\"trackedPackages\":1" || { echo "the fresh install was not recorded: $d2" >&2; exit 1; }
+  echo "$d2" | grep -q "\"packageName\":\"fresh.pkg\"" || { echo "wrong package: $d2" >&2; exit 1; }
+  echo "$d2" | grep -q "kill.pkg" && { echo "the dead-daemon install was recorded: $d2" >&2; exit 1; }
+  exit 0
+'
+
+check "provenance: an unleased install is denied before any recording" bash -c '
+  corral free dev2 >/dev/null || { echo "free dev2 failed" >&2; exit 1; }
+  # the aapt-bearing real adb makes the row sharp: a wrapper that recorded BEFORE the deny would
+  # add dev.example.app here
+  err=$(CORRAL_REAL_ADB="$prov/sdk/platform-tools/adb" CORRAL_OWNER=unleased \
+    "$TMP/bin/adb" -s dev2 install foo.apk 2>&1); rc=$?
+  [ "$rc" -eq 1 ] || { echo "rc=$rc, expected the gate denial: $err" >&2; exit 1; }
+  echo "$err" | grep -q "corral: lease check failed for dev2" || { echo "not a gate denial: $err" >&2; exit 1; }
+  d2=$(curl -sf "$CORRAL_URL/api/devices/dev2/build-provenance")
+  echo "$d2" | grep -q "\"trackedPackages\":1" || { echo "a denied install was recorded: $d2" >&2; exit 1; }
+  echo "$d2" | grep -q "dev.example.app" && { echo "the denied install added a record: $d2" >&2; exit 1; }
+  exit 0
+'
+
 # --- report ---
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 exit "$fail"

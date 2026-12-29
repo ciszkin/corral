@@ -138,6 +138,39 @@ the devices directly. The monitor token does not keep a machine with network
 reach to the adb server off the devices — the exec-time gates remain
 cooperative, and adb traffic is not token-gated.
 
+### Build provenance visibility
+
+Build provenance is observational data, not a gate. The wrapper records the build it
+installed and a screenshot request can compare that expectation against the device, but a
+mismatch is a warning only: provenance never changes an exit code, never sets the MCP
+`isError` flag, and never blocks an install, claim or screenshot.
+
+**What it can see.** Only installs issued through the adb wrapper / POSIX SDK shim
+(`scripts/adb-wrapper`, installed as the SDK `platform-tools/adb` shim or on `PATH`) are
+observed. Invisible: AGP/ddmlib (Gradle installs, Android Studio),
+`platform-tools/adb.real`, other adb binaries, direct adb-server clients, scrcpy, and the
+Windows `adb-wrapper.bat` in v1 (not instrumented). Out-of-band installs are never claimed
+as seen: `expected` is `null` only when nothing was recorded, and a fresh serial or a
+daemon restart reports `untracked` (information, not a warning).
+
+**Storage and lifetime.** Expected-install records live in daemon memory only (no
+database, no file). A daemon restart drops them and devices report `untracked` until a new
+install passes through the wrapper. Records are not reset on claim or free, so
+expectations survive handoff; they are never shared across serials, and are capped at the
+4 most recent distinct packages per serial.
+
+**Access.** `GET /api/devices/{serial}/build-provenance` uses the same per-serial
+screenshot grant (`SCREENSHOT` capability) as `GET /api/devices/{serial}/screenshot`: a
+monitor without the serial's screenshot grant gets `403`, and unauthenticated calls in
+token mode get `401`. `POST /api/devices/{serial}/installs` is `LEASE_WRITE` (rule token
+only, monitors `403`). Demo and unconfigured daemons answer empty provenance with no adb
+call.
+
+**Best effort.** A failed `dumpsys` read yields `unreadable`, never `stale`; a failed
+install (non-zero adb exit) records nothing; a missing `aapt` records nothing and does not
+fail or slow the install; the install POST uses the rule token via the curl stdin config
+(never argv) and a 2 s bound.
+
 ## A device host crosses the machine boundary
 
 A device host runs the gates and the CLI but no daemon; its agents reach a daemon on another

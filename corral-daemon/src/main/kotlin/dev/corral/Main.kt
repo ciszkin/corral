@@ -366,8 +366,9 @@ fun main(args: Array<String>) {
         System.err.println(e.message)
         exitProcess(1)
     }
+    val provenance = if (demo) null else BuildProvenance(adb)
     val env = AppEnv(pool, leases, adb, world ?: Screenshotter(pool, adb), screenshotPolicy(config), events,
-        config, emulators, updateCheck, demo, access = access)
+        config, emulators, updateCheck, demo, access = access, provenance = provenance)
     events?.start()
     if (stdio) {
         serveStdio(env)

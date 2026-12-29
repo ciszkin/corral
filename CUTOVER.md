@@ -24,6 +24,8 @@ knowledge of the project.
 - JDK 17 or newer.
 - A working Android SDK with `platform-tools/adb`.
 - Optional: `scrcpy`, for the console's read-only live view.
+- Optional companions (scrcpy, Tailscale, udev rules, jq and hints) are offered after a
+  successful install; see [Companion tools](#companion-tools).
 
 ### Windows
 
@@ -325,6 +327,107 @@ expose the daemon (see [SECURITY.md](SECURITY.md) and README, *Remote monitor ov
 is a fail-fast tripwire, not a built-in listener: the daemon refuses at startup, naming the
 missing access file first when rule+monitor tokens are absent, and otherwise naming the
 loopback-plus-terminator path because the pinned Ktor CIO engine has no HTTPS.
+
+## Companion tools
+
+Corral works without any of these tools. After a successful core install the
+installer offers the optional companion tools below for this host: a convenience
+list, not a dependency, and the core install is already complete before the
+block runs.
+
+| companion | what it gives the operator | tier | Windows | Linux |
+|---|---|---|---|---|
+| scrcpy | console live view | recommended | winget `Genymobile.scrcpy` (choco `scrcpy`) | apt `scrcpy` |
+| Tailscale | remote access to the lab over a private tailnet | recommended | winget `Tailscale.Tailscale` (choco `tailscale`) | apt `tailscale` where the distro has it, else the official script (below) |
+| Android udev rules | USB device access without root (needed on Linux for USB devices) | recommended | not applicable (Linux only) | apt `android-sdk-platform-tools-common` |
+| jq | JSON for scripts | optional | winget `jqlang.jq` (choco `jq`) | apt `jq` |
+| OpenSSH server | remote shell into the lab box (hint only) | optional | Windows optional feature `OpenSSH.Server` | `sudo apt-get install -y openssh-server` |
+| emulator acceleration | faster emulators (KVM on Linux, Windows Hypervisor Platform) | optional | Turn Windows features on: Windows Hypervisor Platform | install KVM (`/dev/kvm`) and join the `kvm` group |
+
+`recommended` tools are the ones most labs want; `optional` ones are
+conveniences. OpenSSH server and emulator acceleration are hint only: they are
+listed with their manual command and never get a package-manager install
+command.
+
+### When it runs and when it is skipped
+
+The block runs after a successful core install, once the core install has
+finished and before the closing summary. It is skipped on `--uninstall`, in a
+sandbox (`--home DIR` different from `$HOME`), after an INCOMPLETE core install
+(a jar or launcher could not be replaced), and with `--no-suggest`.
+
+### Flags and defaults
+
+- `--suggest-tools`: offer optional companion tools after a successful install;
+  default: prompt on a TTY, hints otherwise.
+- `--no-suggest`: no companion suggestions or hints.
+- With neither flag, the default is auto: when stdin and stdout are both a TTY
+  the installer shows a numbered selection and then the exact-command
+  confirmation; in a non-TTY or unattended run (CI, pipes, a scheduled task) it
+  prints hints only, naming each missing tool, its tier and its manual command.
+
+### Safety rules
+
+- **No silent installs.** A companion is installed only after you type a
+  selection (numbers or `all`) AND answer `y`/`yes` at the exact-command
+  confirmation `Install these N tools? [y/N]`. An empty Enter, EOF, an invalid
+  selection or a decline installs nothing; `--suggest-tools` in a non-TTY run is
+  hints only. Companion answers are never read from an answers file.
+- **No third-party repo or key without saying so.** Such a repository or signing
+  key is named before it runs: for Linux Tailscale without a distro package the
+  exact command is `curl -fsSL https://tailscale.com/install.sh | sh`, and the
+  confirmation note says it runs that script and adds the `pkgs.tailscale.com`
+  apt repository and signing key.
+- **No upgrades.** The block never upgrades a tool that is already present; a
+  present tool is not listed.
+- **No removal.** `--uninstall` does not remove companion tools;
+  companions installed through this block stay on the host. Uninstall
+  removes only what Corral itself installed.
+- **Failures keep the core install.** A companion install that fails prints
+  `NOT installed: <id> - <manual command>` and lists the manual command again
+  under `Install manually later:`. It never changes the core exit code and never
+  produces an `Install INCOMPLETE` result.
+
+### `sudo` on Linux
+
+On Linux an accepted apt companion install runs `sudo apt-get install -y <pkg>`.
+The exact command, including `sudo`, is shown at the confirmation.
+`sudo` reads its own password (the installer never reads or stores one);
+when `sudo` is missing or the password is refused, the tool is reported
+`NOT installed: ...` with its manual command and the install continues.
+Windows never uses `sudo`.
+
+### Manual commands
+
+Windows (winget, with choco as a fallback):
+
+```powershell
+winget install -e --id Genymobile.scrcpy
+winget install -e --id Tailscale.Tailscale
+winget install -e --id jqlang.jq
+choco install -y scrcpy
+choco install -y tailscale
+choco install -y jq
+Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0
+```
+
+Linux (apt; the Tailscale line is only for a distro that carries the package):
+
+```sh
+sudo apt-get install -y scrcpy
+sudo apt-get install -y tailscale
+curl -fsSL https://tailscale.com/install.sh | sh
+sudo apt-get install -y android-sdk-platform-tools-common
+sudo apt-get install -y jq
+sudo apt-get install -y openssh-server
+```
+
+The official Tailscale script `curl -fsSL https://tailscale.com/install.sh | sh`
+adds the `pkgs.tailscale.com` apt repository and signing key. `adb` and
+`platform-tools` are not companions: the Android SDK's `platform-tools/adb`
+stays a preflight concern of the core install (see [Requirements](#requirements)
+and the `--adb PATH` / `--no-sdk-shim` flags under [Install](#install)). Every
+hint and offer ends with `Docs: CUTOVER.md#companion-tools`.
 
 ## Demo
 

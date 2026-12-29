@@ -78,7 +78,9 @@ per-user `CorralDaemon` Scheduled Task as `javaw.exe` (falling back to `java.exe
 session disconnect does not stop it, while a logoff still ends the logon-only task; its stdout
 and stderr (including startup refusals) append to `daemon.log` in the install home's `.corral`
 folder (`~/.corral/daemon.log` for a default install), and the installer sets the task's
-`ExecutionTimeLimit` to `PT0S` so Windows' 72-hour default cannot stop it. `install.sh --help`
+`ExecutionTimeLimit` to `PT0S` so Windows' 72-hour default cannot stop it. After a successful install
+the installer can suggest optional companion tools (scrcpy, Tailscale, Android udev rules, jq and a
+few hints); see [CUTOVER.md Companion tools](CUTOVER.md#companion-tools). `install.sh --help`
 lists the flags; [CUTOVER.md § Windows](CUTOVER.md#windows) has the Windows detail.
 
 It ends by listing what it installed and the one line this shell needs: `~/bin` has to be

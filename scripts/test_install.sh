@@ -5865,5 +5865,21 @@ check "docs: SECURITY states which install channels provenance can and cannot se
 check "docs: CUTOVER documents the sidecar file, stale semantics and that provenance never gates" bash -c \
   "grep -q 'provenance.json' '$DOCDIR/CUTOVER.md' && grep -q 'untracked' '$DOCDIR/CUTOVER.md'"
 
+# Companion tools: the CUTOVER section is the anchor the installer prints (COMPANION_DOC) and
+# the README links. These rows pin the candidate table, the two flags and defaults, the skip
+# conditions, the safety rules (no silent install, no repo without naming it, no upgrade, no
+# removal on uninstall, failures keep the core exit code), Linux sudo semantics, and adb as a
+# preflight concern rather than a companion.
+check "docs: CUTOVER has a Companion tools section naming scrcpy, Tailscale, udev rules and jq" bash -c \
+  "grep -q '^## Companion tools' '$DOCDIR/CUTOVER.md' && grep -qF 'Genymobile.scrcpy' '$DOCDIR/CUTOVER.md' && grep -qF 'android-sdk-platform-tools-common' '$DOCDIR/CUTOVER.md' && grep -qF 'Tailscale.Tailscale' '$DOCDIR/CUTOVER.md' && grep -qF 'jqlang.jq' '$DOCDIR/CUTOVER.md' && grep -qF 'tailscale.com/install.sh' '$DOCDIR/CUTOVER.md'"
+check "docs: CUTOVER companion section states no silent installs, no repo without saying so, and uninstall leaves companions" bash -c \
+  "grep -qF 'No silent installs' '$DOCDIR/CUTOVER.md' && grep -qF 'Install these N tools? [y/N]' '$DOCDIR/CUTOVER.md' && grep -qF 'never read from an answers file' '$DOCDIR/CUTOVER.md' && grep -qF 'named before it runs' '$DOCDIR/CUTOVER.md' && grep -qF 'pkgs.tailscale.com' '$DOCDIR/CUTOVER.md' && grep -qF 'never upgrades a tool that is already present' '$DOCDIR/CUTOVER.md' && grep -qF 'does not remove companion tools' '$DOCDIR/CUTOVER.md' && grep -qF 'companions installed through this block stay' '$DOCDIR/CUTOVER.md' && grep -qF 'never changes the core exit code' '$DOCDIR/CUTOVER.md' && grep -qF 'Install INCOMPLETE' '$DOCDIR/CUTOVER.md'"
+check "docs: CUTOVER companion section gives both flags, the auto default, skip conditions and Linux sudo semantics" bash -c \
+  "grep -qF -- '--suggest-tools' '$DOCDIR/CUTOVER.md' && grep -qF -- '--no-suggest' '$DOCDIR/CUTOVER.md' && grep -qF 'default: prompt on a TTY, hints otherwise' '$DOCDIR/CUTOVER.md' && grep -qF 'stdin and stdout' '$DOCDIR/CUTOVER.md' && grep -qF 'sandbox (' '$DOCDIR/CUTOVER.md' && grep -qF -- '--home DIR' '$DOCDIR/CUTOVER.md' && grep -qF -- '--uninstall' '$DOCDIR/CUTOVER.md' && grep -qF 'reads its own password' '$DOCDIR/CUTOVER.md' && grep -qF 'Windows never uses \`sudo\`' '$DOCDIR/CUTOVER.md' && grep -qF 'stays a preflight concern of the core install' '$DOCDIR/CUTOVER.md' && grep -qF 'not companions' '$DOCDIR/CUTOVER.md'"
+check "docs: README links the companion section" \
+  grep -qF '](CUTOVER.md#companion-tools)' "$DOCDIR/README.md"
+check "docs: README says the installer can suggest optional companion tools after a successful install" bash -c \
+  "grep -qF 'suggest optional companion tools' '$DOCDIR/README.md' && grep -qF 'After a successful install' '$DOCDIR/README.md' && grep -qF 'scrcpy, Tailscale' '$DOCDIR/README.md'"
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 exit "$fail"

@@ -239,6 +239,7 @@ class AccessControl(
                 path == "/ws/events" -> RouteRule(Capability.POOL_READ)
                 path == "/api/whoami" -> RouteRule(Capability.PRINCIPAL)
                 path == "/api/config" -> RouteRule(Capability.CONFIG_READ)
+                path == "/api/machines" -> RouteRule(Capability.MACHINE_ADMIN)
                 path == "/api/devices" || path == "/api/status" || path == "/api/doctor" ||
                     path == "/api/queue" || path == "/api/check" || path == "/api/emulators" ||
                     path == "/api/update" -> RouteRule(Capability.POOL_READ)
@@ -250,6 +251,9 @@ class AccessControl(
             }
             "POST" -> when {
                 path == "/mcp" -> RouteRule(Capability.MCP)
+                path == "/api/machines" -> RouteRule(Capability.MACHINE_ADMIN)
+                segments.size == 3 && segments[0] == "api" && segments[1] == "machines" ->
+                    RouteRule(Capability.MACHINE_ADMIN)
                 path == "/api/leases" -> RouteRule(Capability.LEASE_WRITE)
                 segments.size == 5 && segments[0] == "api" && segments[1] == "leases" &&
                     segments[2] == "tickets" && segments[4] == "poll" -> RouteRule(Capability.LEASE_WRITE)
@@ -265,6 +269,8 @@ class AccessControl(
             }
             "DELETE" -> when {
                 path == "/mcp" -> RouteRule(Capability.MCP)
+                segments.size == 3 && segments[0] == "api" && segments[1] == "machines" ->
+                    RouteRule(Capability.MACHINE_ADMIN)
                 segments.size == 4 && segments[0] == "api" && segments[1] == "leases" &&
                     segments[2] == "tickets" -> RouteRule(Capability.LEASE_WRITE)
                 segments.size == 3 && segments[0] == "api" && segments[1] == "leases" ->

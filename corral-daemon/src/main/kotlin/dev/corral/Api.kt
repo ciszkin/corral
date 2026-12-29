@@ -106,6 +106,14 @@ import kotlinx.serialization.json.decodeFromJsonElement
 
 @Serializable data class ConfigErrors(val errors: List<String>)
 
+@OptIn(ExperimentalSerializationApi::class)
+@Serializable data class MachineResponse(val name: String, val ip: String, val role: String,
+    @EncodeDefault val enabled: Boolean = true, @EncodeDefault val created: String = "",
+    @EncodeDefault val hostname: String = "", @EncodeDefault val note: String = "")
+
+@Serializable data class MachineUpsertRequest(val name: String? = null, val ip: String? = null,
+    val role: String? = null, val note: String? = null, val enabled: Boolean? = null)
+
 @Serializable data class DoctorLayer(val layer: String, val status: String, val detail: String)
 
 @Serializable data class DoctorResponse(val adb: String, val layers: List<DoctorLayer>)
@@ -143,10 +151,17 @@ class AppEnv(
      * never in the environment.
      */
     val access: AccessControl? = null,
+    /**
+     * The `whitelist.d` directory the machines API reads and writes. Production uses
+     * [Whitelist.defaultDir] (the same default [AccessControl] reads), while tests pass a temp
+     * directory and give that same directory to [AccessControl] so API writes and auth reloads
+     * agree; the gate never opens the real HOME in a test.
+     */
+    val whitelistDir: Path = Whitelist.defaultDir(),
 )
 
 /** Any control char (C0 + DEL) smuggled into a value could inject lines or corrupt env/rules files. */
-private fun String.hasControlChars() = any { it < ' ' || it == '\u007F' }
+internal fun String.hasControlChars() = any { it < ' ' || it == '\u007F' }
 
 /**
  * Serial(s) of [avd]'s live instances. The monitor tags a pool entry with its avd only after
@@ -229,7 +244,7 @@ private fun originAllowed(
 }
 
 /** Refuses, with a 403, a browser Origin that is not local on the request's port; true when refused. */
-private suspend fun ApplicationCall.rejectsForeignOrigin(
+internal suspend fun ApplicationCall.rejectsForeignOrigin(
     hosts: HostAllowList = HostAllowList.loopbackOnly,
 ): Boolean {
     if (originAllowed(request.header(HttpHeaders.Origin), request.header(HttpHeaders.Host), hosts)) return false
@@ -293,6 +308,7 @@ internal fun Application.corralModule(env: AppEnv, hosts: HostAllowList = HostAl
         }
     })
     routing {
+        machinesRoutes(env, hosts)
         webSocket("/ws/events") {
             val ev = env.events
                 ?: run { close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "corral: events not configured")); return@webSocket }

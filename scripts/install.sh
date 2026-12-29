@@ -388,6 +388,77 @@ companion_present() {
   esac
 }
 
+# companion_source: the package manager the interactive path offers, platform-aware. Windows:
+# winget when it answers --version, else choco when present; POSIX: apt-get when present. Never
+# crosses platforms and never names a manager that is not on PATH. Prints one word.
+companion_source() {
+  if [[ $IS_WINDOWS -eq 1 ]]; then
+    if command -v winget >/dev/null 2>&1 && winget --version >/dev/null 2>&1; then
+      echo winget
+    elif command -v choco >/dev/null 2>&1; then
+      echo choco
+    else
+      echo none
+    fi
+  else
+    if command -v apt-get >/dev/null 2>&1; then
+      echo apt-get
+    else
+      echo none
+    fi
+  fi
+}
+
+# companion_install_cmd <id> <source>: the exact command line for one selectable candidate.
+# Prints nothing and returns 1 for hint-only ids and unsupported pairs. On apt, Tailscale prefers
+# the distro package when apt-cache reports a candidate, else the official install script.
+companion_install_cmd() {
+  local id="$1" src="$2"
+  case "$id" in
+    scrcpy|tailscale|jq|udev-rules) ;;
+    *) return 1;;
+  esac
+  case "$src" in
+    winget)
+      case "$id" in
+        scrcpy) echo 'winget install -e --id Genymobile.scrcpy --accept-source-agreements --accept-package-agreements';;
+        tailscale) echo 'winget install -e --id Tailscale.Tailscale --accept-source-agreements --accept-package-agreements';;
+        jq) echo 'winget install -e --id jqlang.jq --accept-source-agreements --accept-package-agreements';;
+        *) return 1;;
+      esac;;
+    choco)
+      case "$id" in
+        scrcpy|tailscale|jq) echo "choco install -y $id";;
+        *) return 1;;
+      esac;;
+    apt-get)
+      case "$id" in
+        scrcpy) echo 'sudo apt-get install -y scrcpy';;
+        jq) echo 'sudo apt-get install -y jq';;
+        udev-rules) echo 'sudo apt-get install -y android-sdk-platform-tools-common';;
+        tailscale)
+          local out line cand=""
+          out=$(apt-cache policy tailscale 2>/dev/null || true)
+          while IFS= read -r line; do
+            case "$line" in
+              *Candidate:*)
+                cand=${line#*Candidate:}
+                cand=${cand#"${cand%%[![:space:]]*}"}
+                cand=${cand%"${cand##*[![:space:]]}"}
+                break;;
+            esac
+          done <<< "$out"
+          if [[ -n "$cand" && "$cand" != "(none)" ]]; then
+            echo 'sudo apt-get install -y tailscale'
+          else
+            echo 'curl -fsSL https://tailscale.com/install.sh | sh'
+          fi;;
+        *) return 1;;
+      esac;;
+    *) return 1;;
+  esac
+}
+
 # Hints-only body: the non-interactive / unattended output (no prompt, no package-manager call).
 companions_hints() {
   local id name benefit rec opt manual tier
@@ -409,12 +480,184 @@ companions_hints() {
   echo "Docs: $COMPANION_DOC"
 }
 
+# companions_interactive: the TTY path. Numbered list of not-present selectable candidates, one
+# prompt for numbers or all, then every exact command is shown and confirmed with y/yes before
+# anything runs. Bare Enter, EOF, invalid input and anything but y/yes install nothing. Always
+# returns 0 so the installer's exit status is unchanged.
+companions_interactive() {
+  local src id name benefit rec opt manual tier i j
+  local has_mgr=0
+  local sel_ids=() sel_names=() sel_benefits=() sel_tiers=() sel_manuals=()
+  local hint_lines=() cand_ids=() cand_manuals=()
+  src=$(companion_source)
+  [[ "$src" != none ]] && has_mgr=1
+
+  echo
+  echo "==> Optional companion tools - Corral works without them"
+  while IFS='|' read -r id name benefit rec opt manual; do
+    [[ -n "$id" ]] || continue
+    companion_present "$id" && continue
+    if [[ -n "$rec" ]]; then tier=recommended; else tier=optional; fi
+    cand_ids+=("$id"); cand_manuals+=("$manual")
+    if [[ "$id" == openssh-server || "$id" == emulator-accel || $has_mgr -eq 0 ]]; then
+      hint_lines+=("  $name - $benefit [$tier]")
+    else
+      local usable=0
+      case "$src:$id" in
+        winget:scrcpy|winget:tailscale|winget:jq) usable=1;;
+        choco:scrcpy|choco:tailscale|choco:jq) usable=1;;
+        apt-get:scrcpy|apt-get:tailscale|apt-get:udev-rules|apt-get:jq) usable=1;;
+      esac
+      if [[ $usable -eq 1 ]]; then
+        sel_ids+=("$id"); sel_names+=("$name"); sel_benefits+=("$benefit"); sel_tiers+=("$tier"); sel_manuals+=("$manual")
+      else
+        hint_lines+=("  $name - $benefit [$tier] - hint only: $manual")
+      fi
+    fi
+  done < <(companion_candidates)
+
+  if [[ $has_mgr -eq 0 ]]; then
+    for ((i=0; i<${#hint_lines[@]}; i++)); do echo "${hint_lines[$i]}"; done
+    echo "No supported package manager found on this host (Windows: winget or choco; Linux: apt-get)."
+    echo
+    echo "Install manually later:"
+    for ((i=0; i<${#cand_manuals[@]}; i++)); do echo "  ${cand_manuals[$i]}"; done
+    echo "Docs: $COMPANION_DOC"
+    return 0
+  fi
+
+  if [[ ${#sel_ids[@]} -eq 0 ]]; then
+    for ((i=0; i<${#hint_lines[@]}; i++)); do echo "${hint_lines[$i]}"; done
+    echo
+    echo "Install manually later:"
+    for ((i=0; i<${#cand_manuals[@]}; i++)); do echo "  ${cand_manuals[$i]}"; done
+    echo "Docs: $COMPANION_DOC"
+    return 0
+  fi
+
+  for ((i=0; i<${#sel_ids[@]}; i++)); do
+    echo "  $((i+1))) ${sel_names[$i]} - ${sel_benefits[$i]} [${sel_tiers[$i]}] (${src})"
+  done
+  for ((i=0; i<${#hint_lines[@]}; i++)); do echo "${hint_lines[$i]}"; done
+
+  # Selection grammar: empty/EOF = none; all = every selectable candidate; otherwise comma/space
+  # separated 1-based numbers. Invalid input gets one re-ask, then none.
+  local ans="" chosen=() attempt tok n seen ok line_tokens ordered=()
+  for attempt in 1 2; do
+    printf 'Select companion tools to install (numbers, or all; Enter for none): '
+    IFS= read -r ans || ans=""
+    ans=${ans#"${ans%%[![:space:]]*}"}
+    ans=${ans%"${ans##*[![:space:]]}"}
+    chosen=()
+    [[ -z "$ans" ]] && break
+    if [[ "$ans" == all ]]; then
+      for ((i=0; i<${#sel_ids[@]}; i++)); do chosen+=("$i"); done
+      break
+    fi
+    ok=1
+    line_tokens=${ans//,/ }
+    for tok in $line_tokens; do
+      case "$tok" in
+        ''|*[!0-9]*) ok=0; break;;
+      esac
+      if [[ ${#tok} -gt 6 ]]; then ok=0; break; fi
+      n=$((10#$tok))
+      if [[ $n -lt 1 || $n -gt ${#sel_ids[@]} ]]; then ok=0; break; fi
+      seen=0
+      for ((j=0; j<${#chosen[@]}; j++)); do
+        [[ ${chosen[$j]} -eq $((n-1)) ]] && seen=1
+      done
+      [[ $seen -eq 0 ]] && chosen+=("$((n-1))")
+    done
+    if [[ $ok -eq 1 && ${#chosen[@]} -gt 0 ]]; then break; fi
+    chosen=()
+    if [[ $attempt -eq 1 ]]; then
+      echo "Not a valid selection: enter numbers between 1 and ${#sel_ids[@]}, or all."
+    fi
+  done
+
+  if [[ ${#chosen[@]} -eq 0 ]]; then
+    echo
+    echo "Install manually later:"
+    for ((i=0; i<${#cand_manuals[@]}; i++)); do echo "  ${cand_manuals[$i]}"; done
+    echo "Docs: $COMPANION_DOC"
+    return 0
+  fi
+
+  for ((i=0; i<${#sel_ids[@]}; i++)); do
+    seen=0
+    for ((j=0; j<${#chosen[@]}; j++)); do
+      [[ ${chosen[$j]} -eq $i ]] && seen=1
+    done
+    [[ $seen -eq 1 ]] && ordered+=("$i")
+  done
+
+  local sel_cmds=() sel_cmd_ids=() sel_cmd_manuals=() cmd
+  for ((i=0; i<${#ordered[@]}; i++)); do
+    j=${ordered[$i]}
+    id=${sel_ids[$j]}
+    cmd=$(companion_install_cmd "$id" "$src") || continue
+    [[ -n "$cmd" ]] || continue
+    sel_cmd_ids+=("$id"); sel_cmds+=("$cmd"); sel_cmd_manuals+=("${sel_manuals[$j]}")
+  done
+  if [[ ${#sel_cmds[@]} -eq 0 ]]; then
+    echo
+    echo "Install manually later:"
+    for ((i=0; i<${#cand_manuals[@]}; i++)); do echo "  ${cand_manuals[$i]}"; done
+    echo "Docs: $COMPANION_DOC"
+    return 0
+  fi
+
+  echo
+  echo "Commands to run:"
+  for ((i=0; i<${#sel_cmds[@]}; i++)); do
+    echo "  ${sel_cmds[$i]}"
+    if [[ "${sel_cmd_ids[$i]}" == tailscale && "$src" == apt-get && "${sel_cmds[$i]}" == *"tailscale.com/install.sh"* ]]; then
+      echo "    note: runs https://tailscale.com/install.sh, which adds the pkgs.tailscale.com apt repository and signing key"
+    fi
+  done
+  printf 'Install these %d tools? [y/N] ' "${#sel_cmds[@]}"
+  IFS= read -r ans || ans=""
+  ans=${ans#"${ans%%[![:space:]]*}"}
+  ans=${ans%"${ans##*[![:space:]]}"}
+  ans=${ans,,}
+  if [[ "$ans" != y && "$ans" != yes ]]; then
+    echo
+    echo "Install manually later:"
+    for ((i=0; i<${#cand_manuals[@]}; i++)); do echo "  ${cand_manuals[$i]}"; done
+    echo "Docs: $COMPANION_DOC"
+    return 0
+  fi
+
+  echo
+  local installed_list=" "
+  for ((i=0; i<${#sel_cmds[@]}; i++)); do
+    if bash -c "${sel_cmds[$i]}"; then
+      installed_list="${installed_list}${sel_cmd_ids[$i]} "
+    else
+      echo "NOT installed: ${sel_cmd_ids[$i]} - ${sel_cmd_manuals[$i]}"
+    fi
+  done
+  echo
+  echo "Install manually later:"
+  for ((i=0; i<${#cand_ids[@]}; i++)); do
+    [[ "$installed_list" == *" ${cand_ids[$i]} "* ]] && continue
+    echo "  ${cand_manuals[$i]}"
+  done
+  echo "Docs: $COMPANION_DOC"
+  return 0
+}
+
 # suggest_companions: the optional post-install block. Skipped on --uninstall, in a sandbox
 # (--home DIR different from $HOME), with --no-suggest, and after an INCOMPLETE core install.
 suggest_companions() {
   [[ $UNINSTALL -eq 1 || $SANDBOX -eq 1 || $SUGGEST == off ]] && return 0
   [[ ${JAR_FAILED:-0} -eq 1 || ${UI_JAR_FAILED:-0} -eq 1 || ${UI_LAUNCHER_FAILED:-0} -eq 1 || ${CLIENT_JAR_FAILED:-0} -eq 1 ]] && return 0
-  companions_hints
+  if [[ -t 0 && -t 1 && "$SUGGEST" != off ]]; then
+    companions_interactive
+  else
+    companions_hints
+  fi
   return 0
 }
 

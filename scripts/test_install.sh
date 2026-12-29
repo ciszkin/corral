@@ -5360,6 +5360,328 @@ dump_on_fail "$rc_c3" "$TMP/c3.log"
 check "companions: uninstall prints no companion block" bash -c \
   "[ '$rc_c3' -eq 0 ] && ! grep -q 'Optional companion tools' '$TMP/c3.log'"
 
+# ===== companions: Task 2 interactive selection, exact-command confirmation, install execution =====
+# Package-manager stubs: each logs "<argv0> <args>" to $TMP/pkg.log on invocation (created lazily,
+# so the Task-1 row above can still prove no package manager was touched). sudo execs its argv so
+# "sudo apt-get ..." reaches the apt-get stub. apt-cache reports a Tailscale candidate only with
+# APT_HAS_TAILSCALE=1; apt-get fails on APT_FAIL=1; winget answers --version unless WINGET_FAIL=1.
+PKG_STUB="$TMP/pkgstub"; mkdir -p "$PKG_STUB"
+cat > "$PKG_STUB/winget" <<EOF
+#!/bin/sh
+echo "\$0 \$*" >> "$TMP/pkg.log"
+if [ "\$1" = "--version" ] && [ "\${WINGET_FAIL:-0}" = 1 ]; then exit 1; fi
+if [ "\$1" = "--version" ]; then echo "v1.0.0"; fi
+exit 0
+EOF
+cat > "$PKG_STUB/choco" <<EOF
+#!/bin/sh
+echo "\$0 \$*" >> "$TMP/pkg.log"
+exit 0
+EOF
+cat > "$PKG_STUB/apt-get" <<EOF
+#!/bin/sh
+echo "\$0 \$*" >> "$TMP/pkg.log"
+if [ "\${APT_FAIL:-0}" = 1 ]; then echo "apt-get: simulated failure" >&2; exit 1; fi
+exit 0
+EOF
+cat > "$PKG_STUB/apt-cache" <<EOF
+#!/bin/sh
+echo "\$0 \$*" >> "$TMP/pkg.log"
+if [ "\${APT_HAS_TAILSCALE:-0}" = 1 ]; then
+  printf '%s\n' 'tailscale:' '  Installed: (none)' '  Candidate: 1.70.0'
+else
+  printf '%s\n' 'tailscale:' '  Installed: (none)' '  Candidate: (none)'
+fi
+exit 0
+EOF
+cat > "$PKG_STUB/sudo" <<EOF
+#!/bin/sh
+echo "\$0 \$*" >> "$TMP/pkg.log"
+exec "\$@"
+EOF
+cat > "$PKG_STUB/curl" <<EOF
+#!/bin/sh
+echo "\$0 \$*" >> "$TMP/pkg.log"
+echo "curl-stub-ran" >&2
+exit 0
+EOF
+chmod +x "$PKG_STUB/winget" "$PKG_STUB/choco" "$PKG_STUB/apt-get" "$PKG_STUB/apt-cache" "$PKG_STUB/sudo" "$PKG_STUB/curl"
+# apt-get alone on PATH: proves a Windows-branch host never falls back to a Linux package manager.
+APT_ONLY="$TMP/aptonly"; mkdir -p "$APT_ONLY"; cp "$PKG_STUB/apt-get" "$APT_ONLY/apt-get"; chmod +x "$APT_ONLY/apt-get"
+# A present scrcpy stub: logging it proves a present tool is never listed and never reinstalled.
+SC_STUB="$TMP/scrcpystub"; mkdir -p "$SC_STUB"
+cat > "$SC_STUB/scrcpy" <<EOF
+#!/bin/sh
+echo "\$0 \$*" >> "$TMP/pkg.log"
+exit 0
+EOF
+chmod +x "$SC_STUB/scrcpy"
+# A bare PATH for the direct function rows: bash and cat wrappers only, so the host's apt-get,
+# winget, tailscale, scrcpy and jq never leak into the candidate list or the logged argv.
+CP_BIN="$TMP/cmpbin"; mkdir -p "$CP_BIN"
+CP_REAL_BASH=$(command -v bash); CP_REAL_CAT=$(command -v cat)
+printf '#!/bin/sh\nexec %s "$@"\n' "$CP_REAL_BASH" > "$CP_BIN/bash"
+printf '#!/bin/sh\nexec %s "$@"\n' "$CP_REAL_CAT" > "$CP_BIN/cat"
+chmod +x "$CP_BIN/bash" "$CP_BIN/cat"
+# The companion functions extracted from install.sh (no installer run, no package call) so the
+# interactive logic is covered on hosts without script(1) too.
+CP_FUNCS="$TMP/companion-funcs.sh"
+awk '/^COMPANION_DOC=/{print} /^(trim_ws|companions?_[a-z_]+)\(\) \{/{f=1} f{print} f&&/^}/{f=0}' "$SRC/install.sh" > "$CP_FUNCS"
+cp_direct() { # cp_direct <windows 0|1> <path> <input> <log> [env assignments...]
+  local win="$1" cpath="$2" input="$3" log="$4"; shift 4
+  printf '%s' "$input" | env PATH="$cpath" HOME="$TMPHOME" IS_WINDOWS="$win" COMPANION_DOC="CUTOVER.md#companion-tools" "$@" \
+    "$CP_REAL_BASH" -c '. "$1"; companions_interactive' _ "$CP_FUNCS" >"$log" 2>&1
+}
+cp_has_udev_rules() {
+  local f
+  for f in /etc/udev/rules.d/51-android.rules /usr/lib/udev/rules.d/51-android.rules \
+           /lib/udev/rules.d/51-android.rules /run/udev/rules.d/51-android.rules; do
+    [ -e "$f" ] && return 0
+  done
+  return 1
+}
+
+# --- direct function rows: source detection and exact command mapping ---
+src_w=$(env PATH="$PKG_STUB:$CP_BIN" HOME="$TMPHOME" IS_WINDOWS=1 WINGET_FAIL=0 "$CP_REAL_BASH" -c '. "$1"; companion_source' _ "$CP_FUNCS")
+src_wc=$(env PATH="$PKG_STUB:$CP_BIN" HOME="$TMPHOME" IS_WINDOWS=1 WINGET_FAIL=1 "$CP_REAL_BASH" -c '. "$1"; companion_source' _ "$CP_FUNCS")
+src_wn=$(env PATH="$CP_BIN" HOME="$TMPHOME" IS_WINDOWS=1 "$CP_REAL_BASH" -c '. "$1"; companion_source' _ "$CP_FUNCS")
+src_wa=$(env PATH="$APT_ONLY:$CP_BIN" HOME="$TMPHOME" IS_WINDOWS=1 "$CP_REAL_BASH" -c '. "$1"; companion_source' _ "$CP_FUNCS")
+src_l=$(env PATH="$PKG_STUB:$CP_BIN" HOME="$TMPHOME" IS_WINDOWS=0 "$CP_REAL_BASH" -c '. "$1"; companion_source' _ "$CP_FUNCS")
+src_ln=$(env PATH="$CP_BIN" HOME="$TMPHOME" IS_WINDOWS=0 "$CP_REAL_BASH" -c '. "$1"; companion_source' _ "$CP_FUNCS")
+src_lw=$(env PATH="$PKG_STUB:$CP_BIN" HOME="$TMPHOME" IS_WINDOWS=0 WINGET_FAIL=1 "$CP_REAL_BASH" -c '. "$1"; companion_source' _ "$CP_FUNCS")
+check "companions: companion_source is winget/choco/none on Windows and apt-get/none on Linux (direct)" bash -c \
+  "[ '$src_w' = winget ] && [ '$src_wc' = choco ] && [ '$src_wn' = none ] && [ '$src_wa' = none ] && [ '$src_l' = apt-get ] && [ '$src_ln' = none ] && [ '$src_lw' = apt-get ]"
+
+cmd_out=$(env PATH="$PKG_STUB:$CP_BIN" HOME="$TMPHOME" APT_HAS_TAILSCALE=0 "$CP_REAL_BASH" -c '
+. "$1"
+for pair in "scrcpy winget" "tailscale winget" "jq winget" "scrcpy choco" "tailscale choco" "jq choco" "scrcpy apt-get" "jq apt-get" "udev-rules apt-get" "tailscale apt-get"; do
+  set -- $pair
+  printf "%s|%s|%s\n" "$1" "$2" "$(companion_install_cmd "$1" "$2")"
+done
+for id in openssh-server emulator-accel; do
+  out=$(companion_install_cmd "$id" winget); rc=$?
+  printf "%s|winget|rc=%s|%s\n" "$id" "$rc" "$out"
+done
+for pair in "udev-rules winget" "udev-rules choco" "scrcpy none" "bogus apt-get"; do
+  set -- $pair
+  out=$(companion_install_cmd "$1" "$2"); rc=$?
+  printf "%s|%s|rc=%s|%s\n" "$1" "$2" "$rc" "$out"
+done
+' _ "$CP_FUNCS")
+cat > "$TMP/cmd-expected" <<'EOF'
+scrcpy|winget|winget install -e --id Genymobile.scrcpy --accept-source-agreements --accept-package-agreements
+tailscale|winget|winget install -e --id Tailscale.Tailscale --accept-source-agreements --accept-package-agreements
+jq|winget|winget install -e --id jqlang.jq --accept-source-agreements --accept-package-agreements
+scrcpy|choco|choco install -y scrcpy
+tailscale|choco|choco install -y tailscale
+jq|choco|choco install -y jq
+scrcpy|apt-get|sudo apt-get install -y scrcpy
+jq|apt-get|sudo apt-get install -y jq
+udev-rules|apt-get|sudo apt-get install -y android-sdk-platform-tools-common
+tailscale|apt-get|curl -fsSL https://tailscale.com/install.sh | sh
+openssh-server|winget|rc=1|
+emulator-accel|winget|rc=1|
+udev-rules|winget|rc=1|
+udev-rules|choco|rc=1|
+scrcpy|none|rc=1|
+bogus|apt-get|rc=1|
+EOF
+printf '%s\n' "$cmd_out" > "$TMP/cmd-out"
+check "companions: companion_install_cmd prints exact winget/choco/apt commands and never hint-only ids (direct)" cmp -s "$TMP/cmd-expected" "$TMP/cmd-out"
+ts_apt=$(env PATH="$PKG_STUB:$CP_BIN" HOME="$TMPHOME" APT_HAS_TAILSCALE=1 "$CP_REAL_BASH" -c '. "$1"; companion_install_cmd tailscale apt-get' _ "$CP_FUNCS")
+check "companions: Linux Tailscale commands prefer the apt package when apt-cache reports a candidate (direct)" test "$ts_apt" = "sudo apt-get install -y tailscale"
+
+# --- direct interactive rows: the same logic PTY rows exercise, runnable without script(1) ---
+rm -f "$TMP/pkg.log"
+cp_direct 0 "$PKG_STUB:$CP_BIN" $'\n' "$TMP/ct-empty.log" APT_HAS_TAILSCALE=0; rc_cte=$?
+check "companions: empty Enter installs nothing and prints manual commands (direct)" bash -c \
+  "[ '$rc_cte' -eq 0 ] && grep -qF 'Optional companion tools' '$TMP/ct-empty.log' && grep -qF 'scrcpy - console live view [recommended] (apt-get)' '$TMP/ct-empty.log' && grep -qF 'Android udev rules' '$TMP/ct-empty.log' && grep -qF 'Install manually later:' '$TMP/ct-empty.log' && grep -qF 'sudo apt-get install -y scrcpy' '$TMP/ct-empty.log' && grep -qF 'CUTOVER.md#companion-tools' '$TMP/ct-empty.log' && [ ! -s '$TMP/pkg.log' ]"
+
+rm -f "$TMP/pkg.log"
+cp_direct 1 "$PKG_STUB:$CP_BIN" $'1\ny\n' "$TMP/ct-winy.log"; rc_ctwy=$?
+check "companions: select 1 + y runs the exact winget argv on the Windows branch (direct)" bash -c \
+  "[ '$rc_ctwy' -eq 0 ] && grep -qF 'winget install -e --id Genymobile.scrcpy --accept-source-agreements --accept-package-agreements' '$TMP/pkg.log' && grep -qF 'Install these 1 tools?' '$TMP/ct-winy.log'"
+
+rm -f "$TMP/pkg.log"
+cp_direct 0 "$PKG_STUB:$CP_BIN" $'1\nn\n' "$TMP/ct-decline.log" APT_HAS_TAILSCALE=0; rc_ctd=$?
+check "companions: selected tool + n at the confirmation runs nothing (direct)" bash -c \
+  "[ '$rc_ctd' -eq 0 ] && grep -qF 'sudo apt-get install -y scrcpy' '$TMP/ct-decline.log' && grep -qF 'Install these 1 tools?' '$TMP/ct-decline.log' && [ ! -s '$TMP/pkg.log' ]"
+
+rm -f "$TMP/pkg.log"
+cp_direct 0 "$SC_STUB:$PKG_STUB:$CP_BIN" $'\n' "$TMP/ct-present.log" APT_HAS_TAILSCALE=0; rc_ctp=$?
+check "companions: already-present scrcpy is not listed and never reinstalled (direct)" bash -c \
+  "[ '$rc_ctp' -eq 0 ] && ! grep -qF 'console live view' '$TMP/ct-present.log' && [ ! -s '$TMP/pkg.log' ]"
+
+rm -f "$TMP/pkg.log"
+cp_direct 0 "$CP_BIN" $'\n' "$TMP/ct-nopkg.log"; rc_ctn=$?
+check "companions: no package manager found lists manual commands only (direct)" bash -c \
+  "[ '$rc_ctn' -eq 0 ] && grep -qF 'No supported package manager found' '$TMP/ct-nopkg.log' && grep -qF 'sudo apt-get install -y scrcpy' '$TMP/ct-nopkg.log' && grep -qF 'Install manually later:' '$TMP/ct-nopkg.log' && ! grep -qF 'Install these' '$TMP/ct-nopkg.log' && [ ! -e '$TMP/pkg.log' ]"
+
+rm -f "$TMP/pkg.log"
+cp_direct 0 "$PKG_STUB:$CP_BIN" $'1\ny\n' "$TMP/ct-fail.log" APT_HAS_TAILSCALE=0 APT_FAIL=1; rc_ctf=$?
+check "companions: apt-get failure prints NOT installed and keeps exit 0 (direct)" bash -c \
+  "[ '$rc_ctf' -eq 0 ] && grep -qF 'NOT installed: scrcpy - sudo apt-get install -y scrcpy' '$TMP/ct-fail.log' && grep -qF 'Install manually later:' '$TMP/ct-fail.log' && grep -qF 'sudo apt-get install -y scrcpy' '$TMP/ct-fail.log'"
+
+rm -f "$TMP/pkg.log"
+cp_direct 0 "$PKG_STUB:$CP_BIN" $'2\ny\n' "$TMP/ct-tail.log" APT_HAS_TAILSCALE=0; rc_ctt=$?
+ct_note=$(grep -nF 'pkgs.tailscale.com' "$TMP/ct-tail.log" | head -n 1 | cut -d: -f1)
+ct_run=$(grep -nF 'curl-stub-ran' "$TMP/ct-tail.log" | head -n 1 | cut -d: -f1)
+check "companions: Linux confirmation for Tailscale names the official script URL and the apt repo + key before running (direct)" bash -c \
+  "[ '$rc_ctt' -eq 0 ] && grep -qF 'https://tailscale.com/install.sh' '$TMP/ct-tail.log' && grep -qF 'apt repository' '$TMP/ct-tail.log' && grep -qF 'signing key' '$TMP/ct-tail.log' && [ -n '$ct_note' ] && [ -n '$ct_run' ] && [ '$ct_note' -lt '$ct_run' ] && grep -qF 'curl -fsSL https://tailscale.com/install.sh' '$TMP/pkg.log'"
+
+rm -f "$TMP/pkg.log"
+cp_direct 0 "$PKG_STUB:$CP_BIN" $'2\ny\n' "$TMP/ct-tailapt.log" APT_HAS_TAILSCALE=1; rc_ctta=$?
+check "companions: Linux Tailscale uses the apt package when apt-cache reports a candidate (direct)" bash -c \
+  "[ '$rc_ctta' -eq 0 ] && grep -qF 'sudo apt-get install -y tailscale' '$TMP/pkg.log' && ! grep -qF 'pkgs.tailscale.com' '$TMP/ct-tailapt.log'"
+
+if cp_has_udev_rules; then
+  echo "skip companions: host already has Android udev rules; the udev listing row has no case here" >&2
+else
+  cp_direct 0 "$PKG_STUB:$CP_BIN" $'\n' "$TMP/ct-udev-linux.log" APT_HAS_TAILSCALE=0; rc_cul=$?
+  cp_direct 1 "$PKG_STUB:$CP_BIN" $'\n' "$TMP/ct-udev-win.log"; rc_cuw=$?
+  check "companions: udev-rules is offered on Linux and absent on the MINGW branch (direct)" bash -c \
+    "[ '$rc_cul' -eq 0 ] && [ '$rc_cuw' -eq 0 ] && grep -qF 'Android udev rules' '$TMP/ct-udev-linux.log' && ! grep -qF 'udev' '$TMP/ct-udev-win.log'"
+fi
+
+rm -f "$TMP/pkg.log"
+cp_direct 1 "$PKG_STUB:$CP_BIN" $'1\ny\n' "$TMP/ct-winrun.log"; rc_ctwr=$?
+check "companions: Windows branch never invokes sudo or apt-get (direct)" bash -c \
+  "[ '$rc_ctwr' -eq 0 ] && grep -qF 'winget install -e --id Genymobile.scrcpy' '$TMP/pkg.log' && ! grep -qE '/(sudo|apt-get)( |\$)' '$TMP/pkg.log' && ! grep -qF 'sudo apt-get' '$TMP/ct-winrun.log'"
+
+rm -f "$TMP/pkg.log"
+cp_direct 1 "$PKG_STUB:$CP_BIN" $'all\ny\n' "$TMP/ct-all.log"; rc_cta=$?
+check "companions: all selects every selectable candidate, never the hint-only ids (direct)" bash -c \
+  "[ '$rc_cta' -eq 0 ] && grep -qF 'Install these 3 tools?' '$TMP/ct-all.log' && grep -qF 'winget install -e --id Genymobile.scrcpy' '$TMP/pkg.log' && grep -qF 'winget install -e --id Tailscale.Tailscale' '$TMP/pkg.log' && grep -qF 'winget install -e --id jqlang.jq' '$TMP/pkg.log'"
+
+rm -f "$TMP/pkg.log"
+cp_direct 1 "$PKG_STUB:$CP_BIN" $'1, 3\ny\n' "$TMP/ct-comma.log"; rc_ctc=$?
+check "companions: comma/space numbers select just those tools in list order (direct)" bash -c \
+  "[ '$rc_ctc' -eq 0 ] && grep -qF 'Install these 2 tools?' '$TMP/ct-comma.log' && grep -qF 'winget install -e --id Genymobile.scrcpy' '$TMP/pkg.log' && grep -qF 'winget install -e --id jqlang.jq' '$TMP/pkg.log' && ! grep -qF 'Tailscale.Tailscale' '$TMP/pkg.log'"
+
+rm -f "$TMP/pkg.log"
+cp_direct 0 "$PKG_STUB:$CP_BIN" $'bogus\n1\ny\n' "$TMP/ct-reask.log" APT_HAS_TAILSCALE=0; rc_ctr=$?
+check "companions: invalid input re-asks once and then accepts a valid number (direct)" bash -c \
+  "[ '$rc_ctr' -eq 0 ] && grep -qF 'Not a valid selection' '$TMP/ct-reask.log' && grep -qF 'Install these 1 tools?' '$TMP/ct-reask.log' && grep -qF 'sudo apt-get install -y scrcpy' '$TMP/pkg.log'"
+
+rm -f "$TMP/pkg.log"
+cp_direct 0 "$PKG_STUB:$CP_BIN" $'bogus\nbogus\n' "$TMP/ct-invalid.log" APT_HAS_TAILSCALE=0; rc_cti=$?
+check "companions: two invalid answers select none and install nothing (direct)" bash -c \
+  "[ '$rc_cti' -eq 0 ] && grep -qF 'Not a valid selection' '$TMP/ct-invalid.log' && grep -qF 'Install manually later:' '$TMP/ct-invalid.log' && ! grep -qF 'Install these' '$TMP/ct-invalid.log' && [ ! -s '$TMP/pkg.log' ]"
+
+# --- non-PTY full-installer hint rows (also runnable on hosts without script(1)) ---
+CP_HOME="$TMP/comp-home"; profile_home "$CP_HOME"
+rm -f "$TMP/pkg.log"
+env HOME="$CP_HOME" PATH="$STUB:$PATH" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
+  --adb "$CP_HOME/Android/Sdk/platform-tools/adb" --jar "$JAR" --home "$CP_HOME" </dev/null >"$TMP/cp-hint-linux.log" 2>&1; rc_cphl=$?
+CP_WIN_HOME="$TMP/comp-win-home"; profile_home "$CP_WIN_HOME"
+env HOME="$CP_WIN_HOME" PATH="$WIN_STUB:$STUB:$PATH" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
+  --adb "$CP_WIN_HOME/Android/Sdk/platform-tools/adb" --jar "$JAR" --no-ui --home "$CP_WIN_HOME" \
+  </dev/null >"$TMP/cp-hint-win.log" 2>&1; rc_cphw=$?
+check "companions: udev-rules is listed on Linux hints and absent on the MINGW branch (hints)" bash -c \
+  "[ '$rc_cphl' -eq 0 ] && [ '$rc_cphw' -eq 0 ] && grep -qF 'Android udev rules' '$TMP/cp-hint-linux.log' && ! grep -qF 'udev' '$TMP/cp-hint-win.log'"
+
+rm -f "$TMP/pkg.log"
+env HOME="$CP_HOME" PATH="$SC_STUB:$STUB:$PATH" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
+  --adb "$CP_HOME/Android/Sdk/platform-tools/adb" --jar "$JAR" --home "$CP_HOME" --suggest-tools \
+  </dev/null >"$TMP/cp-hint-present.log" 2>&1; rc_cphp=$?
+check "companions: already-present scrcpy is not listed in hints and runs no package manager" bash -c \
+  "[ '$rc_cphp' -eq 0 ] && grep -qF 'Optional companion tools' '$TMP/cp-hint-present.log' && ! grep -qF 'console live view' '$TMP/cp-hint-present.log' && [ ! -s '$TMP/pkg.log' ]"
+
+rm -f "$TMP/pkg.log"
+env HOME="$CP_HOME" PATH="$STUB:$PATH" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
+  --adb "$CP_HOME/Android/Sdk/platform-tools/adb" --jar "$JAR" --home "$CP_HOME" --suggest-tools \
+  </dev/null >"$TMP/cp-hint-manual.log" 2>&1; rc_cphm=$?
+check "companions: non-TTY --suggest-tools with package-manager stubs is hints only and prints manual commands" bash -c \
+  "[ '$rc_cphm' -eq 0 ] && grep -qF 'Install manually later:' '$TMP/cp-hint-manual.log' && grep -qF 'install KVM' '$TMP/cp-hint-manual.log' && ! grep -qF 'Install these' '$TMP/cp-hint-manual.log' && [ ! -e '$TMP/pkg.log' ]"
+rm -f "$TMP/pkg.log"
+env HOME="$CP_HOME" PATH="$PKG_STUB:$STUB:$PATH" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
+  --adb "$CP_HOME/Android/Sdk/platform-tools/adb" --jar "$JAR" --home "$CP_HOME" --suggest-tools \
+  </dev/null >"$TMP/cp-hint-stub.log" 2>&1; rc_cphs=$?
+check "companions: non-TTY --suggest-tools never calls a package manager even with stubs on PATH" bash -c \
+  "[ '$rc_cphs' -eq 0 ] && grep -qF 'Optional companion tools' '$TMP/cp-hint-stub.log' && ! grep -qF 'Install these' '$TMP/cp-hint-stub.log' && [ ! -s '$TMP/pkg.log' ]"
+
+# --- PTY rows: only where util-linux script(1) exists (Linux CI); loudly skipped on winbox ---
+run_pty() {
+  command -v script >/dev/null || { echo "SKIP: no script(1) for PTY rows"; return 0; }
+  printf '%s' "$1" | script -qec "bash $SRC/install.sh --java $FAKE_JAVA --adb $FAKE_ADB --jar $JAR --home $TMPHOME${2:+ $2}" /dev/null
+}
+if command -v script >/dev/null 2>&1; then
+  rm -f "$TMP/pkg.log"
+  ( export PATH="$PKG_STUB:$STUB:$PATH"; export APT_HAS_TAILSCALE=0; run_pty $'\n' ) >"$TMP/pt-empty.log" 2>&1; rc_pte=$?
+  check "companions: empty Enter installs nothing and prints manual commands" bash -c \
+    "[ '$rc_pte' -eq 0 ] && ! grep -qF 'Install these' '$TMP/pt-empty.log' && grep -qF 'Install manually later:' '$TMP/pt-empty.log' && grep -qF 'CUTOVER.md#companion-tools' '$TMP/pt-empty.log' && [ ! -s '$TMP/pkg.log' ]"
+
+  if command -v scrcpy >/dev/null 2>&1; then
+    echo "skip companions: host already has scrcpy; the PTY selection rows have no case here" >&2
+  else
+    rm -f "$TMP/pkg.log"
+    ( export PATH="$WIN_STUB:$PKG_STUB:$STUB:$PATH"; run_pty $'1\ny\n' ) >"$TMP/pt-winy.log" 2>&1; rc_ptwy=$?
+    check "companions: select 1 + y runs the exact winget argv on the Windows branch" bash -c \
+      "[ '$rc_ptwy' -eq 0 ] && grep -qF 'winget install -e --id Genymobile.scrcpy --accept-source-agreements --accept-package-agreements' '$TMP/pkg.log' && grep -qF 'Install these 1 tools?' '$TMP/pt-winy.log'"
+
+    rm -f "$TMP/pkg.log"
+    ( export PATH="$PKG_STUB:$STUB:$PATH"; export APT_HAS_TAILSCALE=0; run_pty $'1\nn\n' ) >"$TMP/pt-decline.log" 2>&1; rc_ptd=$?
+    check "companions: selected tool + n at the confirmation runs nothing" bash -c \
+      "[ '$rc_ptd' -eq 0 ] && grep -qF 'Install these 1 tools?' '$TMP/pt-decline.log' && [ ! -s '$TMP/pkg.log' ]"
+
+    rm -f "$TMP/pkg.log"
+    ( export PATH="$SC_STUB:$PKG_STUB:$STUB:$PATH"; export APT_HAS_TAILSCALE=0; run_pty $'\n' ) >"$TMP/pt-present.log" 2>&1; rc_ptp=$?
+    check "companions: already-present scrcpy is not listed and never reinstalled" bash -c \
+      "[ '$rc_ptp' -eq 0 ] && ! grep -qF 'console live view' '$TMP/pt-present.log' && [ ! -s '$TMP/pkg.log' ]"
+
+    if cp_has_udev_rules; then
+      echo "skip companions: host already has Android udev rules; the PTY udev row has no case here" >&2
+    else
+      ( export PATH="$PKG_STUB:$STUB:$PATH"; export APT_HAS_TAILSCALE=0; run_pty $'\n' ) >"$TMP/pt-udev-linux.log" 2>&1
+      ( export PATH="$WIN_STUB:$PKG_STUB:$STUB:$PATH"; run_pty $'\n' ) >"$TMP/pt-udev-win.log" 2>&1
+      check "companions: udev-rules is offered on Linux and absent on the MINGW branch" bash -c \
+        "grep -qF 'Android udev rules' '$TMP/pt-udev-linux.log' && ! grep -qF 'udev' '$TMP/pt-udev-win.log'"
+    fi
+
+    if command -v tailscale >/dev/null 2>&1; then
+      echo "skip companions: host already has tailscale; the PTY Tailscale rows have no case here" >&2
+    else
+      rm -f "$TMP/pkg.log"
+      ( export PATH="$PKG_STUB:$STUB:$PATH"; export APT_HAS_TAILSCALE=0; run_pty $'2\ny\n' ) >"$TMP/pt-tail.log" 2>&1; rc_ptt=$?
+      pt_note=$(grep -nF 'pkgs.tailscale.com' "$TMP/pt-tail.log" | head -n 1 | cut -d: -f1)
+      pt_run=$(grep -nF 'curl-stub-ran' "$TMP/pt-tail.log" | head -n 1 | cut -d: -f1)
+      check "companions: Linux confirmation for Tailscale names the official script URL and the apt repo + key before running" bash -c \
+        "[ '$rc_ptt' -eq 0 ] && grep -qF 'https://tailscale.com/install.sh' '$TMP/pt-tail.log' && grep -qF 'apt repository' '$TMP/pt-tail.log' && grep -qF 'signing key' '$TMP/pt-tail.log' && [ -n '$pt_note' ] && [ -n '$pt_run' ] && [ '$pt_note' -lt '$pt_run' ] && grep -qF 'curl -fsSL https://tailscale.com/install.sh' '$TMP/pkg.log'"
+    fi
+
+    rm -f "$TMP/pkg.log"
+    ( export PATH="$PKG_STUB:$STUB:$PATH"; export APT_HAS_TAILSCALE=0; export APT_FAIL=1; run_pty $'1\ny\n' ) >"$TMP/pt-fail.log" 2>&1; rc_ptf=$?
+    check "companions: apt-get failure prints NOT installed and keeps exit 0" bash -c \
+      "[ '$rc_ptf' -eq 0 ] && grep -qF 'NOT installed: scrcpy - sudo apt-get install -y scrcpy' '$TMP/pt-fail.log' && grep -qF 'Install manually later:' '$TMP/pt-fail.log'"
+
+    rm -f "$TMP/pkg.log"
+    ( export PATH="$WIN_STUB:$PKG_STUB:$STUB:$PATH"; run_pty $'1\ny\n' ) >"$TMP/pt-winsudo.log" 2>&1; rc_ptws=$?
+    check "companions: Windows branch never invokes sudo or apt-get" bash -c \
+      "[ '$rc_ptws' -eq 0 ] && grep -qF 'winget install -e --id Genymobile.scrcpy' '$TMP/pkg.log' && ! grep -qE '/(sudo|apt-get)( |\$)' '$TMP/pkg.log'"
+  fi
+
+  # No package manager on the Windows branch (winget --version fails, no choco on PATH).
+  PP_NOPKG="$TMP/pt-nopkg"; mkdir -p "$PP_NOPKG"
+  printf '%s\n' '#!/bin/sh' 'echo "MINGW64_NT-10.0-22631"' > "$PP_NOPKG/uname"
+  printf '#!/bin/sh\necho "$0 $*" >> "%s"\nexit 1\n' "$TMP/pkg.log" > "$PP_NOPKG/winget"
+  chmod +x "$PP_NOPKG/uname" "$PP_NOPKG/winget"
+  rm -f "$TMP/pkg.log"
+  if command -v choco >/dev/null 2>&1; then
+    echo "skip companions: host has choco; the PTY no-package-manager row has no case here" >&2
+  else
+    ( export PATH="$PP_NOPKG:$WIN_STUB:$STUB:$PATH"; run_pty $'\n' ) >"$TMP/pt-nopkg.log" 2>&1; rc_ptn=$?
+    check "companions: no package manager found lists manual commands only" bash -c \
+      "[ '$rc_ptn' -eq 0 ] && grep -qF 'No supported package manager found' '$TMP/pt-nopkg.log' && grep -qF 'Install manually later:' '$TMP/pt-nopkg.log' && grep -qF 'winget install -e --id Genymobile.scrcpy' '$TMP/pt-nopkg.log' && ! grep -qF 'Install these' '$TMP/pt-nopkg.log' && ! grep -qF ' install ' '$TMP/pkg.log'"
+  fi
+
+  rm -f "$TMP/pkg.log"
+  ( export PATH="$PKG_STUB:$STUB:$PATH"; run_pty $'\n' "--no-suggest" ) >"$TMP/pt-nosuggest.log" 2>&1; rc_ptns=$?
+  check "companions: --no-suggest on a TTY prints no prompt" bash -c \
+    "[ '$rc_ptns' -eq 0 ] && ! grep -qF 'Optional companion tools' '$TMP/pt-nosuggest.log' && ! grep -qF 'Install these' '$TMP/pt-nosuggest.log' && [ ! -s '$TMP/pkg.log' ]"
+else
+  echo "skip companions: no script(1) on this host - PTY rows (selection/confirmation) skipped" >&2
+fi
+
 # ===== review 43 §3: the README's cutover links must resolve where the README is =====
 # README.md is shipped verbatim in the bundle, so its [CUTOVER.md](CUTOVER.md#updates) link has to
 # resolve in the extracted bundle AND in a checkout — with that exact case (the bundle used to ship

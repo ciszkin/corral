@@ -16,6 +16,9 @@ import kotlin.test.assertTrue
 class CorralCliScreenshotTest {
     private data class CliResult(val rc: Int, val out: String, val err: String)
 
+    /** println emits CRLF on Windows; compare stdout with line endings normalized to LF. */
+    private fun lf(text: String) = text.replace("\r\n", "\n")
+
     private fun runCli(home: Path, url: String, args: List<String>): CliResult {
         val java = Path.of(System.getProperty("java.home"), "bin", "java").toString()
         val pb = ProcessBuilder(listOf(
@@ -83,7 +86,7 @@ class CorralCliScreenshotTest {
         withDaemon(png, 200, provenanceJson) { url ->
             val r = runCli(home, url, listOf("screenshot", "dev1", "--out", out.toString()))
             assertEquals(0, r.rc, "screenshot rc; stdout=${r.out} stderr=${r.err}")
-            assertEquals("${out} (${png.size} bytes)\n", r.out, "stdout must stay the single screenshot line")
+            assertEquals("${out} (${png.size} bytes)\n", lf(r.out), "stdout must stay the single screenshot line")
             assertContentEquals(png, Files.readAllBytes(out), "PNG bytes")
             val sidecar = Path.of(out.toString() + ".provenance.json")
             assertTrue(Files.exists(sidecar), "sidecar must exist at $sidecar")
@@ -117,7 +120,7 @@ class CorralCliScreenshotTest {
         withDaemon(png, 500, "corral: provenance exploded") { url ->
             val r = runCli(home, url, listOf("screenshot", "dev1", "--out", out.toString()))
             assertEquals(0, r.rc, "screenshot rc; stdout=${r.out} stderr=${r.err}")
-            assertEquals("${out} (${png.size} bytes)\n", r.out, "stdout must stay the single screenshot line")
+            assertEquals("${out} (${png.size} bytes)\n", lf(r.out), "stdout must stay the single screenshot line")
             assertContentEquals(png, Files.readAllBytes(out), "PNG bytes")
             val sidecar = Path.of(out.toString() + ".provenance.json")
             assertTrue(Files.exists(sidecar), "error sidecar must exist at $sidecar")

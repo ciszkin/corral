@@ -277,6 +277,11 @@ fun SettingsSection(
                     }
                 }
             }
+            // Machine whitelist management is a rule-console surface: a MONITOR never sees it.
+            if (state.capabilities.canManageMachines) {
+                Spacer(Modifier.size(Dimens.space12))
+                MachinesSection(state, onConfigIntent, expanded, onToggle)
+            }
             Spacer(Modifier.size(Dimens.space12))
             UpdateGroup(state, app.demo, onConfigIntent)
             Spacer(Modifier.size(Dimens.space12))

@@ -48,5 +48,6 @@ fun effectiveCapabilities(role: Role, daemon: Capabilities): Capabilities = when
         canSaveConfig = false,
         canControlEmulators = false,
         canInstallUpdate = false,
+        canManageMachines = false,
     )
 }

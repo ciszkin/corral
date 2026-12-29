@@ -15,6 +15,7 @@ import dev.corral.ui.app.effectiveCapabilities
 import dev.corral.ui.architecture.BaseMviViewModel
 import dev.corral.ui.data.ConfigResponse
 import dev.corral.ui.data.ConfigRules
+import dev.corral.ui.data.MachineInfo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
@@ -51,6 +52,14 @@ class ConfigViewModel(
 
     override fun initialState() = ConfigState()
 
+    /** What waits behind the rule-grant confirmation dialog; the wire body is the state's `machineRuleConfirm`. */
+    private sealed interface PendingRuleChange {
+        data class Add(val machine: MachineInfo) : PendingRuleChange
+        data class SetRole(val name: String) : PendingRuleChange
+    }
+
+    private var pendingRuleChange: PendingRuleChange? = null
+
     override fun onIntent(intent: ConfigIntent) {
         when (intent) {
             ConfigIntent.Load -> load()
@@ -75,6 +84,17 @@ class ConfigViewModel(
             }
             ConfigIntent.CancelInstall -> reduceState { copy(confirmInstall = false) }
             ConfigIntent.ConfirmInstall -> if (capabilitiesNow().canInstallUpdate) installUpdate()
+            ConfigIntent.RefreshMachines -> if (capabilitiesNow().canManageMachines) refreshMachinesNow()
+            is ConfigIntent.AddMachine -> if (capabilitiesNow().canManageMachines) addMachine(intent)
+            is ConfigIntent.SetMachineEnabled -> if (capabilitiesNow().canManageMachines) {
+                setMachineEnabled(intent.name, intent.enabled)
+            }
+            is ConfigIntent.SetMachineRole -> if (capabilitiesNow().canManageMachines) {
+                setMachineRole(intent.name, intent.role)
+            }
+            is ConfigIntent.RemoveMachine -> if (capabilitiesNow().canManageMachines) removeMachine(intent.name)
+            ConfigIntent.ConfirmRuleChange -> if (capabilitiesNow().canManageMachines) confirmRuleChange()
+            ConfigIntent.DismissRuleChange -> dismissRuleChange()
         }
     }
 
@@ -115,10 +135,110 @@ class ConfigViewModel(
             } catch (_: Exception) {
                 reduceState { copy(loadFailed = true) }
             }
+            // Machines are a rule-console surface; a failure here never fails the config load.
+            if (state.value.capabilities.canManageMachines) refreshMachines(api)
             // the check is automatic: populate the update section from the daemon's cached result
             refreshUpdate(api, force = false)
         }
     }
+
+    private fun refreshMachinesNow() {
+        val api = apiFactory() ?: return
+        vmScope.launch { refreshMachines(api) }
+    }
+
+    private suspend fun refreshMachines(api: CorralApi) {
+        val loaded = try {
+            api.machines()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: DaemonRefusedException) {
+            reduceState { copy(machinesError = machineError(e)) }
+            app.onIntent(AppIntent.DaemonRefused(e.status, e.reason))
+            return
+        } catch (e: Exception) {
+            reduceState { copy(machinesError = machineError(e)) }
+            return
+        }
+        reduceState { copy(machines = loaded, machinesError = null) }
+    }
+
+    private fun addMachine(intent: ConfigIntent.AddMachine) {
+        if (intent.role == "rule") {
+            val pending = MachineInfo(name = intent.name, ip = intent.ip, role = "rule", note = intent.note)
+            pendingRuleChange = PendingRuleChange.Add(pending)
+            reduceState { copy(machineRuleConfirm = pending) }
+            return
+        }
+        runMachineChange { api -> api.addMachine(intent.name, intent.ip, intent.role, intent.note) }
+    }
+
+    private fun setMachineEnabled(name: String, enabled: Boolean) {
+        runMachineChange { api -> api.setMachine(name, enabled = enabled) }
+    }
+
+    private fun setMachineRole(name: String, role: String) {
+        if (role == "rule") {
+            val target = state.value.machines.firstOrNull { it.name == name }?.copy(role = "rule")
+                ?: MachineInfo(name = name, role = "rule")
+            pendingRuleChange = PendingRuleChange.SetRole(name)
+            reduceState { copy(machineRuleConfirm = target) }
+            return
+        }
+        pendingRuleChange = null
+        reduceState { copy(machineRuleConfirm = null) }
+        runMachineChange { api -> api.setMachine(name, role = role) }
+    }
+
+    private fun removeMachine(name: String) {
+        runMachineChange { api -> api.removeMachine(name) }
+    }
+
+    private fun confirmRuleChange() {
+        val pending = pendingRuleChange
+        pendingRuleChange = null
+        reduceState { copy(machineRuleConfirm = null) }
+        when (pending) {
+            is PendingRuleChange.Add -> {
+                val machine = pending.machine
+                runMachineChange { api -> api.addMachine(machine.name, machine.ip, machine.role, machine.note) }
+            }
+            is PendingRuleChange.SetRole ->
+                runMachineChange { api -> api.setMachine(pending.name, role = "rule") }
+            null -> Unit
+        }
+    }
+
+    private fun dismissRuleChange() {
+        pendingRuleChange = null
+        reduceState { copy(machineRuleConfirm = null) }
+    }
+
+    private fun runMachineChange(call: suspend (CorralApi) -> Result<*>) {
+        val api = apiFactory() ?: return
+        vmScope.launch {
+            try {
+                val failure = call(api).exceptionOrNull()
+                if (failure != null) {
+                    reduceState { copy(machinesError = machineError(failure)) }
+                    return@launch
+                }
+                refreshMachines(api)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: DaemonRefusedException) {
+                reduceState { copy(machinesError = machineError(e)) }
+                app.onIntent(AppIntent.DaemonRefused(e.status, e.reason))
+            } catch (e: Exception) {
+                reduceState { copy(machinesError = machineError(e)) }
+            }
+        }
+    }
+
+    private fun machineError(e: Throwable): String =
+        (e as? DaemonRefusedException)?.reason?.takeIf { it.isNotBlank() }
+            ?: e.message?.takeIf { it.isNotBlank() }
+            ?: "machine request failed"
 
     private fun checkUpdate(force: Boolean) {
         val api = apiFactory()

@@ -1109,6 +1109,23 @@ EOS
   fi
 fi
 
+# ===== bundle: corral.ico =====================================================================
+# The Windows app icon: a real multi-frame ICO (16/32/48/256 px) mirrored from scripts/ beside
+# install.sh so the installer (and a bundle-only reader) finds it next to the script. The mirror
+# row runs only from a source checkout with a built bundle; the shape row runs in both layouts
+# (a deployed bundle carries corral.ico at its root).
+if [ -n "$ROOT" ] && [ -f "$SRC/make-installer.sh" ]; then
+  if [ -d "$ROOT/corral-installer" ]; then
+    check "bundle: corral.ico is mirrored" cmp -s "$SRC/corral.ico" "$ROOT/corral-installer/corral.ico"
+  else
+    echo "skip bundle: no corral-installer/ built here yet; run scripts/make-installer.sh and the corral.ico mirror is re-checked" >&2
+  fi
+else
+  echo "skip bundle: the bundle builder is source-tree only (a deployed bundle ships no make-installer.sh)" >&2
+fi
+check "bundle: corral.ico ships beside install.sh as a multi-frame ICO" bash -c \
+  "[ -f '$SRC/corral.ico' ] && [ \"\$(od -An -tx1 -N6 '$SRC/corral.ico' | tr -d ' \\n')\" = '000001000400' ]"
+
 # ===== Windows platform: install .bat shims, skip systemd, report honestly =====
 # install.sh detects Windows from `uname -s`; a stubbed `uname` first on PATH is how this suite tells
 # it MINGW*. This is a SIMULATION of Windows (Git Bash semantics); only a real Windows box can truly

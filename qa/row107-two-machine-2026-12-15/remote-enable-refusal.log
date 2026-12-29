@@ -1,9 +1,0 @@
-SLF4J(W): No SLF4J providers were found.
-SLF4J(W): Defaulting to no-operation (NOP) logger implementation
-SLF4J(W): See https://www.slf4j.org/codes.html#noProviders for further details.
-WARNING: A restricted method in java.lang.System has been called
-WARNING: java.lang.System::load has been called by org.sqlite.SQLiteJDBCLoader in an unnamed module (file:/C:/Users/ciszk/.corral/corral-daemon-all.jar)
-WARNING: Use --enable-native-access=ALL-UNNAMED to avoid a warning for callers in this module
-WARNING: Restricted methods will be blocked in a future release unless native access is enabled
-
-corral: CORRAL_REMOTE_ENABLE cannot start a built-in TLS listener: the pinned Ktor CIO engine has no HTTPS. Keep the daemon on 127.0.0.1 and terminate TLS with Caddy/nginx in front of it (README: 'Remote monitor over TLS'); the bearer tokens still gate every request. Set CORRAL_REMOTE_ENABLE=off to start.

@@ -136,7 +136,11 @@ case "\$cmd" in
         *) shift;;
       esac
     done
-    if [ "\${REG_QUERY_FAIL:-0}" = 1 ] || [ ! -f "\$STORE" ]; then
+    if [ "\${REG_QUERY_FAIL:-0}" = 1 ]; then
+      echo "ERROR: Access is denied." >&2
+      exit 1
+    fi
+    if [ ! -f "\$STORE" ]; then
       echo "ERROR: The system was unable to find the specified registry key or value." >&2
       exit 1
     fi
@@ -6130,6 +6134,25 @@ check "uninstall: a foreign ARP key is left in place and named" bash -c \
    grep -qF 'C:/Other/.corral/corral.ico' '$TMP/reg-store.tsv' && \
    grep -qF 'C:/Other/.corral/install.sh' '$TMP/reg-store.tsv' && \
    ! grep '^Removed:' '$REG/un-foreign.log' | grep -qF 'Add/Remove Programs entry'"
+
+# an unreadable ARP entry (reg.exe query fails with something other than "unable to find", e.g.
+# Access is denied) is never deleted and is named under Left in place; the key rows stay intact.
+REG_UN_ARPUR="$TMP/reg-un-arp-unreadable"; profile_home "$REG_UN_ARPUR"
+reg_reset
+reg_win_run "$REG_UN_ARPUR" "$REG/un-arp-unreadable-install.log" --profile both --ui; rc_reg_un_aui=$?
+dump_on_fail "$rc_reg_un_aui" "$REG/un-arp-unreadable-install.log"
+: > "$TMP/reg.log"; : > "$TMP/ps.log"
+env HOME="$REG_UN_ARPUR" PATH="$WIN_STUB:$STUB:$PATH" PS_LOG="$TMP/ps.log" REG_QUERY_FAIL=1 \
+  bash "$SRC/install.sh" --home "$REG_UN_ARPUR" --uninstall </dev/null >"$REG/un-arp-unreadable.log" 2>&1; rc_reg_un_arpur=$?
+dump_on_fail "$rc_reg_un_arpur" "$REG/un-arp-unreadable.log"
+check "uninstall: an unreadable ARP registry entry is left in place and named" bash -c \
+  "[ '$rc_reg_un_arpur' -eq 0 ] && \
+   grep -qF 'Left in place (the Add/Remove Programs entry could not be read: ERROR: Access is denied.): HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Corral' '$REG/un-arp-unreadable.log' && \
+   ! grep -qF 'delete HKCU' '$TMP/reg.log' && \
+   grep -qF 'HKCU' '$TMP/reg-store.tsv' && \
+   grep -qF 'DisplayIcon' '$TMP/reg-store.tsv' && \
+   grep -qF 'UninstallString' '$TMP/reg-store.tsv' && \
+   ! grep '^Removed:' '$REG/un-arp-unreadable.log' | grep -qF 'Add/Remove Programs entry'"
 
 # (c) a desktop shortcut pointing at another launcher is left in place and named; the owned Start
 #     Menu shortcut and ARP entry still go.

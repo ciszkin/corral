@@ -2195,15 +2195,28 @@ unregister_windows_app() {
   [[ $IS_WINDOWS -eq 1 && $SANDBOX -eq 0 && ${UNINSTALL:-0} -eq 1 ]] || return 0
   local key='HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Corral'
   local home_w target_w ico_w install_w ui_target_w
-  local out rc line v icon_val uninst_val owned norm_ico norm_inst norm_uninst norm_want
+  local out rc line v low icon_val uninst_val owned norm_ico norm_inst norm_uninst norm_want
   local ps ps_bin sm_read sm_rm sm_dir dk_read dk_rm dir_out t_norm
 
   # --- Add/Remove Programs entry -------------------------------------------------------------
   if ! command -v reg.exe >/dev/null 2>&1; then
     note_left_in_place "Left in place (reg.exe not found, so the Add/Remove Programs entry could not be checked): $key"
   else
-    out=$(reg_run query "$key" 2>/dev/null); rc=$?
-    if [[ $rc -eq 0 && -n "$out" ]]; then
+    # Capture stdout and stderr together: reg.exe reports a missing key with "unable to find"
+    # (absent, silent) and a real failure (e.g. "Access is denied") differently, and an unreadable
+    # entry must be left in place and NAMED rather than silently ignored.
+    out=$(reg_run query "$key" 2>&1); rc=$?
+    if [[ $rc -ne 0 ]]; then
+      low="${out,,}"
+      if [[ "$low" != *"unable to find"* ]]; then
+        v="${out//$'\r'/}"
+        v="${v//$'\n'/ }"
+        v="${v#"${v%%[![:space:]]*}"}"
+        v="${v%"${v##*[![:space:]]}"}"
+        [[ -n "$v" ]] || v="reg.exe query failed (exit $rc)"
+        note_left_in_place "Left in place (the Add/Remove Programs entry could not be read: $v): $key"
+      fi
+    elif [[ -n "$out" ]]; then
       home_w=$(win_path "$CORRAL_HOME")
       ico_w="$home_w\\corral.ico"
       install_w="$home_w\\install.sh"
@@ -2248,7 +2261,8 @@ unregister_windows_app() {
         note_left_in_place "Left in place (the Add/Remove Programs entry belongs to another install: $v)"
       fi
     fi
-    # rc != 0 (key absent or unreadable) or empty output: nothing is claimed and nothing is deleted.
+    # A missing key ("unable to find") or an empty successful query: nothing is claimed and nothing
+    # is deleted. Any other non-zero query is named under Left in place above.
   fi
 
   # --- Start Menu and desktop shortcuts ------------------------------------------------------

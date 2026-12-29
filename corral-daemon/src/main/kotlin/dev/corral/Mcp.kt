@@ -326,9 +326,18 @@ fun corralMcpServer(
                 ?.let { throw IllegalStateException(it) }
             val shotter = env.screenshotter ?: throw IllegalStateException("screenshots not configured on the daemon")
             val png = shotter.capture(serial)
-            CallToolResult(content = listOf(
-                TextContent(text = "$serial: ${png.size} bytes png"),
-                ImageContent(data = Base64.getEncoder().encodeToString(png), mimeType = "image/png")))
+            CallToolResult(content = buildList {
+                add(TextContent(text = "$serial: ${png.size} bytes png"))
+                add(ImageContent(data = Base64.getEncoder().encodeToString(png), mimeType = "image/png"))
+                // Provenance is observational: a mismatch or check failure never fails the screenshot.
+                env.provenance?.let { provenance ->
+                    add(try {
+                        TextContent(text = mcpJson.encodeToString(provenance.check(serial)))
+                    } catch (e: Exception) {
+                        TextContent(text = "provenance unavailable: ${e.message ?: "check failed"}")
+                    })
+                }
+            })
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

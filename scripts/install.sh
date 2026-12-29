@@ -2196,78 +2196,91 @@ reg_run() { MSYS2_ARG_CONV_EXCL='*' MSYS_NO_PATHCONV=1 reg.exe "$@"; }
 # companion tools are never touched. Called from all three --uninstall branches, so it lives before
 # them and self-gates on Windows + non-sandbox + --uninstall: POSIX/sandbox uninstall output stays
 # byte-identical. Failures are notes; this always returns 0 so an uninstall stays exit-0.
+# Options: --keep-arp skips the Add/Remove Programs section and --keep-copies skips the ~/.corral
+# copy cleanup; the monitor-coexist uninstall passes both to remove only owned shortcuts while
+# leaving the host's ARP entry and registration copies in place. No arguments keeps the full
+# unregistration behaviour used by the no-host and full uninstall paths.
 unregister_windows_app() {
   [[ $IS_WINDOWS -eq 1 && $SANDBOX -eq 0 && ${UNINSTALL:-0} -eq 1 ]] || return 0
+  local keep_arp=0 keep_copies=0 arg
+  for arg in "$@"; do
+    case "$arg" in
+      --keep-arp) keep_arp=1;;
+      --keep-copies) keep_copies=1;;
+    esac
+  done
   local key='HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Corral'
   local home_w target_w ico_w install_w ui_target_w
   local out rc line v low icon_val uninst_val owned norm_ico norm_inst norm_uninst norm_want
   local ps ps_bin sm_read sm_rm sm_dir dk_read dk_rm dir_out t_norm
 
-  # --- Add/Remove Programs entry -------------------------------------------------------------
-  if ! command -v reg.exe >/dev/null 2>&1; then
-    note_left_in_place "Left in place (reg.exe not found, so the Add/Remove Programs entry could not be checked): $key"
-  else
-    # Capture stdout and stderr together: reg.exe reports a missing key with "unable to find"
-    # (absent, silent) and a real failure (e.g. "Access is denied") differently, and an unreadable
-    # entry must be left in place and NAMED rather than silently ignored.
-    out=$(reg_run query "$key" 2>&1); rc=$?
-    if [[ $rc -ne 0 ]]; then
-      low="${out,,}"
-      if [[ "$low" != *"unable to find"* ]]; then
-        v="${out//$'\r'/}"
-        v="${v//$'\n'/ }"
-        v="${v#"${v%%[![:space:]]*}"}"
-        v="${v%"${v##*[![:space:]]}"}"
-        [[ -n "$v" ]] || v="reg.exe query failed (exit $rc)"
-        note_left_in_place "Left in place (the Add/Remove Programs entry could not be read: $v): $key"
-      fi
-    elif [[ -n "$out" ]]; then
-      home_w=$(win_path "$CORRAL_HOME")
-      ico_w="$home_w\\corral.ico"
-      install_w="$home_w\\install.sh"
-      icon_val=""; uninst_val=""
-      while IFS= read -r line; do
-        line=${line%$'\r'}
-        case "$line" in
-          *DisplayIcon*)
-            v="${line#*DisplayIcon}"
-            case "$v" in *REG_EXPAND_SZ*) v="${v#*REG_EXPAND_SZ}";; *REG_SZ*) v="${v#*REG_SZ}";; esac
-            v="${v#"${v%%[![:space:]]*}"}"
-            v="${v%"${v##*[![:space:]]}"}"
-            icon_val="$v";;
-          *UninstallString*)
-            v="${line#*UninstallString}"
-            case "$v" in *REG_EXPAND_SZ*) v="${v#*REG_EXPAND_SZ}";; *REG_SZ*) v="${v#*REG_SZ}";; esac
-            v="${v#"${v%%[![:space:]]*}"}"
-            v="${v%"${v##*[![:space:]]}"}"
-            uninst_val="$v";;
-        esac
-      done <<< "$out"
-      # Separator-blind and case-insensitive (Windows paths), with pure bash parameter expansion so
-      # a restricted PATH needs neither tr nor sed/awk for this check.
-      norm_ico="${icon_val,,}"; norm_ico="${norm_ico//\\//}"
-      norm_uninst="${uninst_val,,}"; norm_uninst="${norm_uninst//\\//}"
-      norm_inst="$ico_w"; norm_inst="${norm_inst,,}"; norm_inst="${norm_inst//\\//}"
-      norm_want="$install_w"; norm_want="${norm_want,,}"; norm_want="${norm_want//\\//}"
-      owned=0
-      if [[ -n "$norm_ico" && "$norm_ico" = "$norm_inst" ]]; then owned=1; fi
-      if [[ -n "$norm_uninst" && "$norm_uninst" == *"$norm_want"* ]]; then owned=1; fi
-      if [[ $owned -eq 1 ]]; then
-        reg_run delete "$key" /f >/dev/null 2>&1
-        rc=$?
-        if [[ $rc -eq 0 ]]; then
-          note_removed "the Add/Remove Programs entry (HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Corral)"
-        else
-          note_left_in_place "Left in place (the Add/Remove Programs entry could not be removed): $key"
+  if [[ $keep_arp -eq 0 ]]; then
+    # --- Add/Remove Programs entry -------------------------------------------------------------
+    if ! command -v reg.exe >/dev/null 2>&1; then
+      note_left_in_place "Left in place (reg.exe not found, so the Add/Remove Programs entry could not be checked): $key"
+    else
+      # Capture stdout and stderr together: reg.exe reports a missing key with "unable to find"
+      # (absent, silent) and a real failure (e.g. "Access is denied") differently, and an unreadable
+      # entry must be left in place and NAMED rather than silently ignored.
+      out=$(reg_run query "$key" 2>&1); rc=$?
+      if [[ $rc -ne 0 ]]; then
+        low="${out,,}"
+        if [[ "$low" != *"unable to find"* ]]; then
+          v="${out//$'\r'/}"
+          v="${v//$'\n'/ }"
+          v="${v#"${v%%[![:space:]]*}"}"
+          v="${v%"${v##*[![:space:]]}"}"
+          [[ -n "$v" ]] || v="reg.exe query failed (exit $rc)"
+          note_left_in_place "Left in place (the Add/Remove Programs entry could not be read: $v): $key"
         fi
-      else
-        v="${icon_val:-$uninst_val}"
-        [[ -n "$v" ]] || v="unknown owner"
-        note_left_in_place "Left in place (the Add/Remove Programs entry belongs to another install: $v)"
+      elif [[ -n "$out" ]]; then
+        home_w=$(win_path "$CORRAL_HOME")
+        ico_w="$home_w\\corral.ico"
+        install_w="$home_w\\install.sh"
+        icon_val=""; uninst_val=""
+        while IFS= read -r line; do
+          line=${line%$'\r'}
+          case "$line" in
+            *DisplayIcon*)
+              v="${line#*DisplayIcon}"
+              case "$v" in *REG_EXPAND_SZ*) v="${v#*REG_EXPAND_SZ}";; *REG_SZ*) v="${v#*REG_SZ}";; esac
+              v="${v#"${v%%[![:space:]]*}"}"
+              v="${v%"${v##*[![:space:]]}"}"
+              icon_val="$v";;
+            *UninstallString*)
+              v="${line#*UninstallString}"
+              case "$v" in *REG_EXPAND_SZ*) v="${v#*REG_EXPAND_SZ}";; *REG_SZ*) v="${v#*REG_SZ}";; esac
+              v="${v#"${v%%[![:space:]]*}"}"
+              v="${v%"${v##*[![:space:]]}"}"
+              uninst_val="$v";;
+          esac
+        done <<< "$out"
+        # Separator-blind and case-insensitive (Windows paths), with pure bash parameter expansion so
+        # a restricted PATH needs neither tr nor sed/awk for this check.
+        norm_ico="${icon_val,,}"; norm_ico="${norm_ico//\\//}"
+        norm_uninst="${uninst_val,,}"; norm_uninst="${norm_uninst//\\//}"
+        norm_inst="$ico_w"; norm_inst="${norm_inst,,}"; norm_inst="${norm_inst//\\//}"
+        norm_want="$install_w"; norm_want="${norm_want,,}"; norm_want="${norm_want//\\//}"
+        owned=0
+        if [[ -n "$norm_ico" && "$norm_ico" = "$norm_inst" ]]; then owned=1; fi
+        if [[ -n "$norm_uninst" && "$norm_uninst" == *"$norm_want"* ]]; then owned=1; fi
+        if [[ $owned -eq 1 ]]; then
+          reg_run delete "$key" /f >/dev/null 2>&1
+          rc=$?
+          if [[ $rc -eq 0 ]]; then
+            note_removed "the Add/Remove Programs entry (HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Corral)"
+          else
+            note_left_in_place "Left in place (the Add/Remove Programs entry could not be removed): $key"
+          fi
+        else
+          v="${icon_val:-$uninst_val}"
+          [[ -n "$v" ]] || v="unknown owner"
+          note_left_in_place "Left in place (the Add/Remove Programs entry belongs to another install: $v)"
+        fi
       fi
+      # A missing key ("unable to find") or an empty successful query: nothing is claimed and nothing
+      # is deleted. Any other non-zero query is named under Left in place above.
     fi
-    # A missing key ("unable to find") or an empty successful query: nothing is claimed and nothing
-    # is deleted. Any other non-zero query is named under Left in place above.
   fi
 
   # --- Start Menu and desktop shortcuts ------------------------------------------------------
@@ -2339,7 +2352,7 @@ unregister_windows_app() {
   # (monitor and agent) need explicit cleanup of the two copies register_windows_app placed there.
   # Compare before removing so a user-replaced icon or edited script is left in place and named;
   # claim a removal only once the file is really gone (on Windows bash may hold install.sh open).
-  if [[ "$PROFILE" == monitor || $CLIENT_MODE -eq 1 ]]; then
+  if [[ $keep_copies -eq 0 && ( "$PROFILE" == monitor || $CLIENT_MODE -eq 1 ) ]]; then
     if [[ -e "$CORRAL_HOME/corral.ico" ]]; then
       if cmp -s "$ICON_SRC" "$CORRAL_HOME/corral.ico"; then
         rm -f "$CORRAL_HOME/corral.ico" 2>/dev/null
@@ -2402,7 +2415,10 @@ if [[ $UNINSTALL -eq 1 ]]; then
     fi
     if [[ $MONITOR_HOST_COEXISTS -eq 1 ]]; then
       if [[ $IS_WINDOWS -eq 1 ]]; then
-        note_left_in_place "Left in place (the Add/Remove Programs entry and shortcuts belong to this host's daemon install): HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Corral"
+        # The monitor launcher is removed below, so owned shortcuts must go; the coexisting host's
+        # ARP entry and registration copies stay.
+        unregister_windows_app --keep-arp --keep-copies
+        note_left_in_place "Left in place (the Add/Remove Programs entry belongs to this host's daemon install): HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Corral"
       fi
     else
       unregister_windows_app
@@ -2602,7 +2618,7 @@ if [[ $UNINSTALL -eq 1 ]]; then
 
     if [[ $HOST_COEXISTS -eq 1 ]]; then
       if [[ $IS_WINDOWS -eq 1 ]]; then
-        note_left_in_place "Left in place (the Add/Remove Programs entry and shortcuts belong to this host's daemon install): HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Corral"
+        note_left_in_place "Left in place (the Add/Remove Programs entry belongs to this host's daemon install): HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Corral"
       fi
     else
       unregister_windows_app
@@ -2995,6 +3011,8 @@ register_windows_app() {
   local key='HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Corral'
   local home_w target_w ico_w uninst_w ui_target_w bash_bin bash_w
   local arp_ok=1 arp_reason="" shortcuts_ok=0 shortcut_reason=""
+  local pre_out="" pre_rc=1 line
+  local -a pre_names=() pre_types=() pre_datas=()
   home_w=$(win_path "$CORRAL_HOME")
   target_w=$(win_path "$TARGET_HOME")
   ico_w="$home_w\\corral.ico"
@@ -3051,14 +3069,53 @@ register_windows_app() {
   # A precheck failure means the entry cannot be made usable (its icon or uninstaller is not
   # there): write nothing at all so no partial/broken Add/Remove Programs entry is left behind.
   if [[ $arp_ok -eq 1 ]]; then
+    # Snapshot an existing key first so a mid-loop failure restores the operator's working
+    # registration instead of deleting it. A missing key ("unable to find") is expected and silent.
+    pre_out=$(reg_run query "$key" 2>&1); pre_rc=$?
+    if [[ $pre_rc -eq 0 ]]; then
+      while IFS= read -r line; do
+        line=${line%$'\r'}
+        if [[ $line =~ ^[[:space:]]+([^[:space:]]+)[[:space:]]+(REG_[A-Z0-9_]+)[[:space:]]+(.*)$ ]]; then
+          pre_names+=("${BASH_REMATCH[1]}")
+          pre_types+=("${BASH_REMATCH[2]}")
+          pre_datas+=("${BASH_REMATCH[3]}")
+        fi
+      done <<< "$pre_out"
+    fi
     for ((i=0; i<${#reg_v[@]}; i++)); do
       reg_run add "$key" /v "${reg_v[$i]}" /t "${reg_t[$i]}" /d "${reg_d[$i]}" /f >/dev/null 2>&1
       reg_rc=$?
       if [[ $reg_rc -ne 0 ]]; then
         echo "WARNING: app registration: Add/Remove Programs entry was not registered (reg.exe add ${reg_v[$i]} exit $reg_rc)"
-        # Best-effort rollback: remove the half-written key (only values under this key) so the
-        # NOT-registered summary matches what is left in the registry.
-        reg_run delete "$key" /f >/dev/null 2>&1
+        if [[ $pre_rc -ne 0 ]]; then
+          # No prior entry: remove the half-written key (only values under this key) so the
+          # NOT-registered summary matches what is left in the registry.
+          reg_run delete "$key" /f >/dev/null 2>&1
+        else
+          # A prior entry existed: restore its values instead of deleting the operator's working
+          # registration. Delete first so stale/extra values from this attempt do not survive.
+          local restore_ok=1 restore_detail="" delete_rc add_rc j
+          reg_run delete "$key" /f >/dev/null 2>&1
+          delete_rc=$?
+          if [[ $delete_rc -ne 0 ]]; then
+            restore_ok=0
+            restore_detail="reg.exe delete exit $delete_rc"
+          else
+            for ((j=0; j<${#pre_names[@]}; j++)); do
+              reg_run add "$key" /v "${pre_names[$j]}" /t "${pre_types[$j]}" /d "${pre_datas[$j]}" /f >/dev/null 2>&1
+              add_rc=$?
+              if [[ $add_rc -ne 0 ]]; then
+                restore_ok=0
+                restore_detail="reg.exe add ${pre_names[$j]} exit $add_rc"
+                break
+              fi
+            done
+          fi
+          if [[ $restore_ok -eq 0 ]]; then
+            echo "WARNING: app registration: rollback could not restore the previous Add/Remove Programs entry ($restore_detail)"
+            arp_reason="${arp_reason:+$arp_reason; }rollback could not restore the previous Add/Remove Programs entry ($restore_detail)"
+          fi
+        fi
         arp_ok=0
         arp_reason="${arp_reason:+$arp_reason; }Add/Remove Programs entry was not registered (reg.exe add ${reg_v[$i]} exit $reg_rc)"
         break

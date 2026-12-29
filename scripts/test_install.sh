@@ -6039,6 +6039,31 @@ check "registration: a failed reg write mid-loop rolls back and leaves no partia
    { [ ! -e '$TMP/reg-store.tsv' ] || ! grep -qF 'Uninstall\\Corral' '$TMP/reg-store.tsv'; } && \
    [ ! -e '$TMP/ps-shortcuts.tsv' ] && ! grep -qF 'CreateShortcut' '$TMP/ps.log' 2>/dev/null"
 
+# Q1 re-install rollback: seed a working registration, then fail the 3rd add on a second install;
+# the pre-existing key is restored (store byte-identical) instead of being deleted. A fresh counter
+# file makes REG_FAIL_AT=3 hit the third add of the retry, not the seventh overall.
+REG_RESTORE_HOME="$TMP/reg-home-restore"; profile_home "$REG_RESTORE_HOME"
+reg_reset
+reg_win_run "$REG_RESTORE_HOME" "$REG/restore-seed.log" --profile monitor --ui; rc_reg_seed=$?
+dump_on_fail "$rc_reg_seed" "$REG/restore-seed.log"
+REG_RESTORE_SNAPSHOT=$(sha256sum "$TMP/reg-store.tsv" | cut -d' ' -f1)
+: > "$TMP/reg.log"; : > "$TMP/ps.log"
+env HOME="$REG_RESTORE_HOME" PATH="$WIN_STUB:$STUB:$PATH" PS_LOG="$TMP/ps.log" REG_FAIL_AT=3 \
+  REG_COUNT_FILE="$TMP/reg-add-count-retry" CORRAL_UI_JAR="$UI_JAR" \
+  bash "$SRC/install.sh" --java "$FAKE_JAVA" \
+  --adb "$REG_RESTORE_HOME/Android/Sdk/platform-tools/adb" --jar "$JAR" --home "$REG_RESTORE_HOME" \
+  --profile monitor --ui </dev/null >"$REG/restore-retry.log" 2>&1; rc_reg_restore=$?
+dump_on_fail "$rc_reg_restore" "$REG/restore-retry.log"
+check "registration: a mid-loop failure restores a pre-existing registration instead of deleting it" bash -c \
+  "[ '$rc_reg_restore' -eq 0 ] && \
+   grep -qF 'WARNING: app registration: Add/Remove Programs entry was not registered (reg.exe add DisplayIcon exit 1)' '$REG/restore-retry.log' && \
+   grep -qF 'App registration: NOT registered' '$REG/restore-retry.log' && \
+   [ \"\$(sha256sum '$TMP/reg-store.tsv' | cut -d' ' -f1)\" = '$REG_RESTORE_SNAPSHOT' ] && \
+   [ \"\$(grep -cF 'delete HKCU' '$TMP/reg.log')\" -eq 1 ] && \
+   grep -qF '/v UninstallString' '$TMP/reg.log' && \
+   grep -qF '/v NoRepair' '$TMP/reg.log' && \
+   ! grep -qF 'rollback could not restore' '$REG/restore-retry.log'"
+
 REG_POS_HOME="$TMP/reg-home-posix"; profile_home "$REG_POS_HOME"
 reg_reset
 env HOME="$REG_POS_HOME" PATH="$STUB:$PATH" PS_LOG="$TMP/ps.log" CORRAL_UI_JAR="$UI_JAR" \
@@ -6335,7 +6360,8 @@ check "uninstall: a coexisting host keeps its registration and shortcuts when th
    grep -q '^Programs' '$TMP/ps-shortcuts.tsv' && grep -q '^Desktop' '$TMP/ps-shortcuts.tsv' && \
    ! grep -q 'delete' '$TMP/reg.log' && ! grep -qF 'Remove-Item' '$TMP/ps.log' && \
    [ -f '$REG_UN_HOST_AG/.corral/install.sh' ] && [ -f '$REG_UN_HOST_AG/.corral/corral.ico' ] && \
-   grep -qF \"Left in place (the Add/Remove Programs entry and shortcuts belong to this host\" '$REG/un-host-agent.log' && \
+   grep -qF \"Left in place (the Add/Remove Programs entry belongs to this host\" '$REG/un-host-agent.log' && \
+   ! grep -qF 'and shortcuts belong' '$REG/un-host-agent.log' && \
    grep -qF 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Corral' '$REG/un-host-agent.log'"
 
 # Q2 monitor-only cleanup: no host exists, so unregistration removes ARP/shortcuts and the two
@@ -6355,8 +6381,9 @@ check "uninstall: a monitor-only uninstall removes the owned registration and it
    grep '^Removed:' '$REG/un-mononly.log' | grep -qF '~/.corral/corral.ico' && \
    grep -qF 'delete HKCU' '$TMP/reg.log'"
 
-# Q2 monitor coexistence: host + monitor share the root; uninstalling the monitor keeps the host's
-# ARP entry, shortcuts and registration copies, and says so instead of unregistering.
+# Q2 monitor coexistence: host + monitor share the root; the monitor uninstall removes the console
+# launcher it owns, so owned shortcuts (which point at that launcher) go too, while the host's ARP
+# entry and registration copies stay and the note names only the ARP entry as the host's.
 REG_UN_HOST_MON="$TMP/reg-un-host-monitor"; profile_home "$REG_UN_HOST_MON"
 reg_reset
 reg_win_run "$REG_UN_HOST_MON" "$REG/un-host-monitor-host.log" --profile both --ui; rc_reg_un_hmh=$?
@@ -6364,20 +6391,52 @@ dump_on_fail "$rc_reg_un_hmh" "$REG/un-host-monitor-host.log"
 reg_win_run "$REG_UN_HOST_MON" "$REG/un-host-monitor-monitor.log" --profile monitor --ui; rc_reg_un_hmm=$?
 dump_on_fail "$rc_reg_un_hmm" "$REG/un-host-monitor-monitor.log"
 REG_UN_HOST_MON_STORE=$(sha256sum "$TMP/reg-store.tsv" | cut -d' ' -f1)
-REG_UN_HOST_MON_TABLE=$(sha256sum "$TMP/ps-shortcuts.tsv" | cut -d' ' -f1)
 : > "$TMP/reg.log"; : > "$TMP/ps.log"
 reg_win_uninstall "$REG_UN_HOST_MON" "$REG/un-host-monitor.log" --profile monitor; rc_reg_un_hm=$?
 dump_on_fail "$rc_reg_un_hm" "$REG/un-host-monitor.log"
-check "uninstall: a coexisting host keeps its registration and shortcuts when the monitor profile uninstalls" bash -c \
+check "uninstall: monitor-profile uninstall with a coexisting host removes owned shortcuts but keeps the host's ARP entry and copies" bash -c \
   "[ '$rc_reg_un_hm' -eq 0 ] && \
    [ \"\$(sha256sum '$TMP/reg-store.tsv' | cut -d' ' -f1)\" = '$REG_UN_HOST_MON_STORE' ] && \
    grep -qF 'Uninstall\\Corral' '$TMP/reg-store.tsv' && \
-   [ \"\$(sha256sum '$TMP/ps-shortcuts.tsv' | cut -d' ' -f1)\" = '$REG_UN_HOST_MON_TABLE' ] && \
-   grep -q '^Programs' '$TMP/ps-shortcuts.tsv' && grep -q '^Desktop' '$TMP/ps-shortcuts.tsv' && \
-   ! grep -q 'delete' '$TMP/reg.log' && ! grep -qF 'Remove-Item' '$TMP/ps.log' && \
    [ -f '$REG_UN_HOST_MON/.corral/install.sh' ] && [ -f '$REG_UN_HOST_MON/.corral/corral.ico' ] && \
-   grep -qF \"Left in place (the Add/Remove Programs entry and shortcuts belong to this host\" '$REG/un-host-monitor.log' && \
+   [ ! -s '$TMP/ps-shortcuts.tsv' ] && ! grep -q '^Programs' '$TMP/ps-shortcuts.tsv' && \
+   ! grep -q 'delete' '$TMP/reg.log' && \
+   grep -F \"GetFolderPath('Programs')\" '$TMP/ps.log' | grep -qF 'TargetPath' && \
+   grep -qF 'Remove-Item' '$TMP/ps.log' && \
+   grep '^Removed:' '$REG/un-host-monitor.log' | grep -qF 'Start Menu shortcut (Corral.lnk)' && \
+   grep '^Removed:' '$REG/un-host-monitor.log' | grep -qF 'desktop shortcut (Corral.lnk)' && \
+   ! grep '^Removed:' '$REG/un-host-monitor.log' | grep -qF 'Add/Remove Programs entry' && \
+   grep -qF \"Left in place (the Add/Remove Programs entry belongs to this host\" '$REG/un-host-monitor.log' && \
+   ! grep -qF 'and shortcuts belong' '$REG/un-host-monitor.log' && \
    grep -qF 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Corral' '$REG/un-host-monitor.log'"
+
+# Q2 negative monitor coexist case: a foreign shortcut (TargetPath = another launcher) is still left
+# in place and named by the --keep-arp shortcut pass, while the owned ARP entry and copies stay.
+REG_UN_HOST_MON_FOR="$TMP/reg-un-host-monitor-foreign"; profile_home "$REG_UN_HOST_MON_FOR"
+reg_reset
+reg_win_run "$REG_UN_HOST_MON_FOR" "$REG/un-host-mon-for-host.log" --profile both --ui; rc_reg_un_hmfh=$?
+dump_on_fail "$rc_reg_un_hmfh" "$REG/un-host-mon-for-host.log"
+reg_win_run "$REG_UN_HOST_MON_FOR" "$REG/un-host-mon-for-monitor.log" --profile monitor --ui; rc_reg_un_hmfm=$?
+dump_on_fail "$rc_reg_un_hmfm" "$REG/un-host-mon-for-monitor.log"
+shortcut_set_target Programs 'C:/Other/bin/corral-ui.bat'
+shortcut_set_target Desktop 'C:/Other/bin/corral-ui.bat'
+REG_UN_HOST_MON_FOR_STORE=$(sha256sum "$TMP/reg-store.tsv" | cut -d' ' -f1)
+: > "$TMP/reg.log"; : > "$TMP/ps.log"
+reg_win_uninstall "$REG_UN_HOST_MON_FOR" "$REG/un-host-mon-for.log" --profile monitor; rc_reg_un_hmf=$?
+dump_on_fail "$rc_reg_un_hmf" "$REG/un-host-mon-for.log"
+check "uninstall: foreign shortcuts are left and named in the monitor-coexist uninstall" bash -c \
+  "[ '$rc_reg_un_hmf' -eq 0 ] && \
+   [ \"\$(sha256sum '$TMP/reg-store.tsv' | cut -d' ' -f1)\" = '$REG_UN_HOST_MON_FOR_STORE' ] && \
+   grep -q '^Programs' '$TMP/ps-shortcuts.tsv' && grep -q '^Desktop' '$TMP/ps-shortcuts.tsv' && \
+   grep '^Programs' '$TMP/ps-shortcuts.tsv' | grep -qF 'C:/Other/bin/corral-ui.bat' && \
+   grep '^Desktop' '$TMP/ps-shortcuts.tsv' | grep -qF 'C:/Other/bin/corral-ui.bat' && \
+   ! grep -qF 'Remove-Item' '$TMP/ps.log' && \
+   grep -qF 'Left in place (the Start Menu shortcut points at another launcher: C:/Other/bin/corral-ui.bat)' '$REG/un-host-mon-for.log' && \
+   grep -qF 'Left in place (the desktop shortcut points at another launcher: C:/Other/bin/corral-ui.bat)' '$REG/un-host-mon-for.log' && \
+   ! grep '^Removed:' '$REG/un-host-mon-for.log' | grep -qF 'shortcut' && \
+   [ -f '$REG_UN_HOST_MON_FOR/.corral/install.sh' ] && [ -f '$REG_UN_HOST_MON_FOR/.corral/corral.ico' ] && \
+   ! grep -q 'delete' '$TMP/reg.log' && \
+   grep -qF \"Left in place (the Add/Remove Programs entry belongs to this host\" '$REG/un-host-mon-for.log'"
 
 # an unreadable shortcut: read fails, so it is left in place and named; ARP (owned) still goes.
 REG_UN_UR="$TMP/reg-un-unreadable"; profile_home "$REG_UN_UR"

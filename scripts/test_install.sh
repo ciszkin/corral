@@ -5526,7 +5526,8 @@ check "companions: uninstall prints no companion block" bash -c \
 # Package-manager stubs: each logs "<argv0> <args>" to $TMP/pkg.log on invocation (created lazily,
 # so the Task-1 row above can still prove no package manager was touched). sudo execs its argv so
 # "sudo apt-get ..." reaches the apt-get stub. apt-cache reports a Tailscale candidate only with
-# APT_HAS_TAILSCALE=1; apt-get fails on APT_FAIL=1; winget answers --version unless WINGET_FAIL=1.
+# APT_HAS_TAILSCALE=1; apt-get fails on APT_FAIL=1; winget answers --version unless WINGET_FAIL=1;
+# choco fails on CHOCO_FAIL=1; curl fails on CURL_FAIL=1.
 PKG_STUB="$TMP/pkgstub"; mkdir -p "$PKG_STUB"
 cat > "$PKG_STUB/winget" <<EOF
 #!/bin/sh
@@ -5538,6 +5539,7 @@ EOF
 cat > "$PKG_STUB/choco" <<EOF
 #!/bin/sh
 echo "\$0 \$*" >> "$TMP/pkg.log"
+if [ "\${CHOCO_FAIL:-0}" = 1 ]; then echo "choco: simulated failure" >&2; exit 1; fi
 exit 0
 EOF
 cat > "$PKG_STUB/apt-get" <<EOF
@@ -5565,6 +5567,7 @@ cat > "$PKG_STUB/curl" <<EOF
 #!/bin/sh
 echo "\$0 \$*" >> "$TMP/pkg.log"
 echo "curl-stub-ran" >&2
+if [ "\${CURL_FAIL:-0}" = 1 ]; then echo "curl: simulated failure" >&2; exit 1; fi
 exit 0
 EOF
 chmod +x "$PKG_STUB/winget" "$PKG_STUB/choco" "$PKG_STUB/apt-get" "$PKG_STUB/apt-cache" "$PKG_STUB/sudo" "$PKG_STUB/curl"
@@ -5578,13 +5581,14 @@ echo "\$0 \$*" >> "$TMP/pkg.log"
 exit 0
 EOF
 chmod +x "$SC_STUB/scrcpy"
-# A bare PATH for the direct function rows: bash and cat wrappers only, so the host's apt-get,
+# A bare PATH for the direct function rows: bash, sh and cat wrappers only, so the host's apt-get,
 # winget, tailscale, scrcpy and jq never leak into the candidate list or the logged argv.
 CP_BIN="$TMP/cmpbin"; mkdir -p "$CP_BIN"
-CP_REAL_BASH=$(command -v bash); CP_REAL_CAT=$(command -v cat)
+CP_REAL_BASH=$(command -v bash); CP_REAL_SH=$(command -v sh); CP_REAL_CAT=$(command -v cat)
 printf '#!/bin/sh\nexec %s "$@"\n' "$CP_REAL_BASH" > "$CP_BIN/bash"
+printf '#!/bin/sh\nexec %s "$@"\n' "$CP_REAL_SH" > "$CP_BIN/sh"
 printf '#!/bin/sh\nexec %s "$@"\n' "$CP_REAL_CAT" > "$CP_BIN/cat"
-chmod +x "$CP_BIN/bash" "$CP_BIN/cat"
+chmod +x "$CP_BIN/bash" "$CP_BIN/sh" "$CP_BIN/cat"
 # The companion functions extracted from install.sh (no installer run, no package call) so the
 # interactive logic is covered on hosts without script(1) too.
 CP_FUNCS="$TMP/companion-funcs.sh"
@@ -5730,6 +5734,41 @@ cp_direct 0 "$PKG_STUB:$CP_BIN" $'bogus\nbogus\n' "$TMP/ct-invalid.log" APT_HAS_
 check "companions: two invalid answers select none and install nothing (direct)" bash -c \
   "[ '$rc_cti' -eq 0 ] && grep -qF 'Not a valid selection' '$TMP/ct-invalid.log' && grep -qF 'Install manually later:' '$TMP/ct-invalid.log' && ! grep -qF 'Install these' '$TMP/ct-invalid.log' && [ ! -s '$TMP/pkg.log' ]"
 
+# F1/F2/F3 follow-ups: next-step hints, pipeline-failure honesty, choco fallback.
+rm -f "$TMP/pkg.log"
+cp_direct 0 "$PKG_STUB:$CP_BIN" $'2\ny\n' "$TMP/ct-tailfail.log" APT_HAS_TAILSCALE=0 CURL_FAIL=1; rc_cttf=$?
+check "companions: failing Tailscale official-script download prints NOT installed and keeps exit 0 (direct)" bash -c \
+  "[ '$rc_cttf' -eq 0 ] && grep -qF 'NOT installed: tailscale - ' '$TMP/ct-tailfail.log' && grep -qF 'Install manually later:' '$TMP/ct-tailfail.log' && grep -qF 'curl -fsSL https://tailscale.com/install.sh | sh' '$TMP/ct-tailfail.log' && ! grep -qF 'sudo tailscale up' '$TMP/ct-tailfail.log' && grep -qF 'curl -fsSL https://tailscale.com/install.sh' '$TMP/pkg.log'"
+
+rm -f "$TMP/pkg.log"
+cp_direct 0 "$PKG_STUB:$CP_BIN" $'2\ny\n' "$TMP/ct-tailstep.log" APT_HAS_TAILSCALE=0; rc_ctts=$?
+check "companions: installed Linux Tailscale prints sudo tailscale up as a next step and never runs it (direct)" bash -c \
+  "[ '$rc_ctts' -eq 0 ] && grep -qF 'sudo tailscale up' '$TMP/ct-tailstep.log' && ! grep -qF 'tailscale up' '$TMP/pkg.log'"
+
+if cp_has_udev_rules; then
+  echo "skip companions: host already has Android udev rules; the udev next-step row has no case here" >&2
+else
+  rm -f "$TMP/pkg.log"
+  cp_direct 0 "$PKG_STUB:$CP_BIN" $'3\ny\n' "$TMP/ct-udevstep.log" APT_HAS_TAILSCALE=0; rc_ctus=$?
+  check "companions: installed udev rules prints reload and replug next steps and never runs them (direct)" bash -c \
+    "[ '$rc_ctus' -eq 0 ] && grep -qF 'udevadm control --reload-rules' '$TMP/ct-udevstep.log' && grep -qF 'replug' '$TMP/ct-udevstep.log' && ! grep -qF 'udevadm' '$TMP/pkg.log' && grep -qF 'apt-get install -y android-sdk-platform-tools-common' '$TMP/pkg.log'"
+fi
+
+rm -f "$TMP/pkg.log"
+cp_direct 1 "$PKG_STUB:$CP_BIN" $'1\ny\n' "$TMP/ct-winstep.log"; rc_ctws=$?
+check "companions: winget install on the Windows branch prints the new-shell hint (direct)" bash -c \
+  "[ '$rc_ctws' -eq 0 ] && grep -qF 'new shell' '$TMP/ct-winstep.log' && grep -qF 'WinGet Links' '$TMP/ct-winstep.log' && grep -qF 'PATH' '$TMP/ct-winstep.log' && grep -qF 'winget install -e --id Genymobile.scrcpy' '$TMP/pkg.log'"
+
+rm -f "$TMP/pkg.log"
+cp_direct 0 "$PKG_STUB:$CP_BIN" $'all\nn\n' "$TMP/ct-nostep.log" APT_HAS_TAILSCALE=0; rc_ctns=$?
+check "companions: declined tools print no next-step hint (direct)" bash -c \
+  "[ '$rc_ctns' -eq 0 ] && ! grep -qF 'Next steps' '$TMP/ct-nostep.log' && ! grep -qF 'tailscale up' '$TMP/ct-nostep.log' && ! grep -qF 'udevadm control' '$TMP/ct-nostep.log' && ! grep -qF 'WinGet Links' '$TMP/ct-nostep.log' && ! grep -qF ' install ' '$TMP/pkg.log'"
+
+rm -f "$TMP/pkg.log"
+cp_direct 1 "$PKG_STUB:$CP_BIN" $'1\ny\n' "$TMP/ct-choco.log" WINGET_FAIL=1 CHOCO_FAIL=1; rc_ctch=$?
+check "companions: choco failure prints the elevated choco fallback, never winget (direct)" bash -c \
+  "[ '$rc_ctch' -eq 0 ] && grep -qF 'Commands to run:' '$TMP/ct-choco.log' && grep -qF 'NOT installed: scrcpy - choco install -y scrcpy (run it from an elevated prompt)' '$TMP/ct-choco.log' && grep -qF 'Install manually later:' '$TMP/ct-choco.log' && ! grep -qF 'winget install' '$TMP/ct-choco.log' && grep -qF 'choco install -y scrcpy' '$TMP/pkg.log'"
+
 # --- non-PTY full-installer hint rows (also runnable on hosts without script(1)) ---
 CP_HOME="$TMP/comp-home"; profile_home "$CP_HOME"
 rm -f "$TMP/pkg.log"
@@ -5835,6 +5874,13 @@ if command -v script >/dev/null 2>&1; then
     check "companions: no package manager found lists manual commands only" bash -c \
       "[ '$rc_ptn' -eq 0 ] && grep -qF 'No supported package manager found' '$TMP/pt-nopkg.log' && grep -qF 'Install manually later:' '$TMP/pt-nopkg.log' && grep -qF 'winget install -e --id Genymobile.scrcpy' '$TMP/pt-nopkg.log' && ! grep -qF 'Install these' '$TMP/pt-nopkg.log' && ! grep -qF ' install ' '$TMP/pkg.log'"
   fi
+
+  # F4: --answers-file is unattended even on a TTY: hints only, no companion prompt, no package call.
+  ( umask 077; printf 'CORRAL_PROFILE=both\n' > "$TMP/cp-answers.answers" )
+  rm -f "$TMP/pkg.log"
+  ( export PATH="$PKG_STUB:$STUB:$PATH"; export APT_HAS_TAILSCALE=0; run_pty $'\n' "--answers-file $TMP/cp-answers.answers --no-ui" ) >"$TMP/pt-answers.log" 2>&1; rc_pta=$?
+  check "companions: --answers-file on a TTY prints hints only and never prompts" bash -c \
+    "[ '$rc_pta' -eq 0 ] && grep -qF 'Optional companion tools' '$TMP/pt-answers.log' && grep -qF 'Install manually later:' '$TMP/pt-answers.log' && ! grep -qF 'Install these' '$TMP/pt-answers.log' && ! grep -qF 'Select companion tools' '$TMP/pt-answers.log' && [ ! -s '$TMP/pkg.log' ]"
 
   rm -f "$TMP/pkg.log"
   ( export PATH="$PKG_STUB:$STUB:$PATH"; run_pty $'\n' "--no-suggest" ) >"$TMP/pt-nosuggest.log" 2>&1; rc_ptns=$?
@@ -6390,6 +6436,12 @@ check "docs: CUTOVER companion section states no silent installs, no repo withou
   "grep -qF 'No silent installs' '$DOCDIR/CUTOVER.md' && grep -qF 'Install these N tools? [y/N]' '$DOCDIR/CUTOVER.md' && grep -qF 'never read from an answers file' '$DOCDIR/CUTOVER.md' && grep -qF 'named before it runs' '$DOCDIR/CUTOVER.md' && grep -qF 'pkgs.tailscale.com' '$DOCDIR/CUTOVER.md' && grep -qF 'never upgrades a tool that is already present' '$DOCDIR/CUTOVER.md' && grep -qF 'does not remove companion tools' '$DOCDIR/CUTOVER.md' && grep -qF 'companions installed through this block stay' '$DOCDIR/CUTOVER.md' && grep -qF 'never changes the core exit code' '$DOCDIR/CUTOVER.md' && grep -qF 'Install INCOMPLETE' '$DOCDIR/CUTOVER.md'"
 check "docs: CUTOVER companion section gives both flags, the auto default, skip conditions and Linux sudo semantics" bash -c \
   "grep -qF -- '--suggest-tools' '$DOCDIR/CUTOVER.md' && grep -qF -- '--no-suggest' '$DOCDIR/CUTOVER.md' && grep -qF 'default: prompt on a TTY, hints otherwise' '$DOCDIR/CUTOVER.md' && grep -qF 'stdin and stdout' '$DOCDIR/CUTOVER.md' && grep -qF 'sandbox (' '$DOCDIR/CUTOVER.md' && grep -qF -- '--home DIR' '$DOCDIR/CUTOVER.md' && grep -qF -- '--uninstall' '$DOCDIR/CUTOVER.md' && grep -qF 'reads its own password' '$DOCDIR/CUTOVER.md' && grep -qF 'Windows never uses \`sudo\`' '$DOCDIR/CUTOVER.md' && grep -qF 'stays a preflight concern of the core install' '$DOCDIR/CUTOVER.md' && grep -qF 'not companions' '$DOCDIR/CUTOVER.md'"
+check "docs: CUTOVER companion section says --answers-file runs print hints only and never prompt" bash -c \
+  "grep -qF -- '--answers-file' '$DOCDIR/CUTOVER.md' && grep -qF 'prints companion hints only and never' '$DOCDIR/CUTOVER.md' && grep -qF 'prompts for companions' '$DOCDIR/CUTOVER.md'"
+check "docs: CUTOVER companion section states next steps are printed and never run" bash -c \
+  "grep -qF 'next-step commands' '$DOCDIR/CUTOVER.md' && grep -qF 'never runs them' '$DOCDIR/CUTOVER.md' && grep -qF 'replug' '$DOCDIR/CUTOVER.md' && grep -qF 'sudo udevadm control --reload-rules' '$DOCDIR/CUTOVER.md' && grep -qF 'sudo tailscale up' '$DOCDIR/CUTOVER.md' && grep -qF 'new shell' '$DOCDIR/CUTOVER.md' && grep -qF 'WinGet Links' '$DOCDIR/CUTOVER.md' && grep -qF 'fresh shell' '$DOCDIR/CUTOVER.md'"
+check "docs: CUTOVER companion section states failing downloads and choco failures are reported" bash -c \
+  "grep -qF 'failing download' '$DOCDIR/CUTOVER.md' && grep -qF 'pipefail' '$DOCDIR/CUTOVER.md' && grep -qF 'choco needs' '$DOCDIR/CUTOVER.md' && grep -qF 'run it from an elevated prompt' '$DOCDIR/CUTOVER.md' && grep -qF 'elevated choco' '$DOCDIR/CUTOVER.md'"
 check "docs: README links the companion section" \
   grep -qF '](CUTOVER.md#companion-tools)' "$DOCDIR/README.md"
 check "docs: README says the installer can suggest optional companion tools after a successful install" bash -c \

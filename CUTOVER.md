@@ -414,12 +414,17 @@ The block runs after a successful core install, once the core install has
 finished and before the closing summary. It is skipped on `--uninstall`, in a
 sandbox (`--home DIR` different from `$HOME`), after an INCOMPLETE core install
 (a jar or launcher could not be replaced), and with `--no-suggest`.
+An `--answers-file` run is unattended: it prints companion hints only and never
+prompts for companions, even when stdin and stdout are a TTY (companion answers
+are never read from an answers file).
 
 ### Flags and defaults
 
 - `--suggest-tools`: offer optional companion tools after a successful install;
   default: prompt on a TTY, hints otherwise.
 - `--no-suggest`: no companion suggestions or hints.
+- `--answers-file FILE`: unattended; companion hints only, never a companion
+  prompt.
 - With neither flag, the default is auto: when stdin and stdout are both a TTY
   the installer shows a numbered selection and then the exact-command
   confirmation; in a non-TTY or unattended run (CI, pipes, a scheduled task) it
@@ -444,8 +449,27 @@ sandbox (`--home DIR` different from `$HOME`), after an INCOMPLETE core install
   removes only what Corral itself installed.
 - **Failures keep the core install.** A companion install that fails prints
   `NOT installed: <id> - <manual command>` and lists the manual command again
-  under `Install manually later:`. It never changes the core exit code and never
-  produces an `Install INCOMPLETE` result.
+  under `Install manually later:`. A failing download in the Tailscale
+  official-script pipeline (`curl ... | sh`) is a failure too: the command runs
+  with `pipefail`, so a failed download prints `NOT installed` and the manual
+  fallback rather than counting as installed. On Windows choco needs
+  elevation: a choco failure prints the elevated choco command
+  (`choco install -y <id> (run it from an elevated prompt)`), never a winget
+  command, and the manual list shows the elevated choco commands for the
+  selectable tools. It never changes the core exit code and never produces an
+  `Install INCOMPLETE` result.
+
+### Next steps after an install
+
+After a companion installs successfully the block prints next-step commands and
+hints only; it never runs them (nothing is executed beyond the confirmed install
+commands). Installing the Linux udev rules prints a replug hint and
+`sudo udevadm control --reload-rules`. Installing Linux Tailscale prints
+`sudo tailscale up`. Installing any Windows tool through winget or choco prints
+a hint to open a new shell so WinGet Links and PATH see the new tools (the
+console finds scrcpy on a fresh shell). Linux scrcpy and jq are on PATH
+immediately and need no next step. A declined or failed install prints no next
+step for that tool.
 
 ### `sudo` on Linux
 
@@ -469,6 +493,11 @@ choco install -y tailscale
 choco install -y jq
 Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0
 ```
+
+When choco is the detected source (winget absent or broken), the manual
+fallback and failure lines name the elevated choco command
+(`choco install -y <id>` with `run it from an elevated prompt`) instead of the
+winget lines, because choco needs elevation.
 
 Linux (apt; the Tailscale line is only for a distro that carries the package):
 

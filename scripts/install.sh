@@ -466,6 +466,23 @@ companion_install_cmd() {
   esac
 }
 
+# companion_manual_cmd <id> <source> <table manual>: the fallback command shown when a candidate
+# is not installed. Windows choco is chosen when winget is absent or broken, so its selectable
+# candidates fall back to the elevated choco command instead of the winget table row; hint-only
+# ids keep their own manual hint.
+companion_manual_cmd() {
+  local id="$1" src="$2" fallback="$3"
+  case "$id" in
+    openssh-server|emulator-accel) printf '%s\n' "$fallback"; return 0;;
+  esac
+  if [[ "$src" == choco ]]; then
+    case "$id" in
+      scrcpy|tailscale|jq) printf 'choco install -y %s (run it from an elevated prompt)\n' "$id"; return 0;;
+    esac
+  fi
+  printf '%s\n' "$fallback"
+}
+
 # Hints-only body: the non-interactive / unattended output (no prompt, no package-manager call).
 companions_hints() {
   local id name benefit rec opt manual tier
@@ -492,7 +509,7 @@ companions_hints() {
 # anything runs. Bare Enter, EOF, invalid input and anything but y/yes install nothing. Always
 # returns 0 so the installer's exit status is unchanged.
 companions_interactive() {
-  local src id name benefit rec opt manual tier i j
+  local src id name benefit rec opt manual tier eff_manual i j
   local has_mgr=0
   local sel_ids=() sel_names=() sel_benefits=() sel_tiers=() sel_manuals=()
   local hint_lines=() cand_ids=() cand_manuals=()
@@ -505,7 +522,8 @@ companions_interactive() {
     [[ -n "$id" ]] || continue
     companion_present "$id" && continue
     if [[ -n "$rec" ]]; then tier=recommended; else tier=optional; fi
-    cand_ids+=("$id"); cand_manuals+=("$manual")
+    eff_manual=$(companion_manual_cmd "$id" "$src" "$manual")
+    cand_ids+=("$id"); cand_manuals+=("$eff_manual")
     if [[ "$id" == openssh-server || "$id" == emulator-accel || $has_mgr -eq 0 ]]; then
       hint_lines+=("  $name - $benefit [$tier]")
     else
@@ -516,9 +534,9 @@ companions_interactive() {
         apt-get:scrcpy|apt-get:tailscale|apt-get:udev-rules|apt-get:jq) usable=1;;
       esac
       if [[ $usable -eq 1 ]]; then
-        sel_ids+=("$id"); sel_names+=("$name"); sel_benefits+=("$benefit"); sel_tiers+=("$tier"); sel_manuals+=("$manual")
+        sel_ids+=("$id"); sel_names+=("$name"); sel_benefits+=("$benefit"); sel_tiers+=("$tier"); sel_manuals+=("$eff_manual")
       else
-        hint_lines+=("  $name - $benefit [$tier] - hint only: $manual")
+        hint_lines+=("  $name - $benefit [$tier] - hint only: $eff_manual")
       fi
     fi
   done < <(companion_candidates)
@@ -638,13 +656,39 @@ companions_interactive() {
 
   echo
   local installed_list=" "
+  local installed_any=0 installed_udev=0 installed_tailscale_linux=0
   for ((i=0; i<${#sel_cmds[@]}; i++)); do
-    if bash -c "${sel_cmds[$i]}"; then
+    # pipefail: a failing download in the Tailscale "curl ... | sh" pipeline must fail the command
+    # (sh would otherwise mask curl's non-zero status with 0).
+    if bash -o pipefail -c "${sel_cmds[$i]}"; then
       installed_list="${installed_list}${sel_cmd_ids[$i]} "
+      installed_any=1
+      case "${sel_cmd_ids[$i]}" in
+        udev-rules) [[ "$src" == apt-get ]] && installed_udev=1;;
+        tailscale) [[ "$src" == apt-get ]] && installed_tailscale_linux=1;;
+      esac
     else
       echo "NOT installed: ${sel_cmd_ids[$i]} - ${sel_cmd_manuals[$i]}"
     fi
   done
+
+  # Next steps are printed only (never executed) and only for tools that installed successfully.
+  local next_header=0
+  if [[ $installed_udev -eq 1 ]]; then
+    echo
+    echo "Next steps (run these yourself; nothing here runs them):"
+    next_header=1
+    echo "  Android udev rules: replug USB devices, then run: sudo udevadm control --reload-rules"
+  fi
+  if [[ $installed_tailscale_linux -eq 1 ]]; then
+    if [[ $next_header -eq 0 ]]; then echo; echo "Next steps (run these yourself; nothing here runs them):"; next_header=1; fi
+    echo "  Tailscale: run: sudo tailscale up"
+  fi
+  if [[ $installed_any -eq 1 && ( "$src" == winget || "$src" == choco ) ]]; then
+    if [[ $next_header -eq 0 ]]; then echo; echo "Next steps (run these yourself; nothing here runs them):"; next_header=1; fi
+    echo "  Windows tools: open a new shell so WinGet Links / PATH sees the new tools (the console finds scrcpy on a fresh shell)"
+  fi
+
   echo
   echo "Install manually later:"
   for ((i=0; i<${#cand_ids[@]}; i++)); do
@@ -657,10 +701,11 @@ companions_interactive() {
 
 # suggest_companions: the optional post-install block. Skipped on --uninstall, in a sandbox
 # (--home DIR different from $HOME), with --no-suggest, and after an INCOMPLETE core install.
+# An --answers-file run is unattended even on a TTY: it takes the hints path and never prompts.
 suggest_companions() {
   [[ $UNINSTALL -eq 1 || $SANDBOX -eq 1 || $SUGGEST == off ]] && return 0
   [[ ${JAR_FAILED:-0} -eq 1 || ${UI_JAR_FAILED:-0} -eq 1 || ${UI_LAUNCHER_FAILED:-0} -eq 1 || ${CLIENT_JAR_FAILED:-0} -eq 1 ]] && return 0
-  if [[ -t 0 && -t 1 && "$SUGGEST" != off ]]; then
+  if [[ -t 0 && -t 1 && "$SUGGEST" != off && -z "${ANSWERS_FILE:-}" ]]; then
     companions_interactive
   else
     companions_hints

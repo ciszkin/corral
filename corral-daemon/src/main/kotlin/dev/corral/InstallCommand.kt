@@ -245,7 +245,7 @@ internal fun installSummaryLines(plan: InstallPlan): List<String> {
             if (plan.console) {
                 lines += "  $root/.corral/corral-ui-all.jar (console jar)"
                 if (plan.windows) {
-                    lines += "  $bin/corral-ui.bat (Windows console launcher; no app-grid launcher or Start Menu entry)"
+                    lines += "  $bin/corral-ui.bat (Windows console launcher; Start Menu and desktop shortcuts + Add/Remove Programs entry)"
                 } else {
                     lines += "  $bin/corral-ui (console shim) + ~/.local/share/applications/corral-ui.desktop launcher"
                     lines += "  ~/.local/share/icons/corral.png + .sha"

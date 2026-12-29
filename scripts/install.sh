@@ -567,7 +567,7 @@ companions_interactive() {
 
   # Selection grammar: empty/EOF = none; all = every selectable candidate; otherwise comma/space
   # separated 1-based numbers. Invalid input gets one re-ask, then none.
-  local ans="" chosen=() attempt tok n seen ok line_tokens ordered=()
+  local ans="" chosen=() attempt tok n seen ok line_tokens toks=() ordered=() k
   for attempt in 1 2; do
     printf 'Select companion tools to install (numbers, or all; Enter for none): '
     IFS= read -r ans || ans=""
@@ -581,7 +581,12 @@ companions_interactive() {
     fi
     ok=1
     line_tokens=${ans//,/ }
-    for tok in $line_tokens; do
+    # Split with read -a (no pathname expansion): a literal "*" must be rejected, not globbed into
+    # numbers by files named 1, 2, ... in the current directory.
+    toks=()
+    read -r -a toks <<< "$line_tokens"
+    for ((k=0; k<${#toks[@]}; k++)); do
+      tok=${toks[$k]}
       case "$tok" in
         ''|*[!0-9]*) ok=0; break;;
       esac

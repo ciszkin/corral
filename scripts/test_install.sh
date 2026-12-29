@@ -5607,6 +5607,18 @@ chmod +x "$CP_BIN/bash" "$CP_BIN/sh" "$CP_BIN/cat"
 # interactive logic is covered on hosts without script(1) too.
 CP_FUNCS="$TMP/companion-funcs.sh"
 awk '/^COMPANION_DOC=/{print} /^(trim_ws|companions?_[a-z_]+)\(\) \{/{f=1} f{print} f&&/^}/{f=0}' "$SRC/install.sh" > "$CP_FUNCS"
+# Guard the brittle extraction: every function the direct rows call (and every helper those call)
+# must have been extracted, or the rows would fail later with an obscure missing-function error.
+CP_REQUIRED_FUNCS="trim_ws companion_candidates companion_present companion_source companion_install_cmd companion_manual_cmd companions_hints companions_interactive"
+cp_missing_funcs=""
+for cp_fn in $CP_REQUIRED_FUNCS; do
+  grep -qE "^${cp_fn}\(\) \{" "$CP_FUNCS" || cp_missing_funcs="$cp_missing_funcs $cp_fn"
+done
+if [ -n "$cp_missing_funcs" ]; then
+  echo "ERROR: companion function extraction from install.sh is missing:$cp_missing_funcs (update the awk pattern or CP_REQUIRED_FUNCS)" >&2
+fi
+check "companions: the extracted companion functions include every function the direct rows call" \
+  test -z "$cp_missing_funcs"
 cp_direct() { # cp_direct <windows 0|1> <path> <input> <log> [env assignments...]
   local win="$1" cpath="$2" input="$3" log="$4"; shift 4
   printf '%s' "$input" | env PATH="$cpath" HOME="$TMPHOME" IS_WINDOWS="$win" COMPANION_DOC="CUTOVER.md#companion-tools" "$@" \
@@ -5675,7 +5687,7 @@ check "companions: Linux Tailscale commands prefer the apt package when apt-cach
 rm -f "$TMP/pkg.log"
 cp_direct 0 "$PKG_STUB:$CP_BIN" $'\n' "$TMP/ct-empty.log" APT_HAS_TAILSCALE=0; rc_cte=$?
 check "companions: empty Enter installs nothing and prints manual commands (direct)" bash -c \
-  "[ '$rc_cte' -eq 0 ] && grep -qF 'Optional companion tools' '$TMP/ct-empty.log' && grep -qF 'scrcpy - console live view [recommended] (apt-get)' '$TMP/ct-empty.log' && grep -qF 'Android udev rules' '$TMP/ct-empty.log' && grep -qF 'Install manually later:' '$TMP/ct-empty.log' && grep -qF 'sudo apt-get install -y scrcpy' '$TMP/ct-empty.log' && grep -qF 'CUTOVER.md#companion-tools' '$TMP/ct-empty.log' && [ ! -s '$TMP/pkg.log' ]"
+  "[ '$rc_cte' -eq 0 ] && grep -qF 'Optional companion tools' '$TMP/ct-empty.log' && grep -qF 'scrcpy - console live view [recommended] (apt-get)' '$TMP/ct-empty.log' && grep -qF 'Install manually later:' '$TMP/ct-empty.log' && grep -qF 'sudo apt-get install -y scrcpy' '$TMP/ct-empty.log' && grep -qF 'CUTOVER.md#companion-tools' '$TMP/ct-empty.log' && [ ! -s '$TMP/pkg.log' ]"
 
 rm -f "$TMP/pkg.log"
 cp_direct 1 "$PKG_STUB:$CP_BIN" $'1\ny\n' "$TMP/ct-winy.log"; rc_ctwy=$?
@@ -5748,6 +5760,12 @@ cp_direct 0 "$PKG_STUB:$CP_BIN" $'bogus\nbogus\n' "$TMP/ct-invalid.log" APT_HAS_
 check "companions: two invalid answers select none and install nothing (direct)" bash -c \
   "[ '$rc_cti' -eq 0 ] && grep -qF 'Not a valid selection' '$TMP/ct-invalid.log' && grep -qF 'Install manually later:' '$TMP/ct-invalid.log' && ! grep -qF 'Install these' '$TMP/ct-invalid.log' && [ ! -s '$TMP/pkg.log' ]"
 
+GLOB_DIR="$TMP/cp-globdir"; mkdir -p "$GLOB_DIR"; : > "$GLOB_DIR/1"; : > "$GLOB_DIR/2"
+rm -f "$TMP/pkg.log"
+( cd "$GLOB_DIR" && cp_direct 0 "$PKG_STUB:$CP_BIN" $'*\n*\n' "$TMP/ct-glob.log" APT_HAS_TAILSCALE=0 ); rc_ctgl=$?
+check "companions: glob characters are not pathname-expanded into a selection (direct)" bash -c \
+  "[ '$rc_ctgl' -eq 0 ] && grep -qF 'Not a valid selection' '$TMP/ct-glob.log' && grep -qF 'Install manually later:' '$TMP/ct-glob.log' && ! grep -qF 'Install these' '$TMP/ct-glob.log' && ! grep -qF 'Commands to run:' '$TMP/ct-glob.log' && [ ! -s '$TMP/pkg.log' ]"
+
 # F1/F2/F3 follow-ups: next-step hints, pipeline-failure honesty, choco fallback.
 rm -f "$TMP/pkg.log"
 cp_direct 0 "$PKG_STUB:$CP_BIN" $'2\ny\n' "$TMP/ct-tailfail.log" APT_HAS_TAILSCALE=0 CURL_FAIL=1; rc_cttf=$?
@@ -5784,33 +5802,37 @@ check "companions: choco failure prints the elevated choco fallback, never winge
   "[ '$rc_ctch' -eq 0 ] && grep -qF 'Commands to run:' '$TMP/ct-choco.log' && grep -qF 'NOT installed: scrcpy - choco install -y scrcpy (run it from an elevated prompt)' '$TMP/ct-choco.log' && grep -qF 'Install manually later:' '$TMP/ct-choco.log' && ! grep -qF 'winget install' '$TMP/ct-choco.log' && grep -qF 'choco install -y scrcpy' '$TMP/pkg.log'"
 
 # --- non-PTY full-installer hint rows (also runnable on hosts without script(1)) ---
-CP_HOME="$TMP/comp-home"; profile_home "$CP_HOME"
+COMP_HOME="$TMP/comp-home"; profile_home "$COMP_HOME"
 rm -f "$TMP/pkg.log"
-env HOME="$CP_HOME" PATH="$STUB:$PATH" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
-  --adb "$CP_HOME/Android/Sdk/platform-tools/adb" --jar "$JAR" --home "$CP_HOME" </dev/null >"$TMP/cp-hint-linux.log" 2>&1; rc_cphl=$?
-CP_WIN_HOME="$TMP/comp-win-home"; profile_home "$CP_WIN_HOME"
-env HOME="$CP_WIN_HOME" PATH="$WIN_STUB:$STUB:$PATH" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
-  --adb "$CP_WIN_HOME/Android/Sdk/platform-tools/adb" --jar "$JAR" --no-ui --home "$CP_WIN_HOME" \
+env HOME="$COMP_HOME" PATH="$STUB:$PATH" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
+  --adb "$COMP_HOME/Android/Sdk/platform-tools/adb" --jar "$JAR" --home "$COMP_HOME" </dev/null >"$TMP/cp-hint-linux.log" 2>&1; rc_cphl=$?
+COMP_WIN_HOME="$TMP/comp-win-home"; profile_home "$COMP_WIN_HOME"
+env HOME="$COMP_WIN_HOME" PATH="$WIN_STUB:$STUB:$PATH" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
+  --adb "$COMP_WIN_HOME/Android/Sdk/platform-tools/adb" --jar "$JAR" --no-ui --home "$COMP_WIN_HOME" \
   </dev/null >"$TMP/cp-hint-win.log" 2>&1; rc_cphw=$?
-check "companions: udev-rules is listed on Linux hints and absent on the MINGW branch (hints)" bash -c \
-  "[ '$rc_cphl' -eq 0 ] && [ '$rc_cphw' -eq 0 ] && grep -qF 'Android udev rules' '$TMP/cp-hint-linux.log' && ! grep -qF 'udev' '$TMP/cp-hint-win.log'"
+if cp_has_udev_rules; then
+  echo "skip companions: host already has Android udev rules; the udev hints row has no case here" >&2
+else
+  check "companions: udev-rules is listed on Linux hints and absent on the MINGW branch (hints)" bash -c \
+    "[ '$rc_cphl' -eq 0 ] && [ '$rc_cphw' -eq 0 ] && grep -qF 'Android udev rules' '$TMP/cp-hint-linux.log' && ! grep -qF 'udev' '$TMP/cp-hint-win.log'"
+fi
 
 rm -f "$TMP/pkg.log"
-env HOME="$CP_HOME" PATH="$SC_STUB:$STUB:$PATH" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
-  --adb "$CP_HOME/Android/Sdk/platform-tools/adb" --jar "$JAR" --home "$CP_HOME" --suggest-tools \
+env HOME="$COMP_HOME" PATH="$SC_STUB:$STUB:$PATH" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
+  --adb "$COMP_HOME/Android/Sdk/platform-tools/adb" --jar "$JAR" --home "$COMP_HOME" --suggest-tools \
   </dev/null >"$TMP/cp-hint-present.log" 2>&1; rc_cphp=$?
 check "companions: already-present scrcpy is not listed in hints and runs no package manager" bash -c \
   "[ '$rc_cphp' -eq 0 ] && grep -qF 'Optional companion tools' '$TMP/cp-hint-present.log' && ! grep -qF 'console live view' '$TMP/cp-hint-present.log' && [ ! -s '$TMP/pkg.log' ]"
 
 rm -f "$TMP/pkg.log"
-env HOME="$CP_HOME" PATH="$STUB:$PATH" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
-  --adb "$CP_HOME/Android/Sdk/platform-tools/adb" --jar "$JAR" --home "$CP_HOME" --suggest-tools \
+env HOME="$COMP_HOME" PATH="$STUB:$PATH" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
+  --adb "$COMP_HOME/Android/Sdk/platform-tools/adb" --jar "$JAR" --home "$COMP_HOME" --suggest-tools \
   </dev/null >"$TMP/cp-hint-manual.log" 2>&1; rc_cphm=$?
 check "companions: non-TTY --suggest-tools with package-manager stubs is hints only and prints manual commands" bash -c \
   "[ '$rc_cphm' -eq 0 ] && grep -qF 'Install manually later:' '$TMP/cp-hint-manual.log' && grep -qF 'install KVM' '$TMP/cp-hint-manual.log' && ! grep -qF 'Install these' '$TMP/cp-hint-manual.log' && [ ! -e '$TMP/pkg.log' ]"
 rm -f "$TMP/pkg.log"
-env HOME="$CP_HOME" PATH="$PKG_STUB:$STUB:$PATH" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
-  --adb "$CP_HOME/Android/Sdk/platform-tools/adb" --jar "$JAR" --home "$CP_HOME" --suggest-tools \
+env HOME="$COMP_HOME" PATH="$PKG_STUB:$STUB:$PATH" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
+  --adb "$COMP_HOME/Android/Sdk/platform-tools/adb" --jar "$JAR" --home "$COMP_HOME" --suggest-tools \
   </dev/null >"$TMP/cp-hint-stub.log" 2>&1; rc_cphs=$?
 check "companions: non-TTY --suggest-tools never calls a package manager even with stubs on PATH" bash -c \
   "[ '$rc_cphs' -eq 0 ] && grep -qF 'Optional companion tools' '$TMP/cp-hint-stub.log' && ! grep -qF 'Install these' '$TMP/cp-hint-stub.log' && [ ! -s '$TMP/pkg.log' ]"
@@ -5880,6 +5902,7 @@ if command -v script >/dev/null 2>&1; then
   printf '%s\n' '#!/bin/sh' 'echo "MINGW64_NT-10.0-22631"' > "$PP_NOPKG/uname"
   printf '#!/bin/sh\necho "$0 $*" >> "%s"\nexit 1\n' "$TMP/pkg.log" > "$PP_NOPKG/winget"
   chmod +x "$PP_NOPKG/uname" "$PP_NOPKG/winget"
+  ps_stub "$PP_NOPKG"
   rm -f "$TMP/pkg.log"
   if command -v choco >/dev/null 2>&1; then
     echo "skip companions: host has choco; the PTY no-package-manager row has no case here" >&2
@@ -6411,6 +6434,41 @@ check "uninstall: a shortcut that cannot be removed is left in place and named" 
    ! grep -qF 'Get-ChildItem' '$TMP/ps.log' && \
    ! grep '^Removed:' '$REG/un-rmfail.log' | grep -qF 'shortcut' && \
    grep -qF 'delete HKCU' '$TMP/reg.log'"
+
+# ===== row 30 / F1: the LATE stub dirs (created after the first audit) are covered too =====
+# The audit above runs before ROW 109/112/114, the companion PTY block (PP_NOPKG exists only where
+# script(1) does) and the registration/unregistration rows. Repeat the discovery at the end so the
+# invariant holds over the whole suite. NOP_STUB and REG_NOPPS_STUB are the ONLY dirs DEFINED by
+# having no PowerShell (their rows test the no-PowerShell paths), so they are excluded from the
+# powershell.exe checks; every dir must still resolve reg.exe under $TMP through the suite's stub.
+late_audit_dirs=$(find "$TMP" -maxdepth 2 -type f \( -name uname -o -name schtasks -o -name cygpath \) \
+  -exec dirname {} \; | sort -u)
+check "windows stubs: the end-of-suite audit found the late stub dirs (it cannot pass vacuously)" \
+  test "$(printf '%s\n' "$late_audit_dirs" | grep -c .)" -ge 15
+late_ps_missing=$(printf '%s\n' "$late_audit_dirs" | while IFS= read -r d; do
+  [ -n "$d" ] || continue
+  [ "$d" = "$NOP_STUB" ] && continue
+  [ "$d" = "$REG_NOPPS_STUB" ] && continue
+  [ -x "$d/powershell.exe" ] || printf '%s ' "$d"
+done)
+check "windows stubs: every late audited dir except the no-PowerShell ones carries powershell.exe (F1)" \
+  test -z "$late_ps_missing"
+late_ps_host=$(printf '%s\n' "$late_audit_dirs" | while IFS= read -r d; do
+  [ -n "$d" ] || continue
+  [ "$d" = "$NOP_STUB" ] && continue
+  [ "$d" = "$REG_NOPPS_STUB" ] && continue
+  r=$(env PATH="$d:$STUB:$PATH" bash -c 'command -v powershell.exe' 2>/dev/null)
+  case "$r" in "$TMP"/*) ;; *) printf '%s->%s ' "$d" "${r:-none}";; esac
+done)
+check "windows stubs: the late stub dirs also carry or resolve the suite's stubs (F1)" \
+  test -z "$late_ps_host"
+late_reg_host=$(printf '%s\n' "$late_audit_dirs" | while IFS= read -r d; do
+  [ -n "$d" ] || continue
+  r=$(env PATH="$d:$STUB:$PATH" bash -c 'command -v reg.exe' 2>/dev/null)
+  case "$r" in "$TMP"/*) ;; *) printf '%s->%s ' "$d" "${r:-none}";; esac
+done)
+check "windows stubs: reg.exe resolution in every late audited dir lands on the suite's stub (F1)" \
+  test -z "$late_reg_host"
 
 # ===== review 43 §3: the README's cutover links must resolve where the README is =====
 # README.md is shipped verbatim in the bundle, so its [CUTOVER.md](CUTOVER.md#updates) link has to

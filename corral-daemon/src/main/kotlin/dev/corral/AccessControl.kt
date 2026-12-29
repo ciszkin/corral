@@ -41,7 +41,8 @@ sealed interface AccessDecision {
  *
  * The table is cached and re-stat'ed per request; when its fingerprint changes the old fingerprint
  * is revoked — open WS connections are cancelled and registered MCP hooks close their sessions, so
- * rotation is revocation.
+ * rotation is revocation. The whitelist directory is re-stat'ed the same way: a machine entry that
+ * vanishes or becomes disabled is revoked per machine, leaving other machines' sessions open.
  */
 class AccessControl(
     private val path: Path,
@@ -49,35 +50,59 @@ class AccessControl(
 ) {
     @Volatile private var table: AccessTable? = AccessFile.load(path)
     @Volatile private var stamp: Long = AccessFile.fingerprintOf(path)
+    @Volatile private var whitelistStamp: Long = Whitelist.fingerprintOf(whitelistDir)
+    @Volatile private var whitelistEntries: Map<String, MachineEntry> = Whitelist.load(whitelistDir)
 
     /** The latched mode: decided at start, never changed by a later file appearing or vanishing. */
     val tokenMode: Boolean = table != null
 
-    private val webSockets = ConcurrentHashMap<DefaultWebSocketServerSession, Long>()
+    private val webSockets = ConcurrentHashMap<DefaultWebSocketServerSession, SessionBinding>()
     private val revokedHooks = CopyOnWriteArrayList<(Long) -> Unit>()
+    private val machineRevokedHooks = CopyOnWriteArrayList<(Set<String>) -> Unit>()
 
-    /** The current table (null = legacy-local), reloading and revoking when the file changed. */
+    /** The current table (null = legacy-local), reloading and revoking when a fingerprint changed. */
     fun current(): AccessTable? {
         if (!tokenMode) return null
-        val now = AccessFile.fingerprintOf(path)
+        val accessNow = AccessFile.fingerprintOf(path)
+        val whitelistNow = Whitelist.fingerprintOf(whitelistDir)
         val cached = table
-        if (now == stamp) return cached
+        if (accessNow == stamp && whitelistNow == whitelistStamp) return cached
         synchronized(this) {
-            if (now == stamp) return table
-            val previous = table
-            val fresh = AccessFile.load(path)
-            if (fresh == null) {
-                // The file vanished after the latch. Token mode stays on and the last loaded table
-                // keeps enforcing: deleting the file must never open the gate (fail-open). Leaving
-                // token mode needs a daemon restart.
-                stamp = now
-                return table
-            }
-            table = fresh
-            stamp = now
-            if (previous != null && fresh.fingerprint() != previous.fingerprint()) revoke(previous.fingerprint())
+            val accessStamp = AccessFile.fingerprintOf(path)
+            val whitelistStampNow = Whitelist.fingerprintOf(whitelistDir)
+            if (accessStamp == stamp && whitelistStampNow == whitelistStamp) return table
+            reloadTable(accessStamp)
+            reloadWhitelist(whitelistStampNow)
             return table
         }
+    }
+
+    private fun reloadTable(now: Long) {
+        if (now == stamp) return
+        val previous = table
+        val fresh = AccessFile.load(path)
+        if (fresh == null) {
+            // The file vanished after the latch. Token mode stays on and the last loaded table
+            // keeps enforcing: deleting the file must never open the gate (fail-open). Leaving
+            // token mode needs a daemon restart.
+            stamp = now
+            return
+        }
+        table = fresh
+        stamp = now
+        if (previous != null && fresh.fingerprint() != previous.fingerprint()) revoke(previous.fingerprint())
+    }
+
+    private fun reloadWhitelist(now: Long) {
+        if (now == whitelistStamp) return
+        val previous = whitelistEntries
+        val fresh = Whitelist.load(whitelistDir)
+        whitelistEntries = fresh
+        whitelistStamp = now
+        val vanished = previous.filter { (name, entry) ->
+            entry.enabled && fresh[name]?.enabled != true
+        }.keys
+        if (vanished.isNotEmpty()) revokeMachines(vanished)
     }
 
     fun currentFingerprint(): Long = current()?.fingerprint() ?: 0L
@@ -145,9 +170,9 @@ class AccessControl(
         }
     }
 
-    /** Register an open WS connection against the table generation it authenticated with. */
-    fun track(session: DefaultWebSocketServerSession) {
-        webSockets[session] = currentFingerprint()
+    /** Register an open WS connection against the table generation and whitelist machine it used. */
+    fun track(session: DefaultWebSocketServerSession, machine: String? = null) {
+        webSockets[session] = SessionBinding(currentFingerprint(), machine)
     }
 
     /** A hook run when a table generation is revoked (MCP uses it to drop its sessions). */
@@ -155,15 +180,33 @@ class AccessControl(
         revokedHooks += hook
     }
 
+    /** A hook run when whitelist machines vanish or are disabled (MCP uses it to drop their sessions). */
+    fun onMachinesRevoked(hook: (Set<String>) -> Unit) {
+        machineRevokedHooks += hook
+    }
+
     /** Close everything bound to [fingerprint]; the next request with the vanished token is 401. */
     fun revoke(fingerprint: Long) {
-        webSockets.entries.removeIf { (session, stamp) ->
-            if (stamp == fingerprint) {
+        webSockets.entries.removeIf { (session, binding) ->
+            if (binding.fingerprint == fingerprint) {
                 runCatching { session.cancel() }
                 true
             } else false
         }
         revokedHooks.forEach { hook -> runCatching { hook(fingerprint) } }
+    }
+
+    /** Close only sessions bound to [names]; other machines' sessions stay open. */
+    fun revokeMachines(names: Set<String>) {
+        if (names.isEmpty()) return
+        val revoked = names.toSet()
+        webSockets.entries.removeIf { (session, binding) ->
+            if (binding.machine?.let(revoked::contains) == true) {
+                runCatching { session.cancel() }
+                true
+            } else false
+        }
+        machineRevokedHooks.forEach { hook -> runCatching { hook(revoked) } }
     }
 
     private enum class Capability(val wire: String) {
@@ -227,6 +270,9 @@ class AccessControl(
 
     private fun decoded(segment: String): String = runCatching { segment.decodeURLPart() }.getOrDefault(segment)
 }
+
+/** The access-table generation and whitelist machine an open WS session authenticated with. */
+internal data class SessionBinding(val fingerprint: Long, val machine: String?)
 
 /** The authenticated principal of the current call, set by the gate before routing. */
 val PrincipalKey = AttributeKey<Principal>("corral.principal")

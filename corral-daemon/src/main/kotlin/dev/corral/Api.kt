@@ -301,7 +301,7 @@ internal fun Application.corralModule(env: AppEnv, hosts: HostAllowList = HostAl
                 close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "corral: local only")); return@webSocket
             }
             send(Frame.Text(ev.helloFrame()))
-            env.access?.track(this)
+            env.access?.track(this, call.attributes.getOrNull(PrincipalKey)?.machine)
             val pump = launch { ev.flow.collect { send(Frame.Text(it)) } }
             try { for (frame in incoming) { /* client frames are ignored; tolerance is part of the contract */ } }
             finally { pump.cancel() }

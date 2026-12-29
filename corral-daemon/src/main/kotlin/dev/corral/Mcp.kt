@@ -116,18 +116,33 @@ fun Application.installMcp(env: AppEnv) {
     val sessions = ConcurrentHashMap<String, ServerSession>()
     /** Each session remembers the access-table generation it was created under. */
     val generations = ConcurrentHashMap<String, Long>()
+    /** Each session remembers the whitelist machine that authenticated it (bearer sessions have none). */
+    val machines = ConcurrentHashMap<String, String>()
     fun dropSessionTickets(session: ServerSession) {
         this@installMcp.launch { env.leases.cancelTickets(sessionOwner(session)) }
+    }
+    fun forgetSession(session: ServerSession) {
+        sessions.remove(session.sessionId)
+        generations.remove(session.sessionId)
+        machines.remove(session.sessionId)
+        dropSessionTickets(session)
+    }
+    // Closing a revoked session uses the same path as a client DELETE: drop its bindings and
+    // cancel its tickets, then close it.
+    fun closeRevokedSession(session: ServerSession) {
+        forgetSession(session)
+        this@installMcp.launch { runCatching { session.close() } }
     }
     // Rotation is revocation for MCP too: a table change closes every session bound to it, which
     // cancels that session's tickets through the same close path a client DELETE uses.
     env.access?.onRevoked { fingerprint ->
-        sessions.values.filter { generations[it.sessionId] == fingerprint }.forEach { session ->
-            sessions.remove(session.sessionId)
-            generations.remove(session.sessionId)
-            dropSessionTickets(session)
-            launch { runCatching { session.close() } }
-        }
+        sessions.values.filter { generations[it.sessionId] == fingerprint }.forEach { closeRevokedSession(it) }
+    }
+    // Per-machine whitelist revocation closes only sessions authenticated by those machines.
+    env.access?.onMachinesRevoked { names ->
+        sessions.values
+            .filter { session -> machines[session.sessionId]?.let(names::contains) == true }
+            .forEach { closeRevokedSession(it) }
     }
     routing {
         route("/mcp") {
@@ -144,21 +159,18 @@ fun Application.installMcp(env: AppEnv) {
                         t.setOnSessionInitialized { id -> transports[id] = t }
                         t.setOnSessionClosed { id ->
                             transports.remove(id)
-                            session?.let { s ->
-                                sessions.remove(s.sessionId)
-                                generations.remove(s.sessionId)
-                                dropSessionTickets(s)
-                            }
+                            session?.let { s -> forgetSession(s) }
                         }
                         session = corralMcpServer(env, sessions).createSession(t)
                         val s = session
                         sessions[s.sessionId] = s
-                        env.access?.let { generations[s.sessionId] = it.currentFingerprint() }
-                        s.onClose {
-                            sessions.remove(s.sessionId)
-                            generations.remove(s.sessionId)
-                            dropSessionTickets(s)
+                        env.access?.let {
+                            generations[s.sessionId] = it.currentFingerprint()
+                            call.attributes.getOrNull(PrincipalKey)?.machine?.let { machine ->
+                                machines[s.sessionId] = machine
+                            }
                         }
+                        s.onClose { forgetSession(s) }
                         t.handleRequest(null, call)
                     }
                 }

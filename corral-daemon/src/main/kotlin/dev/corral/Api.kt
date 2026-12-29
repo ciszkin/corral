@@ -158,6 +158,8 @@ class AppEnv(
      * agree; the gate never opens the real HOME in a test.
      */
     val whitelistDir: Path = Whitelist.defaultDir(),
+    /** Expected install records and their live check; null in demo or when not configured. */
+    val provenance: BuildProvenance? = null,
 )
 
 /** Any control char (C0 + DEL) smuggled into a value could inject lines or corrupt env/rules files. */
@@ -645,6 +647,54 @@ internal fun Application.corralModule(env: AppEnv, hosts: HostAllowList = HostAl
             } catch (e: CaptureException.AdbFailure) {
                 call.respondText(e.message ?: "screencap failed", status = HttpStatusCode.BadGateway)
             }
+        }
+        get("/api/devices/{serial}/build-provenance") {
+            val serial = call.parameters["serial"]!!
+            val p = env.provenance
+            call.respond(p?.check(serial) ?: BuildProvenanceResponse(
+                serial, System.currentTimeMillis(), stale = false, trackedPackages = 0, packages = emptyList()))
+        }
+        post("/api/devices/{serial}/installs") {
+            if (call.rejectsForeignOrigin(hosts)) return@post
+            val serial = call.parameters["serial"]!!
+            if (env.demo) {
+                call.respondText("corral: install records are not available in demo",
+                    status = HttpStatusCode.Conflict)
+                return@post
+            }
+            val provenance = env.provenance ?: run {
+                call.respondText("corral: build provenance not configured",
+                    status = HttpStatusCode.ServiceUnavailable)
+                return@post
+            }
+            val rec = try {
+                call.receive<InstallRecord>()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val malformed = e is JsonConvertException || e.cause is JsonConvertException ||
+                    e is SerializationException
+                if (malformed) {
+                    val why = (e as? JsonConvertException ?: e.cause as? JsonConvertException)
+                        ?.message?.lineSequence()?.firstOrNull() ?: e.message?.lineSequence()?.firstOrNull()
+                    call.respondText("corral: malformed JSON body" + (why?.let { ": $it" } ?: ""),
+                        status = HttpStatusCode.BadRequest)
+                } else {
+                    call.respondText("corral: send Content-Type: application/json",
+                        status = HttpStatusCode.UnsupportedMediaType)
+                }
+                return@post
+            }
+            val strings = listOfNotNull(rec.packageName, rec.versionName, rec.versionCode,
+                rec.owner, rec.source, rec.apk)
+            if (rec.packageName.isBlank() || strings.any { it.hasControlChars() }) {
+                call.respondText(
+                    "corral: invalid install record - packageName must not be blank and no field may contain control characters",
+                    status = HttpStatusCode.BadRequest)
+                return@post
+            }
+            provenance.record(serial, rec)
+            call.respond(mapOf("recorded" to true))
         }
         get("/api/emulators") {
             val e = env.emulators ?: run {

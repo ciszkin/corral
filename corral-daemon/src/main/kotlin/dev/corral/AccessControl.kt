@@ -247,6 +247,9 @@ class AccessControl(
                 segments.size == 4 && segments[0] == "api" && segments[1] == "devices" &&
                     segments[3] == "screenshot" ->
                     RouteRule(Capability.SCREENSHOT, decoded(segments[2]))
+                segments.size == 4 && segments[0] == "api" && segments[1] == "devices" &&
+                    segments[3] == "build-provenance" ->
+                    RouteRule(Capability.SCREENSHOT, decoded(segments[2]))
                 else -> null
             }
             "POST" -> when {
@@ -261,6 +264,8 @@ class AccessControl(
                     segments[3] == "renew" -> RouteRule(Capability.LEASE_WRITE)
                 segments.size == 4 && segments[0] == "api" && segments[1] == "emulators" &&
                     (segments[3] == "start" || segments[3] == "stop") -> RouteRule(Capability.EMULATOR_CONTROL)
+                segments.size == 4 && segments[0] == "api" && segments[1] == "devices" &&
+                    segments[3] == "installs" -> RouteRule(Capability.LEASE_WRITE)
                 else -> null
             }
             "PUT" -> when {

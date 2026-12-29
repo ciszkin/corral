@@ -2933,17 +2933,29 @@ register_windows_app() {
   ui_target_w="$target_w\\bin\\corral-ui.bat"
 
   # The files the ARP entry points at: UninstallString runs the installed installer --uninstall, and
-  # DisplayIcon names the installed icon. Atomic replace keeps a re-run idempotent; a failure is
-  # reported and the rest of the registration continues.
+  # DisplayIcon names the installed icon. Atomic replace keeps a re-run idempotent. A missing source
+  # or failed copy marks the registration NOT registered (the summary must not claim an Add/Remove
+  # Programs entry whose icon or uninstall command points at a file that is not there); the registry
+  # values below are still attempted, and shortcuts are skipped whenever arp_ok=0.
   if [[ -f "$ICON_SRC" ]]; then
     if ! replace_file "$ICON_SRC" "$CORRAL_HOME/corral.ico" "corral.ico"; then
       echo "WARNING: app registration: corral.ico was not registered (could not copy the bundle's corral.ico)"
+      arp_ok=0
+      arp_reason="corral.ico was not copied into $CORRAL_HOME (copy failed)"
     fi
   else
     echo "WARNING: app registration: corral.ico was not registered (bundle is missing corral.ico)"
+    arp_ok=0
+    arp_reason="corral.ico was not copied into $CORRAL_HOME (bundle is missing corral.ico)"
   fi
-  if ! replace_file "$SCRIPT_DIR/install.sh" "$CORRAL_HOME/install.sh" "install.sh"; then
+  if [[ ! -f "$SCRIPT_DIR/install.sh" ]]; then
+    echo "WARNING: app registration: the uninstaller was not registered (bundle is missing install.sh)"
+    arp_ok=0
+    arp_reason="${arp_reason:+$arp_reason; }install.sh was not copied into $CORRAL_HOME (bundle is missing install.sh)"
+  elif ! replace_file "$SCRIPT_DIR/install.sh" "$CORRAL_HOME/install.sh" "install.sh"; then
     echo "WARNING: app registration: the uninstaller was not registered (could not copy install.sh)"
+    arp_ok=0
+    arp_reason="${arp_reason:+$arp_reason; }install.sh was not copied into $CORRAL_HOME (copy failed)"
   fi
 
   # The values are written one reg.exe call each so a failure names the value. HKCU needs no
@@ -2961,7 +2973,7 @@ register_windows_app() {
   else
     echo "WARNING: app registration: UninstallString was not registered (bash not found)"
     arp_ok=0
-    arp_reason="bash not found"
+    arp_reason="${arp_reason:+$arp_reason; }bash not found"
   fi
   reg_v+=(NoModify NoRepair)
   reg_t+=(REG_DWORD REG_DWORD)
@@ -2973,7 +2985,7 @@ register_windows_app() {
     if [[ $reg_rc -ne 0 ]]; then
       echo "WARNING: app registration: Add/Remove Programs entry was not registered (reg.exe add ${reg_v[$i]} exit $reg_rc)"
       arp_ok=0
-      arp_reason="Add/Remove Programs entry was not registered (reg.exe add ${reg_v[$i]} exit $reg_rc)"
+      arp_reason="${arp_reason:+$arp_reason; }Add/Remove Programs entry was not registered (reg.exe add ${reg_v[$i]} exit $reg_rc)"
       break
     fi
   done
@@ -2988,7 +3000,7 @@ register_windows_app() {
       echo "WARNING: app registration: shortcuts were not registered (a path contains a \" or a %NAME% pair)"
       shortcut_reason="a path contains a \" or a %NAME% pair"
     else
-      local ps="" sm_script dk_script ps_rc
+      local ps="" sm_script dk_script sm_rc=0 dk_rc=0 sm_ok=0 dk_ok=0
       for ps in powershell.exe powershell pwsh.exe pwsh; do
         if command -v "$ps" >/dev/null 2>&1; then break; fi
         ps=""
@@ -3001,17 +3013,32 @@ register_windows_app() {
         # &, % and ' in the install path cannot change the script. Start Menu gets a Corral folder.
         sm_script="\$d = Join-Path ([Environment]::GetFolderPath('Programs')) 'Corral'; New-Item -ItemType Directory -Force -Path \$d | Out-Null; \$s = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path \$d 'Corral.lnk')); \$s.TargetPath = $(ps_quote "$ui_target_w"); \$s.IconLocation = $(ps_quote "$ico_w"); \$s.WorkingDirectory = $(ps_quote "$target_w"); \$s.Save()"
         dk_script="\$s = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path ([Environment]::GetFolderPath('Desktop')) 'Corral.lnk')); \$s.TargetPath = $(ps_quote "$ui_target_w"); \$s.IconLocation = $(ps_quote "$ico_w"); \$s.WorkingDirectory = $(ps_quote "$target_w"); \$s.Save()"
+        # Try both independently so a Start Menu failure does not hide whether the desktop shortcut
+        # landed (and a desktop-only failure is reported as only the desktop shortcut).
         "$ps" -NoProfile -Command "$sm_script" >/dev/null 2>&1
-        ps_rc=$?
-        if [[ $ps_rc -eq 0 ]]; then
-          "$ps" -NoProfile -Command "$dk_script" >/dev/null 2>&1
-          ps_rc=$?
+        sm_rc=$?
+        "$ps" -NoProfile -Command "$dk_script" >/dev/null 2>&1
+        dk_rc=$?
+        [[ $sm_rc -eq 0 ]] && sm_ok=1
+        [[ $dk_rc -eq 0 ]] && dk_ok=1
+        if [[ $sm_ok -eq 0 ]]; then
+          echo "WARNING: app registration: the Start Menu shortcut was not registered (powershell exit $sm_rc)"
         fi
-        if [[ $ps_rc -ne 0 ]]; then
-          echo "WARNING: app registration: Start Menu and desktop shortcuts were not registered (powershell exit $ps_rc)"
-          shortcut_reason="powershell exit $ps_rc"
-        else
+        if [[ $dk_ok -eq 0 ]]; then
+          echo "WARNING: app registration: the desktop shortcut was not registered (powershell exit $dk_rc)"
+        fi
+        if [[ $sm_ok -eq 1 && $dk_ok -eq 1 ]]; then
           shortcuts_ok=1
+        elif [[ $sm_ok -eq 0 && $dk_ok -eq 0 ]]; then
+          if [[ $sm_rc -eq $dk_rc ]]; then
+            shortcut_reason="Start Menu and desktop shortcuts were not registered (powershell exit $sm_rc)"
+          else
+            shortcut_reason="Start Menu and desktop shortcuts were not registered (powershell exit $sm_rc and $dk_rc)"
+          fi
+        elif [[ $sm_ok -eq 0 ]]; then
+          shortcut_reason="Start Menu shortcut was not registered (powershell exit $sm_rc)"
+        else
+          shortcut_reason="desktop shortcut was not registered (powershell exit $dk_rc)"
         fi
       fi
     fi
@@ -3038,7 +3065,7 @@ print_app_reg_summary() {
   case "${APP_REG_STATE:-}" in
     both) echo "  App registration: Start Menu + desktop shortcuts, Add/Remove Programs entry";;
     arp) echo "  App registration: Add/Remove Programs entry (no console launcher, so no shortcuts)";;
-    arp-shortcuts-failed) echo "  App registration: Add/Remove Programs entry only (Start Menu and desktop shortcuts were NOT registered: ${APP_REG_REASON:-unknown})";;
+    arp-shortcuts-failed) echo "  App registration: Add/Remove Programs entry only (${APP_REG_REASON:-shortcuts were not registered})";;
     failed) echo "  App registration: NOT registered (${APP_REG_REASON:-unknown})";;
     *) echo "  App registration: not registered (sandbox install: --home $TARGET_HOME != \$HOME)";;
   esac

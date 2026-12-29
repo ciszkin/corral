@@ -1268,9 +1268,10 @@ case "\$cmd" in
   *CreateShortcut*Save*)
     # Task 5 app registration: record the shortcut path and fields in a TSV table so uninstall rows
     # (Task 6) can check ownership without a real WScript.Shell. The full command is already logged.
-    [ "\${PS_CREATE_FAIL:-0}" = 1 ] && exit 1
     dest=Desktop
     case "\$cmd" in *"GetFolderPath('Programs')"*) dest=Programs;; esac
+    [ "\${PS_CREATE_FAIL:-0}" = 1 ] && exit 1
+    [ "\${PS_CREATE_FAIL_DESKTOP:-0}" = 1 ] && [ "\$dest" = Desktop ] && exit 1
     tgt=\$(printf '%s\n' "\$cmd" | sed -n "s/.*TargetPath = '\([^']*\)'.*/\1/p")
     ico=\$(printf '%s\n' "\$cmd" | sed -n "s/.*IconLocation = '\([^']*\)'.*/\1/p")
     wd=\$(printf '%s\n' "\$cmd" | sed -n "s/.*WorkingDirectory = '\([^']*\)'.*/\1/p")
@@ -6016,6 +6017,57 @@ check "registration: Windows summary names the App registration outcome" bash -c
    grep -qF 'App registration: Add/Remove Programs entry (no console launcher, so no shortcuts)' '$REG/agent.log' && \
    ! grep -qF 'no Start Menu entry' '$REG/both.log' && \
    ! grep -qF 'no Start Menu entry' '$REG/agent.log'"
+
+# R1: a bundle missing corral.ico (install.sh copied alone beside no icon; monitor needs no other
+# bundle asset) must not claim the Add/Remove Programs entry landed: the summary says NOT registered
+# with the corral.ico reason and no shortcuts are attempted (no PowerShell shortcut call, no table).
+REG_NOICO_DIR="$REG/noico-bundle"; rm -rf "$REG_NOICO_DIR"; mkdir -p "$REG_NOICO_DIR"
+cp "$SRC/install.sh" "$REG_NOICO_DIR/install.sh"
+REG_NOICO_HOME="$TMP/reg-home-noico"; profile_home "$REG_NOICO_HOME"
+reg_reset
+env HOME="$REG_NOICO_HOME" PATH="$WIN_STUB:$STUB:$PATH" PS_LOG="$TMP/ps.log" CORRAL_UI_JAR="$UI_JAR" \
+  bash "$REG_NOICO_DIR/install.sh" --java "$FAKE_JAVA" \
+  --adb "$REG_NOICO_HOME/Android/Sdk/platform-tools/adb" --jar "$JAR" --home "$REG_NOICO_HOME" \
+  --profile monitor --ui --no-suggest </dev/null >"$REG/noico.log" 2>&1; rc_reg_noico=$?
+dump_on_fail "$rc_reg_noico" "$REG/noico.log"
+check "registration: missing corral.ico marks the registration NOT registered and creates no shortcuts" bash -c \
+  "[ '$rc_reg_noico' -eq 0 ] && \
+   grep -qF 'WARNING: app registration: corral.ico was not registered (bundle is missing corral.ico)' '$REG/noico.log' && \
+   grep -F 'App registration: NOT registered' '$REG/noico.log' | grep -qF 'corral.ico' && \
+   [ -f '$REG_NOICO_HOME/.corral/install.sh' ] && [ ! -e '$REG_NOICO_HOME/.corral/corral.ico' ] && \
+   ! grep -qF 'WScript.Shell' '$TMP/ps.log' 2>/dev/null && \
+   ! grep -qF 'Corral.lnk' '$TMP/ps.log' 2>/dev/null && \
+   [ ! -e '$TMP/ps-shortcuts.tsv' ]"
+
+# R2: Start Menu succeeds, desktop fails (PS_CREATE_FAIL_DESKTOP=1): the warning and summary name
+# ONLY the desktop shortcut, the ARP entry stays registered, and the table has the Programs row only.
+REG_DKFAIL_HOME="$TMP/reg-home-dkfail"; profile_home "$REG_DKFAIL_HOME"
+reg_reset
+env HOME="$REG_DKFAIL_HOME" PATH="$WIN_STUB:$STUB:$PATH" PS_LOG="$TMP/ps.log" PS_CREATE_FAIL_DESKTOP=1 \
+  CORRAL_UI_JAR="$UI_JAR" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
+  --adb "$REG_DKFAIL_HOME/Android/Sdk/platform-tools/adb" --jar "$JAR" --home "$REG_DKFAIL_HOME" \
+  --profile monitor --ui --no-suggest </dev/null >"$REG/dkfail.log" 2>&1; rc_reg_dkfail=$?
+dump_on_fail "$rc_reg_dkfail" "$REG/dkfail.log"
+check "registration: a desktop-only shortcut failure names only the desktop shortcut and keeps exit 0" bash -c \
+  "[ '$rc_reg_dkfail' -eq 0 ] && \
+   grep -qF 'WARNING: app registration: the desktop shortcut was not registered (powershell exit 1)' '$REG/dkfail.log' && \
+   ! grep -qF 'the Start Menu shortcut was not registered' '$REG/dkfail.log' && \
+   ! grep -qF 'Start Menu and desktop shortcuts were not registered' '$REG/dkfail.log' && \
+   grep -qF 'App registration: Add/Remove Programs entry only (desktop shortcut was not registered (powershell exit 1))' '$REG/dkfail.log' && \
+   ! grep -qF 'App registration: Start Menu + desktop shortcuts' '$REG/dkfail.log' && \
+   grep -qF 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Corral' '$TMP/reg.log' && \
+   grep -q '^Programs' '$TMP/ps-shortcuts.tsv' && \
+   ! grep -q '^Desktop' '$TMP/ps-shortcuts.tsv' && \
+   grep -F \"GetFolderPath('Programs')\" '$TMP/ps.log' | grep -qF 'Corral.lnk' && \
+   grep -F \"GetFolderPath('Desktop')\" '$TMP/ps.log' | grep -qF 'Corral.lnk'"
+
+REG_DOCDIR="$ROOT"; [ -f "$SRC/CUTOVER.md" ] && REG_DOCDIR="$SRC"
+check "docs: CUTOVER says copy failures make registration NOT registered and names the failed shortcut precisely" bash -c \
+  "grep -qF 'A missing or failed copy of' '$REG_DOCDIR/CUTOVER.md' && \
+   grep -qF 'could not be copied into' '$REG_DOCDIR/CUTOVER.md' && \
+   grep -qF 'names exactly the shortcut that failed' '$REG_DOCDIR/CUTOVER.md' && \
+   grep -qF 'parenthesised reason names the Start Menu shortcut, the desktop shortcut, or both' '$REG_DOCDIR/CUTOVER.md' && \
+   grep -qF 'desktop shortcut was not registered (powershell exit 1)' '$REG_DOCDIR/CUTOVER.md'"
 
 # ===== unregistration: uninstall removes owned registration, leaves foreign ====================
 # Task 6: a non-sandbox Windows --uninstall checks ownership before removing the Add/Remove

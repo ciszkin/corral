@@ -154,15 +154,22 @@ uninstall.
 
 **Sandboxes and failures.** A sandbox install (`--home DIR` different from `$HOME`)
 registers nothing and creates no shortcuts: no registry or shortcut writes happen in a
-sandbox or in the test suite. A `reg.exe` or PowerShell failure prints a
-`WARNING: app registration: ...` line and never changes the install exit code. The
-closing summary carries an `App registration: ...` line:
+sandbox or in the test suite. A missing or uncopied `corral.ico` or `install.sh`, a
+`reg.exe` failure, or a PowerShell failure prints a `WARNING: app registration: ...`
+line and never changes the install exit code. A missing or failed copy of `corral.ico`
+or `install.sh` makes the closing summary report `NOT registered (...)` and creates no
+shortcuts; a shortcut failure names exactly the shortcut that failed (`the Start Menu
+shortcut was not registered` or `the desktop shortcut was not registered`, with both named
+only when both failed). The closing summary carries an `App registration: ...` line:
 
 - `App registration: Start Menu + desktop shortcuts, Add/Remove Programs entry` when both landed;
 - `App registration: Add/Remove Programs entry (no console launcher, so no shortcuts)` for the
   `agent` profile or a `--no-ui` install;
-- `App registration: Add/Remove Programs entry only (...)` when the shortcuts were NOT registered;
-- `App registration: NOT registered (...)` on a failure;
+- `App registration: Add/Remove Programs entry only (...)` when a shortcut could not be registered;
+  the parenthesised reason names the Start Menu shortcut, the desktop shortcut, or both (for
+  example `desktop shortcut was not registered (powershell exit 1)`);
+- `App registration: NOT registered (...)` on a failure, including when `corral.ico` or
+  `install.sh` could not be copied into `~/.corral`;
 - `App registration: not registered (sandbox install: --home DIR != $HOME)` in a sandbox.
 
 ## Install

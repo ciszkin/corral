@@ -69,6 +69,7 @@ class PoolViewModel(
             is PoolIntent.StopEmulator ->
                 if (capabilitiesNow().canControlEmulators) emulatorAction { it.emulatorStop(intent.avd, intent.force) }
             is PoolIntent.FetchThumbnail -> vmScope.launch { ensureThumbnail(intent.serial) }
+            is PoolIntent.CheckBuild -> checkBuild(intent.serial)
             is PoolIntent.AskForceFree ->
                 if (capabilitiesNow().canForceFree) reduceState { copy(confirmFree = intent.serial) }
             PoolIntent.ConfirmForceFree ->
@@ -281,6 +282,32 @@ class PoolViewModel(
                 app.onIntent(AppIntent.DaemonRefused(e.status, e.reason))
             } catch (e: Exception) {
                 sendEffect(PoolEffect.ForceFreeFailed(e.message.orEmpty()))
+            }
+        }
+    }
+
+    /**
+     * Explicit per-device build check (DN-3): only ever runs on this intent, never on pool
+     * refreshes, and is not gated on canForceFree: an ungranted monitor gets a 403 into [buildError].
+     */
+    private fun checkBuild(serial: String) {
+        vmScope.launch {
+            val client = api() ?: return@launch
+            try {
+                val info = client.buildProvenance(serial)
+                reduceState {
+                    copy(buildInfo = buildInfo + (serial to info), buildError = buildError - serial)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val reason = when (e) {
+                    is DaemonRefusedException -> e.reason?.takeIf { it.isNotBlank() }
+                    else -> e.message?.takeIf { it.isNotBlank() }
+                } ?: "build check failed"
+                reduceState {
+                    copy(buildInfo = buildInfo - serial, buildError = buildError + (serial to reason))
+                }
             }
         }
     }

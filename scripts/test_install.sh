@@ -93,6 +93,103 @@ EOF
   chmod +x "$STUB/stat"
 fi
 chmod +x "$FAKE_ADB" "$FAKE_JAVA" "$STUB/systemctl" "$STUB/uname"
+# Registry stub (Task 5): every simulated-Windows install must resolve reg.exe to this suite's stub,
+# never the host's C:\Windows\System32\reg.exe, or a row would write the operator's real HKCU
+# Uninstall key. It logs every invocation to $REG_LOG (default $TMP/reg.log) and keeps the values in
+# a TSV store ($REG_STORE) so rows and Task 6's uninstall ownership check can read them back.
+# Installed into $STUB right here (the backstop on every row's PATH from the first install) and
+# copied into every Windows stub dir by ps_stub (F1 audit below).
+cat > "$TMP/reg-stub.sh" <<EOF
+#!/bin/sh
+REGLOG=\${REG_LOG:-$TMP/reg.log}
+STORE=\${REG_STORE:-$TMP/reg-store.tsv}
+REGCOUNT=\${REG_COUNT_FILE:-$TMP/reg-add-count}
+printf '%s\n' "\$0 \$*" >> "\$REGLOG"
+cmd=\${1:-}
+[ \$# -gt 0 ] && shift
+case "\$cmd" in
+  add|set)
+    key=\${1:-}; [ \$# -gt 0 ] && shift
+    name=""; type=""; data=""
+    while [ \$# -gt 0 ]; do
+      case "\$1" in
+        /v) name=\${2:-}; shift 2 2>/dev/null || break;;
+        /t) type=\${2:-}; shift 2 2>/dev/null || break;;
+        /d) data=\${2:-}; shift 2 2>/dev/null || break;;
+        /f) shift;;
+        *) shift;;
+      esac
+    done
+    if [ "\${REG_FAIL:-0}" = 1 ]; then
+      echo "ERROR: Access is denied." >&2
+      exit 1
+    fi
+    cnt=0
+    [ -f "\$REGCOUNT" ] && cnt=\$(cat "\$REGCOUNT" 2>/dev/null)
+    cnt=\$((cnt + 1))
+    printf '%s\n' "\$cnt" > "\$REGCOUNT"
+    if [ -n "\${REG_FAIL_AT:-}" ] && [ "\$cnt" = "\${REG_FAIL_AT}" ]; then
+      echo "ERROR: Access is denied." >&2
+      exit 1
+    fi
+    [ -f "\$STORE" ] || : > "\$STORE"
+    _RK="\$key" _RN="\$name" awk -F '\t' 'BEGIN{k=ENVIRON["_RK"]; n=ENVIRON["_RN"]} !(\$1 == k && \$2 == n)' "\$STORE" > "\$STORE.tmp" && mv -f "\$STORE.tmp" "\$STORE"
+    printf '%s\t%s\t%s\t%s\n' "\$key" "\$name" "\$type" "\$data" >> "\$STORE"
+    exit 0;;
+  query)
+    key=\${1:-}; [ \$# -gt 0 ] && shift
+    want=""
+    while [ \$# -gt 0 ]; do
+      case "\$1" in
+        /v) want=\${2:-}; shift 2 2>/dev/null || break;;
+        *) shift;;
+      esac
+    done
+    if [ "\${REG_QUERY_FAIL:-0}" = 1 ]; then
+      echo "ERROR: Access is denied." >&2
+      exit 1
+    fi
+    if [ ! -f "\$STORE" ]; then
+      echo "ERROR: The system was unable to find the specified registry key or value." >&2
+      exit 1
+    fi
+    if [ -n "\$want" ]; then
+      _RK="\$key" _RN="\$want" awk -F '\t' 'BEGIN{k=ENVIRON["_RK"]; n=ENVIRON["_RN"]} \$1 == k && \$2 == n { f = 1 } END { exit !f }' "\$STORE" || {
+        echo "ERROR: The system was unable to find the specified registry key or value." >&2
+        exit 1
+      }
+    else
+      _RK="\$key" awk -F '\t' 'BEGIN{k=ENVIRON["_RK"]} \$1 == k { f = 1 } END { exit !f }' "\$STORE" || {
+        echo "ERROR: The system was unable to find the specified registry key or value." >&2
+        exit 1
+      }
+    fi
+    case "\$key" in
+      HKCU\\\\*) printf 'HKEY_CURRENT_USER%s\n' "\${key#HKCU}";;
+      HKLM\\\\*) printf 'HKEY_LOCAL_MACHINE%s\n' "\${key#HKLM}";;
+      *) printf '%s\n' "\$key";;
+    esac
+    if [ -n "\$want" ]; then
+      _RK="\$key" _RN="\$want" awk -F '\t' 'BEGIN{k=ENVIRON["_RK"]; n=ENVIRON["_RN"]} \$1 == k && \$2 == n { printf "    %s    %s    %s\n", \$2, \$3, \$4 }' "\$STORE"
+    else
+      _RK="\$key" awk -F '\t' 'BEGIN{k=ENVIRON["_RK"]} \$1 == k { printf "    %s    %s    %s\n", \$2, \$3, \$4 }' "\$STORE"
+    fi
+    exit 0;;
+  delete)
+    key=\${1:-}; [ \$# -gt 0 ] && shift
+    if [ "\${REG_DELETE_FAIL:-0}" = 1 ] || [ ! -f "\$STORE" ] || \
+       ! _RK="\$key" awk -F '\t' 'BEGIN{k=ENVIRON["_RK"]} \$1 == k { f = 1 } END { exit !f }' "\$STORE"; then
+      echo "ERROR: The system was unable to find the specified registry key or value." >&2
+      exit 1
+    fi
+    _RK="\$key" awk -F '\t' 'BEGIN{k=ENVIRON["_RK"]} \$1 != k' "\$STORE" > "\$STORE.tmp" && mv -f "\$STORE.tmp" "\$STORE"
+    echo "The operation completed successfully."
+    exit 0;;
+esac
+exit 0
+EOF
+chmod +x "$TMP/reg-stub.sh"
+cp "$TMP/reg-stub.sh" "$STUB/reg.exe"; chmod +x "$STUB/reg.exe"
 : > "$TMPHOME/.bashrc"
 
 # Sandbox the child env: HOME is both exported and passed via --home (belt and braces).
@@ -113,6 +210,9 @@ unset CORRAL_REAL_ADB
 export PATH="$STUB:$PATH"
 
 install_run() {
+  bash "$SRC/install.sh" --java "$FAKE_JAVA" --adb "$FAKE_ADB" --jar "$JAR" --home "$TMPHOME" --no-suggest
+}
+install_run_suggest() {
   bash "$SRC/install.sh" --java "$FAKE_JAVA" --adb "$FAKE_ADB" --jar "$JAR" --home "$TMPHOME"
 }
 uninstall_run() { bash "$SRC/install.sh" --home "$TMPHOME" --uninstall; }
@@ -1106,6 +1206,23 @@ EOS
   fi
 fi
 
+# ===== bundle: corral.ico =====================================================================
+# The Windows app icon: a real multi-frame ICO (16/32/48/256 px) mirrored from scripts/ beside
+# install.sh so the installer (and a bundle-only reader) finds it next to the script. The mirror
+# row runs only from a source checkout with a built bundle; the shape row runs in both layouts
+# (a deployed bundle carries corral.ico at its root).
+if [ -n "$ROOT" ] && [ -f "$SRC/make-installer.sh" ]; then
+  if [ -d "$ROOT/corral-installer" ]; then
+    check "bundle: corral.ico is mirrored" cmp -s "$SRC/corral.ico" "$ROOT/corral-installer/corral.ico"
+  else
+    echo "skip bundle: no corral-installer/ built here yet; run scripts/make-installer.sh and the corral.ico mirror is re-checked" >&2
+  fi
+else
+  echo "skip bundle: the bundle builder is source-tree only (a deployed bundle ships no make-installer.sh)" >&2
+fi
+check "bundle: corral.ico ships beside install.sh as a multi-frame ICO" bash -c \
+  "[ -f '$SRC/corral.ico' ] && [ \"\$(od -An -tx1 -N6 '$SRC/corral.ico' | tr -d ' \\n')\" = '000001000400' ]"
+
 # ===== Windows platform: install .bat shims, skip systemd, report honestly =====
 # install.sh detects Windows from `uname -s`; a stubbed `uname` first on PATH is how this suite tells
 # it MINGW*. This is a SIMULATION of Windows (Git Bash semantics); only a real Windows box can truly
@@ -1137,6 +1254,7 @@ PSLOG=\${PS_LOG:-$TMP/powershell.log}
 KILLED=\${PS_KILLED:-$TMP/powershell-killed}
 QCOUNT=\${PS_QUERY_COUNT:-$TMP/powershell-queries}
 ESCAPES=\${PS_ESCAPES:-$TMP/powershell-escapes}
+SHORTCUTS=\${PS_SHORTCUTS:-$TMP/ps-shortcuts.tsv}
 JARNAME=\${CORRAL_DAEMON_JAR:-corral-daemon-all.jar}
 printf '%s\n' "\$*" >> "\$PSLOG"
 cmd="\$*"
@@ -1160,6 +1278,48 @@ jarof() { # jarof <command line> <jar name>
   printf '%s' "\$_j"
 }
 case "\$cmd" in
+  *CreateShortcut*Save*)
+    # Task 5 app registration: record the shortcut path and fields in a TSV table so uninstall rows
+    # (Task 6) can check ownership without a real WScript.Shell. The full command is already logged.
+    dest=Desktop
+    case "\$cmd" in *"GetFolderPath('Programs')"*) dest=Programs;; esac
+    [ "\${PS_CREATE_FAIL:-0}" = 1 ] && exit 1
+    [ "\${PS_CREATE_FAIL_DESKTOP:-0}" = 1 ] && [ "\$dest" = Desktop ] && exit 1
+    tgt=\$(printf '%s\n' "\$cmd" | sed -n "s/.*TargetPath = '\([^']*\)'.*/\1/p")
+    ico=\$(printf '%s\n' "\$cmd" | sed -n "s/.*IconLocation = '\([^']*\)'.*/\1/p")
+    wd=\$(printf '%s\n' "\$cmd" | sed -n "s/.*WorkingDirectory = '\([^']*\)'.*/\1/p")
+    printf '%s\tCorral.lnk\t%s\t%s\t%s\n' "\$dest" "\$tgt" "\$ico" "\$wd" >> "\$SHORTCUTS"
+    exit 0;;
+  *CreateShortcut*TargetPath*)
+    # Task 6 unregistration: READ a shortcut's TargetPath (the CreateShortcut call has .TargetPath
+    # but no .Save()). Prints the target for the destination's most recent row, nothing when absent.
+    [ "\${PS_READ_FAIL:-0}" = 1 ] && exit 1
+    dest=Desktop
+    case "\$cmd" in *"GetFolderPath('Programs')"*) dest=Programs;; esac
+    if [ -f "\$SHORTCUTS" ]; then
+      awk -F '\t' -v d="\$dest" '\$1 == d { t = \$3; f = 1 } END { if (f && t != "") print t }' "\$SHORTCUTS" 2>/dev/null
+    fi
+    exit 0;;
+  *Remove-Item*)
+    # Task 6 unregistration: Corral.lnk removal drops the destination's row(s); the folder-only
+    # removal (no Corral.lnk in the command) removes the Corral folder only when empty, i.e. no
+    # Programs shortcut rows remain, and prints RMDIR-OK only when it did so.
+    dest=Desktop
+    case "\$cmd" in *"GetFolderPath('Programs')"*) dest=Programs;; esac
+    case "\$cmd" in
+      *Corral.lnk*)
+        [ "\${PS_REMOVE_FAIL:-0}" = 1 ] && exit 1
+        if [ -f "\$SHORTCUTS" ]; then
+          awk -F '\t' -v d="\$dest" '\$1 != d' "\$SHORTCUTS" > "\$SHORTCUTS.tmp" && mv -f "\$SHORTCUTS.tmp" "\$SHORTCUTS"
+        fi
+        exit 0;;
+      *)
+        if [ -f "\$SHORTCUTS" ] && awk -F '\t' '\$1 == "Programs" { f = 1 } END { exit !f }' "\$SHORTCUTS" 2>/dev/null; then
+          exit 0
+        fi
+        printf 'RMDIR-OK\n'
+        exit 0;;
+    esac;;
   *Stop-Process*)
     ids=\${cmd#*Stop-Process -Id }; ids=\${ids%% *}
     printf 'stop root=%s\n' "\${CORRAL_INSTALL_ROOT:-<unset>}" >> "\$PSLOG"
@@ -1248,12 +1408,20 @@ chmod +x "$TMP/powershell-stub.sh"
 # every other Windows run resolved the host's real one and its uninstall path killed the operator's
 # daemon. ps_stub puts a copy in EVERY dir below, and $STUB (always on PATH second) is the backstop.
 # The audit block at the end of this suite fails if a stub dir is ever added without one.
+reg_stub() { # reg_stub <dir>...: mirror ps_stub for reg.exe (Task 5 app registration)
+  local d
+  for d in "$@"; do
+    mkdir -p "$d"
+    cp "$TMP/reg-stub.sh" "$d/reg.exe" && chmod +x "$d/reg.exe"
+  done
+}
 ps_stub() { # ps_stub <dir>...
   local d
   for d in "$@"; do
     mkdir -p "$d"
     cp "$TMP/powershell-stub.sh" "$d/powershell.exe" && chmod +x "$d/powershell.exe"
   done
+  reg_stub "$@"
 }
 ps_stub "$STUB" "$FL_STUB" "$SF_STUB"
 : > "$TMP/powershell-escapes"
@@ -1610,16 +1778,17 @@ else
   cp "$SRC/install.sh" "$TMP/posix-new-bundle/install.sh"
 
   CMP_HOME="$TMP/cmp-home"
-  posix_snapshot() { # posix_snapshot <bundle-dir> <label>
+  posix_snapshot() { # posix_snapshot <bundle-dir> <label> [extra installer args...]
+    local bundle="$1" label="$2"; shift 2
     rm -rf "$CMP_HOME"
     mkdir -p "$CMP_HOME/Android/Sdk/platform-tools" "$CMP_HOME/bin"
     printf '%s\n' '#!/bin/sh' 'echo "cmp-adb $@"' > "$CMP_HOME/Android/Sdk/platform-tools/adb"
     chmod +x "$CMP_HOME/Android/Sdk/platform-tools/adb"
     : > "$CMP_HOME/.bashrc"
-    env HOME="$CMP_HOME" PATH="$STUB:$PATH" bash "$1/install.sh" --java "$FAKE_JAVA" \
-      --adb "$CMP_HOME/Android/Sdk/platform-tools/adb" --jar "$JAR" --no-ui --home "$CMP_HOME" \
-      > "$TMP/$2.log" 2>&1
-    echo "$?" > "$TMP/$2.rc"
+    env HOME="$CMP_HOME" PATH="$STUB:$PATH" bash "$bundle/install.sh" --java "$FAKE_JAVA" \
+      --adb "$CMP_HOME/Android/Sdk/platform-tools/adb" --jar "$JAR" --no-ui --home "$CMP_HOME" "$@" \
+      > "$TMP/$label.log" 2>&1
+    echo "$?" > "$TMP/$label.rc"
     # ~/.agents and ~/.claude are this change's deliberate POSIX delta — a fresh host now gets the
     # skill and the Claude Code link — and are pinned by the row-90 rows above, so they are the one
     # thing this guard does not compare. Everything else must still match byte for byte.
@@ -1629,10 +1798,10 @@ else
     # upgrade case are pinned by the F3 rows above instead.
     ( cd "$CMP_HOME" && find . -type f | sort \
         | grep -vE '^\./(\.agents|\.claude)/|^\./\.config/systemd/user/corral\.service$|^\./\.config/corral/access$' \
-        | xargs sha256sum ) > "$TMP/$2.files"
+        | xargs sha256sum ) > "$TMP/$label.files"
   }
   posix_snapshot "$TMP/posix-pre-bundle" posix-pre
-  posix_snapshot "$TMP/posix-new-bundle" posix-new
+  posix_snapshot "$TMP/posix-new-bundle" posix-new --no-suggest
   check "POSIX: exit code matches the pre-change installer" cmp -s "$TMP/posix-pre.rc" "$TMP/posix-new.rc"
   # The closing hint is deliberately rewritten (review 44 §5: the old one pointed at a checklist the
   # guide no longer has). Everything else stays byte-pinned, including the whole install summary
@@ -3633,7 +3802,7 @@ check "uninstall rm-fail: exits 0" test "$rcrf" -eq 0
 check "uninstall rm-fail: ~/.corral is NOT listed as removed" bash -c \
   "! grep '^Removed:' '$TMP/rmfail-uninstall.log' | grep -qF '~/.corral'"
 check "uninstall rm-fail: the summary names what survived and why" bash -c \
-  "grep -q '~/.corral could NOT be removed (still holds: corral-daemon-all.jar' '$TMP/rmfail-uninstall.log' && grep -q 'Device or resource busy' '$TMP/rmfail-uninstall.log' && [ -e '$RM_HOME/.corral/corral-daemon-all.jar' ]"
+  "grep -q '~/.corral could NOT be removed (still holds: .*corral-daemon-all.jar' '$TMP/rmfail-uninstall.log' && grep -q 'Device or resource busy' '$TMP/rmfail-uninstall.log' && [ -e '$RM_HOME/.corral/corral-daemon-all.jar' ]"
 check "uninstall rm-fail: the verified daemon stop is still claimed" bash -c \
   "grep '^Removed:' '$TMP/rmfail-uninstall.log' | grep -qF 'Scheduled Task CorralDaemon (daemon stopped)'"
 
@@ -3882,6 +4051,17 @@ ps_host=$(printf '%s\n' "$ps_audit_dirs" | while IFS= read -r d; do
 done)
 check "windows stubs: PATH resolution in EVERY stub dir lands on the suite's stub, never the host's (F1)" \
   test -z "$ps_host"
+# Task 5 app registration calls reg.exe on every non-sandbox Windows install. The same F1 rule
+# applies: a stub dir that resolves the host's C:\Windows\System32\reg.exe would write the operator's
+# real HKCU Uninstall key. $STUB carries the backstop copy from the first install; this asserts no
+# stub dir's PATH can reach the host binary.
+reg_host=$(printf '%s\n' "$ps_audit_dirs" | while IFS= read -r d; do
+  [ -n "$d" ] || continue
+  r=$(env PATH="$d:$STUB:$PATH" bash -c 'command -v reg.exe' 2>/dev/null)
+  case "$r" in "$TMP"/*) ;; *) printf '%s->%s ' "$d" "${r:-none}";; esac
+done)
+check "windows stubs: PATH resolution of reg.exe in EVERY stub dir lands on the suite's stub, never the host's (F1)" \
+  test -z "$reg_host"
 
 # The suite's own guard, proved rather than hoped for: the stub REFUSES a stop that carries no
 # CORRAL_INSTALL_ROOT at all, or a pid whose JAR (not whose command line) is outside the install
@@ -4440,22 +4620,23 @@ else
   git -C "$ROOT" show "$R110_BASE:scripts/install.sh" > "$R110/posix-pre-bundle/install.sh"
   cp "$SRC/install.sh" "$R110/posix-new-bundle/install.sh"
   R110_CMP_HOME="$R110/home-no-preset"
-  row110_no_preset_snapshot() { # <bundle> <label>
+  row110_no_preset_snapshot() { # <bundle> <label> [extra installer args...]
+    local bundle="$1" label="$2"; shift 2
     rm -rf "$R110_CMP_HOME"
     mkdir -p "$R110_CMP_HOME/Android/Sdk/platform-tools" "$R110_CMP_HOME/bin"
     printf '%s\n' '#!/bin/sh' 'echo "cmp-adb $@"' > "$R110_CMP_HOME/Android/Sdk/platform-tools/adb"
     chmod +x "$R110_CMP_HOME/Android/Sdk/platform-tools/adb"
     : > "$R110_CMP_HOME/.bashrc"
-    env HOME="$R110_CMP_HOME" PATH="$STUB:$PATH" bash "$1/install.sh" --java "$FAKE_JAVA" \
+    env HOME="$R110_CMP_HOME" PATH="$STUB:$PATH" bash "$bundle/install.sh" --java "$FAKE_JAVA" \
       --adb "$R110_CMP_HOME/Android/Sdk/platform-tools/adb" --jar "$JAR" --no-ui --home "$R110_CMP_HOME" \
-      </dev/null > "$R110/no-preset-$2.log" 2>&1
-    echo "$?" > "$R110/no-preset-$2.rc"
+      "$@" </dev/null > "$R110/no-preset-$label.log" 2>&1
+    echo "$?" > "$R110/no-preset-$label.rc"
     ( cd "$R110_CMP_HOME" && find . -type f | sort \
-        | grep -v '^\./\.config/corral/access$' | xargs sha256sum ) > "$R110/no-preset-$2.files"
+        | grep -v '^\./\.config/corral/access$' | xargs sha256sum ) > "$R110/no-preset-$label.files"
   }
   row110_no_preset_snapshot "$R110/posix-pre-bundle" pre
-  row110_no_preset_snapshot "$R110/posix-new-bundle" new
-  row110_no_preset_snapshot "$R110/posix-new-bundle" new2
+  row110_no_preset_snapshot "$R110/posix-new-bundle" new --no-suggest
+  row110_no_preset_snapshot "$R110/posix-new-bundle" new2 --no-suggest
   check "110 T7: no-preset install matches the pre-change installer byte-for-byte (exit code, log, file hashes)" bash -c \
     "cmp -s '$R110/no-preset-pre.rc' '$R110/no-preset-new.rc' && cmp -s '$R110/no-preset-pre.log' '$R110/no-preset-new.log' && cmp -s '$R110/no-preset-pre.files' '$R110/no-preset-new.files' && cmp -s '$R110/no-preset-new.files' '$R110/no-preset-new2.files'"
   check "110 T7: no-preset manifest has content (a broken snapshot cannot pass vacuously)" test -s "$R110/no-preset-new.files"
@@ -5196,7 +5377,7 @@ check "114 both win: launcher runs no PATH java, no daemon jar and no CORRAL_ADB
   "! grep -qE '^[[:space:]]*(java|javaw)(\\.exe)?[[:space:]]|%JAVA_HOME%|find_java|CORRAL_ADB|corral-daemon-all\\.jar' '$R114_B/bin/corral-ui.bat'"
 check "114 both win: summary names the Windows console launcher and drops the false no-launcher claim" bash -c \
   "grep -qF '~/bin/corral-ui.bat' '$R114/both.log' && ! grep -q 'no corral-ui shim' '$R114/both.log' && ! grep -qF 'the bundle ships no corral-ui.bat' '$R114/both.log'"
-check "114 both win: no Start Menu or desktop entry is created" bash -c \
+check "114 both win: the installer writes no Start Menu or desktop files into the sandbox home (shortcuts go through the PowerShell stub)" bash -c \
   "[ ! -e '$R114_B/AppData/Roaming/Microsoft/Windows/Start Menu' ] && [ ! -e '$R114_B/.local/share/applications/corral-ui.desktop' ]"
 R114_B_STAT=$(stat_bat "$R114_B/bin/corral-ui.bat")
 sleep 1
@@ -5329,6 +5510,1024 @@ check "114 POSIX full uninstall: never touches a planted corral-ui.bat (no Windo
   "[ '$rc_r114_pu' -eq 0 ] && [ -f '$R114_POS/bin/corral-ui.bat' ] && [ \"\$(sha256sum '$R114_POS/bin/corral-ui.bat' | cut -d' ' -f1)\" = '$R114_POS_SHA' ]"
 check "114 POSIX monitor: still prints the ~/bin/corral-ui handoff and creates no Windows launcher" bash -c \
   "grep -qF '$R110_MONH/bin/corral-ui --monitor-token-stdin' '$R110/monitor.log' && [ ! -e '$R110_MONH/bin/corral-ui.bat' ]"
+
+# ===== companions: optional post-install suggestions (Task 1: flags + unattended hints) =====
+# Q4: the unattended default now prints hints only (no prompt, no package-manager call, core exit
+# code unchanged); --no-suggest keeps the old output shape for every pre-existing row (install_run
+# appends it). --suggest-tools in a non-TTY is hints only too, and a sandbox never prints the block.
+install_run_suggest >"$TMP/c1.log" 2>&1; rc_c1=$?
+dump_on_fail "$rc_c1" "$TMP/c1.log"
+check "companions: non-TTY default prints hints and the doc link" bash -c \
+  "[ '$rc_c1' -eq 0 ] && grep -q 'Optional companion tools' '$TMP/c1.log' && grep -q 'CUTOVER.md#companion-tools' '$TMP/c1.log'"
+check "companions: --no-suggest prints no companion block" bash -c \
+  "! grep -q 'Optional companion tools' '$TMP/install1.log'"
+bash "$SRC/install.sh" --java "$FAKE_JAVA" --adb "$FAKE_ADB" --jar "$JAR" --home "$TMPHOME" --suggest-tools >"$TMP/c2.log" 2>&1; rc_c2=$?
+dump_on_fail "$rc_c2" "$TMP/c2.log"
+check "companions: --suggest-tools non-TTY is hints only and runs no package manager" bash -c \
+  "[ '$rc_c2' -eq 0 ] && grep -q 'Optional companion tools' '$TMP/c2.log' && [ ! -e '$TMP/pkg.log' ]"
+mkdir -p "$TMP/other-home"; : > "$TMP/other-home/.bashrc"
+env HOME="$TMP/other-home" PATH="$STUB:$PATH" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
+  --adb "$FAKE_ADB" --jar "$JAR" --home "$TMPHOME" --suggest-tools >"$TMP/c-sandbox.log" 2>&1; rc_csb=$?
+dump_on_fail "$rc_csb" "$TMP/c-sandbox.log"
+check "companions: sandbox suppresses the block even with --suggest-tools" bash -c \
+  "[ '$rc_csb' -eq 0 ] && ! grep -q 'Optional companion tools' '$TMP/c-sandbox.log'"
+uninstall_run >"$TMP/c3.log" 2>&1; rc_c3=$?
+dump_on_fail "$rc_c3" "$TMP/c3.log"
+check "companions: uninstall prints no companion block" bash -c \
+  "[ '$rc_c3' -eq 0 ] && ! grep -q 'Optional companion tools' '$TMP/c3.log'"
+
+# ===== companions: Task 2 interactive selection, exact-command confirmation, install execution =====
+# Package-manager stubs: each logs "<argv0> <args>" to $TMP/pkg.log on invocation (created lazily,
+# so the Task-1 row above can still prove no package manager was touched). sudo execs its argv so
+# "sudo apt-get ..." reaches the apt-get stub. apt-cache reports a Tailscale candidate only with
+# APT_HAS_TAILSCALE=1; apt-get fails on APT_FAIL=1; winget answers --version unless WINGET_FAIL=1;
+# choco fails on CHOCO_FAIL=1; curl fails on CURL_FAIL=1.
+PKG_STUB="$TMP/pkgstub"; mkdir -p "$PKG_STUB"
+cat > "$PKG_STUB/winget" <<EOF
+#!/bin/sh
+echo "\$0 \$*" >> "$TMP/pkg.log"
+if [ "\$1" = "--version" ] && [ "\${WINGET_FAIL:-0}" = 1 ]; then exit 1; fi
+if [ "\$1" = "--version" ]; then echo "v1.0.0"; fi
+exit 0
+EOF
+cat > "$PKG_STUB/choco" <<EOF
+#!/bin/sh
+echo "\$0 \$*" >> "$TMP/pkg.log"
+if [ "\${CHOCO_FAIL:-0}" = 1 ]; then echo "choco: simulated failure" >&2; exit 1; fi
+exit 0
+EOF
+cat > "$PKG_STUB/apt-get" <<EOF
+#!/bin/sh
+echo "\$0 \$*" >> "$TMP/pkg.log"
+if [ "\${APT_FAIL:-0}" = 1 ]; then echo "apt-get: simulated failure" >&2; exit 1; fi
+exit 0
+EOF
+cat > "$PKG_STUB/apt-cache" <<EOF
+#!/bin/sh
+echo "\$0 \$*" >> "$TMP/pkg.log"
+if [ "\${APT_HAS_TAILSCALE:-0}" = 1 ]; then
+  printf '%s\n' 'tailscale:' '  Installed: (none)' '  Candidate: 1.70.0'
+else
+  printf '%s\n' 'tailscale:' '  Installed: (none)' '  Candidate: (none)'
+fi
+exit 0
+EOF
+cat > "$PKG_STUB/sudo" <<EOF
+#!/bin/sh
+echo "\$0 \$*" >> "$TMP/pkg.log"
+exec "\$@"
+EOF
+cat > "$PKG_STUB/curl" <<EOF
+#!/bin/sh
+echo "\$0 \$*" >> "$TMP/pkg.log"
+echo "curl-stub-ran" >&2
+if [ "\${CURL_FAIL:-0}" = 1 ]; then echo "curl: simulated failure" >&2; exit 1; fi
+exit 0
+EOF
+chmod +x "$PKG_STUB/winget" "$PKG_STUB/choco" "$PKG_STUB/apt-get" "$PKG_STUB/apt-cache" "$PKG_STUB/sudo" "$PKG_STUB/curl"
+# apt-get alone on PATH: proves a Windows-branch host never falls back to a Linux package manager.
+APT_ONLY="$TMP/aptonly"; mkdir -p "$APT_ONLY"; cp "$PKG_STUB/apt-get" "$APT_ONLY/apt-get"; chmod +x "$APT_ONLY/apt-get"
+# A present scrcpy stub: logging it proves a present tool is never listed and never reinstalled.
+SC_STUB="$TMP/scrcpystub"; mkdir -p "$SC_STUB"
+cat > "$SC_STUB/scrcpy" <<EOF
+#!/bin/sh
+echo "\$0 \$*" >> "$TMP/pkg.log"
+exit 0
+EOF
+chmod +x "$SC_STUB/scrcpy"
+# A bare PATH for the direct function rows: bash, sh and cat wrappers only, so the host's apt-get,
+# winget, tailscale, scrcpy and jq never leak into the candidate list or the logged argv.
+CP_BIN="$TMP/cmpbin"; mkdir -p "$CP_BIN"
+CP_REAL_BASH=$(command -v bash); CP_REAL_SH=$(command -v sh); CP_REAL_CAT=$(command -v cat)
+printf '#!/bin/sh\nexec %s "$@"\n' "$CP_REAL_BASH" > "$CP_BIN/bash"
+printf '#!/bin/sh\nexec %s "$@"\n' "$CP_REAL_SH" > "$CP_BIN/sh"
+printf '#!/bin/sh\nexec %s "$@"\n' "$CP_REAL_CAT" > "$CP_BIN/cat"
+chmod +x "$CP_BIN/bash" "$CP_BIN/sh" "$CP_BIN/cat"
+# The companion functions extracted from install.sh (no installer run, no package call) so the
+# interactive logic is covered on hosts without script(1) too.
+CP_FUNCS="$TMP/companion-funcs.sh"
+awk '/^COMPANION_DOC=/{print} /^(trim_ws|companions?_[a-z_]+)\(\) \{/{f=1} f{print} f&&/^}/{f=0}' "$SRC/install.sh" > "$CP_FUNCS"
+# Guard the brittle extraction: every function the direct rows call (and every helper those call)
+# must have been extracted, or the rows would fail later with an obscure missing-function error.
+CP_REQUIRED_FUNCS="trim_ws companion_candidates companion_present companion_source companion_install_cmd companion_manual_cmd companions_hints companions_interactive"
+cp_missing_funcs=""
+for cp_fn in $CP_REQUIRED_FUNCS; do
+  grep -qE "^${cp_fn}\(\) \{" "$CP_FUNCS" || cp_missing_funcs="$cp_missing_funcs $cp_fn"
+done
+if [ -n "$cp_missing_funcs" ]; then
+  echo "ERROR: companion function extraction from install.sh is missing:$cp_missing_funcs (update the awk pattern or CP_REQUIRED_FUNCS)" >&2
+fi
+check "companions: the extracted companion functions include every function the direct rows call" \
+  test -z "$cp_missing_funcs"
+cp_direct() { # cp_direct <windows 0|1> <path> <input> <log> [env assignments...]
+  local win="$1" cpath="$2" input="$3" log="$4"; shift 4
+  printf '%s' "$input" | env PATH="$cpath" HOME="$TMPHOME" IS_WINDOWS="$win" COMPANION_DOC="CUTOVER.md#companion-tools" "$@" \
+    "$CP_REAL_BASH" -c '. "$1"; companions_interactive' _ "$CP_FUNCS" >"$log" 2>&1
+}
+cp_has_udev_rules() {
+  local f
+  for f in /etc/udev/rules.d/51-android.rules /usr/lib/udev/rules.d/51-android.rules \
+           /lib/udev/rules.d/51-android.rules /run/udev/rules.d/51-android.rules; do
+    [ -e "$f" ] && return 0
+  done
+  return 1
+}
+
+# --- direct function rows: source detection and exact command mapping ---
+src_w=$(env PATH="$PKG_STUB:$CP_BIN" HOME="$TMPHOME" IS_WINDOWS=1 WINGET_FAIL=0 "$CP_REAL_BASH" -c '. "$1"; companion_source' _ "$CP_FUNCS")
+src_wc=$(env PATH="$PKG_STUB:$CP_BIN" HOME="$TMPHOME" IS_WINDOWS=1 WINGET_FAIL=1 "$CP_REAL_BASH" -c '. "$1"; companion_source' _ "$CP_FUNCS")
+src_wn=$(env PATH="$CP_BIN" HOME="$TMPHOME" IS_WINDOWS=1 "$CP_REAL_BASH" -c '. "$1"; companion_source' _ "$CP_FUNCS")
+src_wa=$(env PATH="$APT_ONLY:$CP_BIN" HOME="$TMPHOME" IS_WINDOWS=1 "$CP_REAL_BASH" -c '. "$1"; companion_source' _ "$CP_FUNCS")
+src_l=$(env PATH="$PKG_STUB:$CP_BIN" HOME="$TMPHOME" IS_WINDOWS=0 "$CP_REAL_BASH" -c '. "$1"; companion_source' _ "$CP_FUNCS")
+src_ln=$(env PATH="$CP_BIN" HOME="$TMPHOME" IS_WINDOWS=0 "$CP_REAL_BASH" -c '. "$1"; companion_source' _ "$CP_FUNCS")
+src_lw=$(env PATH="$PKG_STUB:$CP_BIN" HOME="$TMPHOME" IS_WINDOWS=0 WINGET_FAIL=1 "$CP_REAL_BASH" -c '. "$1"; companion_source' _ "$CP_FUNCS")
+check "companions: companion_source is winget/choco/none on Windows and apt-get/none on Linux (direct)" bash -c \
+  "[ '$src_w' = winget ] && [ '$src_wc' = choco ] && [ '$src_wn' = none ] && [ '$src_wa' = none ] && [ '$src_l' = apt-get ] && [ '$src_ln' = none ] && [ '$src_lw' = apt-get ]"
+
+cmd_out=$(env PATH="$PKG_STUB:$CP_BIN" HOME="$TMPHOME" APT_HAS_TAILSCALE=0 "$CP_REAL_BASH" -c '
+. "$1"
+for pair in "scrcpy winget" "tailscale winget" "jq winget" "scrcpy choco" "tailscale choco" "jq choco" "scrcpy apt-get" "jq apt-get" "udev-rules apt-get" "tailscale apt-get"; do
+  set -- $pair
+  printf "%s|%s|%s\n" "$1" "$2" "$(companion_install_cmd "$1" "$2")"
+done
+for id in openssh-server emulator-accel; do
+  out=$(companion_install_cmd "$id" winget); rc=$?
+  printf "%s|winget|rc=%s|%s\n" "$id" "$rc" "$out"
+done
+for pair in "udev-rules winget" "udev-rules choco" "scrcpy none" "bogus apt-get"; do
+  set -- $pair
+  out=$(companion_install_cmd "$1" "$2"); rc=$?
+  printf "%s|%s|rc=%s|%s\n" "$1" "$2" "$rc" "$out"
+done
+' _ "$CP_FUNCS")
+cat > "$TMP/cmd-expected" <<'EOF'
+scrcpy|winget|winget install -e --id Genymobile.scrcpy --accept-source-agreements --accept-package-agreements
+tailscale|winget|winget install -e --id Tailscale.Tailscale --accept-source-agreements --accept-package-agreements
+jq|winget|winget install -e --id jqlang.jq --accept-source-agreements --accept-package-agreements
+scrcpy|choco|choco install -y scrcpy
+tailscale|choco|choco install -y tailscale
+jq|choco|choco install -y jq
+scrcpy|apt-get|sudo apt-get install -y scrcpy
+jq|apt-get|sudo apt-get install -y jq
+udev-rules|apt-get|sudo apt-get install -y android-sdk-platform-tools-common
+tailscale|apt-get|curl -fsSL https://tailscale.com/install.sh | sh
+openssh-server|winget|rc=1|
+emulator-accel|winget|rc=1|
+udev-rules|winget|rc=1|
+udev-rules|choco|rc=1|
+scrcpy|none|rc=1|
+bogus|apt-get|rc=1|
+EOF
+printf '%s\n' "$cmd_out" > "$TMP/cmd-out"
+check "companions: companion_install_cmd prints exact winget/choco/apt commands and never hint-only ids (direct)" cmp -s "$TMP/cmd-expected" "$TMP/cmd-out"
+ts_apt=$(env PATH="$PKG_STUB:$CP_BIN" HOME="$TMPHOME" APT_HAS_TAILSCALE=1 "$CP_REAL_BASH" -c '. "$1"; companion_install_cmd tailscale apt-get' _ "$CP_FUNCS")
+check "companions: Linux Tailscale commands prefer the apt package when apt-cache reports a candidate (direct)" test "$ts_apt" = "sudo apt-get install -y tailscale"
+
+# --- direct interactive rows: the same logic PTY rows exercise, runnable without script(1) ---
+rm -f "$TMP/pkg.log"
+cp_direct 0 "$PKG_STUB:$CP_BIN" $'\n' "$TMP/ct-empty.log" APT_HAS_TAILSCALE=0; rc_cte=$?
+check "companions: empty Enter installs nothing and prints manual commands (direct)" bash -c \
+  "[ '$rc_cte' -eq 0 ] && grep -qF 'Optional companion tools' '$TMP/ct-empty.log' && grep -qF 'scrcpy - console live view [recommended] (apt-get)' '$TMP/ct-empty.log' && grep -qF 'Install manually later:' '$TMP/ct-empty.log' && grep -qF 'sudo apt-get install -y scrcpy' '$TMP/ct-empty.log' && grep -qF 'CUTOVER.md#companion-tools' '$TMP/ct-empty.log' && [ ! -s '$TMP/pkg.log' ]"
+
+rm -f "$TMP/pkg.log"
+cp_direct 1 "$PKG_STUB:$CP_BIN" $'1\ny\n' "$TMP/ct-winy.log"; rc_ctwy=$?
+check "companions: select 1 + y runs the exact winget argv on the Windows branch (direct)" bash -c \
+  "[ '$rc_ctwy' -eq 0 ] && grep -qF 'winget install -e --id Genymobile.scrcpy --accept-source-agreements --accept-package-agreements' '$TMP/pkg.log' && grep -qF 'Install these 1 tools?' '$TMP/ct-winy.log'"
+
+rm -f "$TMP/pkg.log"
+cp_direct 0 "$PKG_STUB:$CP_BIN" $'1\nn\n' "$TMP/ct-decline.log" APT_HAS_TAILSCALE=0; rc_ctd=$?
+check "companions: selected tool + n at the confirmation runs nothing (direct)" bash -c \
+  "[ '$rc_ctd' -eq 0 ] && grep -qF 'sudo apt-get install -y scrcpy' '$TMP/ct-decline.log' && grep -qF 'Install these 1 tools?' '$TMP/ct-decline.log' && [ ! -s '$TMP/pkg.log' ]"
+
+rm -f "$TMP/pkg.log"
+cp_direct 0 "$SC_STUB:$PKG_STUB:$CP_BIN" $'\n' "$TMP/ct-present.log" APT_HAS_TAILSCALE=0; rc_ctp=$?
+check "companions: already-present scrcpy is not listed and never reinstalled (direct)" bash -c \
+  "[ '$rc_ctp' -eq 0 ] && ! grep -qF 'console live view' '$TMP/ct-present.log' && [ ! -s '$TMP/pkg.log' ]"
+
+rm -f "$TMP/pkg.log"
+cp_direct 0 "$CP_BIN" $'\n' "$TMP/ct-nopkg.log"; rc_ctn=$?
+check "companions: no package manager found lists manual commands only (direct)" bash -c \
+  "[ '$rc_ctn' -eq 0 ] && grep -qF 'No supported package manager found' '$TMP/ct-nopkg.log' && grep -qF 'sudo apt-get install -y scrcpy' '$TMP/ct-nopkg.log' && grep -qF 'Install manually later:' '$TMP/ct-nopkg.log' && ! grep -qF 'Install these' '$TMP/ct-nopkg.log' && [ ! -e '$TMP/pkg.log' ]"
+
+rm -f "$TMP/pkg.log"
+cp_direct 0 "$PKG_STUB:$CP_BIN" $'1\ny\n' "$TMP/ct-fail.log" APT_HAS_TAILSCALE=0 APT_FAIL=1; rc_ctf=$?
+check "companions: apt-get failure prints NOT installed and keeps exit 0 (direct)" bash -c \
+  "[ '$rc_ctf' -eq 0 ] && grep -qF 'NOT installed: scrcpy - sudo apt-get install -y scrcpy' '$TMP/ct-fail.log' && grep -qF 'Install manually later:' '$TMP/ct-fail.log' && grep -qF 'sudo apt-get install -y scrcpy' '$TMP/ct-fail.log'"
+
+rm -f "$TMP/pkg.log"
+cp_direct 0 "$PKG_STUB:$CP_BIN" $'2\ny\n' "$TMP/ct-tail.log" APT_HAS_TAILSCALE=0; rc_ctt=$?
+ct_note=$(grep -nF 'pkgs.tailscale.com' "$TMP/ct-tail.log" | head -n 1 | cut -d: -f1)
+ct_run=$(grep -nF 'curl-stub-ran' "$TMP/ct-tail.log" | head -n 1 | cut -d: -f1)
+check "companions: Linux confirmation for Tailscale names the official script URL and the apt repo + key before running (direct)" bash -c \
+  "[ '$rc_ctt' -eq 0 ] && grep -qF 'https://tailscale.com/install.sh' '$TMP/ct-tail.log' && grep -qF 'apt repository' '$TMP/ct-tail.log' && grep -qF 'signing key' '$TMP/ct-tail.log' && [ -n '$ct_note' ] && [ -n '$ct_run' ] && [ '$ct_note' -lt '$ct_run' ] && grep -qF 'curl -fsSL https://tailscale.com/install.sh' '$TMP/pkg.log'"
+
+rm -f "$TMP/pkg.log"
+cp_direct 0 "$PKG_STUB:$CP_BIN" $'2\ny\n' "$TMP/ct-tailapt.log" APT_HAS_TAILSCALE=1; rc_ctta=$?
+check "companions: Linux Tailscale uses the apt package when apt-cache reports a candidate (direct)" bash -c \
+  "[ '$rc_ctta' -eq 0 ] && grep -qF 'sudo apt-get install -y tailscale' '$TMP/pkg.log' && ! grep -qF 'pkgs.tailscale.com' '$TMP/ct-tailapt.log'"
+
+if cp_has_udev_rules; then
+  echo "skip companions: host already has Android udev rules; the udev listing row has no case here" >&2
+else
+  cp_direct 0 "$PKG_STUB:$CP_BIN" $'\n' "$TMP/ct-udev-linux.log" APT_HAS_TAILSCALE=0; rc_cul=$?
+  cp_direct 1 "$PKG_STUB:$CP_BIN" $'\n' "$TMP/ct-udev-win.log"; rc_cuw=$?
+  check "companions: udev-rules is offered on Linux and absent on the MINGW branch (direct)" bash -c \
+    "[ '$rc_cul' -eq 0 ] && [ '$rc_cuw' -eq 0 ] && grep -qF 'Android udev rules' '$TMP/ct-udev-linux.log' && ! grep -qF 'udev' '$TMP/ct-udev-win.log'"
+fi
+
+rm -f "$TMP/pkg.log"
+cp_direct 1 "$PKG_STUB:$CP_BIN" $'1\ny\n' "$TMP/ct-winrun.log"; rc_ctwr=$?
+check "companions: Windows branch never invokes sudo or apt-get (direct)" bash -c \
+  "[ '$rc_ctwr' -eq 0 ] && grep -qF 'winget install -e --id Genymobile.scrcpy' '$TMP/pkg.log' && ! grep -qE '/(sudo|apt-get)( |\$)' '$TMP/pkg.log' && ! grep -qF 'sudo apt-get' '$TMP/ct-winrun.log'"
+
+rm -f "$TMP/pkg.log"
+cp_direct 1 "$PKG_STUB:$CP_BIN" $'all\ny\n' "$TMP/ct-all.log"; rc_cta=$?
+check "companions: all selects every selectable candidate, never the hint-only ids (direct)" bash -c \
+  "[ '$rc_cta' -eq 0 ] && grep -qF 'Install these 3 tools?' '$TMP/ct-all.log' && grep -qF 'winget install -e --id Genymobile.scrcpy' '$TMP/pkg.log' && grep -qF 'winget install -e --id Tailscale.Tailscale' '$TMP/pkg.log' && grep -qF 'winget install -e --id jqlang.jq' '$TMP/pkg.log'"
+
+rm -f "$TMP/pkg.log"
+cp_direct 1 "$PKG_STUB:$CP_BIN" $'1, 3\ny\n' "$TMP/ct-comma.log"; rc_ctc=$?
+check "companions: comma/space numbers select just those tools in list order (direct)" bash -c \
+  "[ '$rc_ctc' -eq 0 ] && grep -qF 'Install these 2 tools?' '$TMP/ct-comma.log' && grep -qF 'winget install -e --id Genymobile.scrcpy' '$TMP/pkg.log' && grep -qF 'winget install -e --id jqlang.jq' '$TMP/pkg.log' && ! grep -qF 'Tailscale.Tailscale' '$TMP/pkg.log'"
+
+rm -f "$TMP/pkg.log"
+cp_direct 0 "$PKG_STUB:$CP_BIN" $'bogus\n1\ny\n' "$TMP/ct-reask.log" APT_HAS_TAILSCALE=0; rc_ctr=$?
+check "companions: invalid input re-asks once and then accepts a valid number (direct)" bash -c \
+  "[ '$rc_ctr' -eq 0 ] && grep -qF 'Not a valid selection' '$TMP/ct-reask.log' && grep -qF 'Install these 1 tools?' '$TMP/ct-reask.log' && grep -qF 'sudo apt-get install -y scrcpy' '$TMP/pkg.log'"
+
+rm -f "$TMP/pkg.log"
+cp_direct 0 "$PKG_STUB:$CP_BIN" $'bogus\nbogus\n' "$TMP/ct-invalid.log" APT_HAS_TAILSCALE=0; rc_cti=$?
+check "companions: two invalid answers select none and install nothing (direct)" bash -c \
+  "[ '$rc_cti' -eq 0 ] && grep -qF 'Not a valid selection' '$TMP/ct-invalid.log' && grep -qF 'Install manually later:' '$TMP/ct-invalid.log' && ! grep -qF 'Install these' '$TMP/ct-invalid.log' && [ ! -s '$TMP/pkg.log' ]"
+
+GLOB_DIR="$TMP/cp-globdir"; mkdir -p "$GLOB_DIR"; : > "$GLOB_DIR/1"; : > "$GLOB_DIR/2"
+rm -f "$TMP/pkg.log"
+( cd "$GLOB_DIR" && cp_direct 0 "$PKG_STUB:$CP_BIN" $'*\n*\n' "$TMP/ct-glob.log" APT_HAS_TAILSCALE=0 ); rc_ctgl=$?
+check "companions: glob characters are not pathname-expanded into a selection (direct)" bash -c \
+  "[ '$rc_ctgl' -eq 0 ] && grep -qF 'Not a valid selection' '$TMP/ct-glob.log' && grep -qF 'Install manually later:' '$TMP/ct-glob.log' && ! grep -qF 'Install these' '$TMP/ct-glob.log' && ! grep -qF 'Commands to run:' '$TMP/ct-glob.log' && [ ! -s '$TMP/pkg.log' ]"
+
+# F1/F2/F3 follow-ups: next-step hints, pipeline-failure honesty, choco fallback.
+rm -f "$TMP/pkg.log"
+cp_direct 0 "$PKG_STUB:$CP_BIN" $'2\ny\n' "$TMP/ct-tailfail.log" APT_HAS_TAILSCALE=0 CURL_FAIL=1; rc_cttf=$?
+check "companions: failing Tailscale official-script download prints NOT installed and keeps exit 0 (direct)" bash -c \
+  "[ '$rc_cttf' -eq 0 ] && grep -qF 'NOT installed: tailscale - ' '$TMP/ct-tailfail.log' && grep -qF 'Install manually later:' '$TMP/ct-tailfail.log' && grep -qF 'curl -fsSL https://tailscale.com/install.sh | sh' '$TMP/ct-tailfail.log' && ! grep -qF 'sudo tailscale up' '$TMP/ct-tailfail.log' && grep -qF 'curl -fsSL https://tailscale.com/install.sh' '$TMP/pkg.log'"
+
+rm -f "$TMP/pkg.log"
+cp_direct 0 "$PKG_STUB:$CP_BIN" $'2\ny\n' "$TMP/ct-tailstep.log" APT_HAS_TAILSCALE=0; rc_ctts=$?
+check "companions: installed Linux Tailscale prints sudo tailscale up as a next step and never runs it (direct)" bash -c \
+  "[ '$rc_ctts' -eq 0 ] && grep -qF 'sudo tailscale up' '$TMP/ct-tailstep.log' && ! grep -qF 'tailscale up' '$TMP/pkg.log'"
+
+if cp_has_udev_rules; then
+  echo "skip companions: host already has Android udev rules; the udev next-step row has no case here" >&2
+else
+  rm -f "$TMP/pkg.log"
+  cp_direct 0 "$PKG_STUB:$CP_BIN" $'3\ny\n' "$TMP/ct-udevstep.log" APT_HAS_TAILSCALE=0; rc_ctus=$?
+  check "companions: installed udev rules prints reload and replug next steps and never runs them (direct)" bash -c \
+    "[ '$rc_ctus' -eq 0 ] && grep -qF 'udevadm control --reload-rules' '$TMP/ct-udevstep.log' && grep -qF 'replug' '$TMP/ct-udevstep.log' && ! grep -qF 'udevadm' '$TMP/pkg.log' && grep -qF 'apt-get install -y android-sdk-platform-tools-common' '$TMP/pkg.log'"
+fi
+
+rm -f "$TMP/pkg.log"
+cp_direct 1 "$PKG_STUB:$CP_BIN" $'1\ny\n' "$TMP/ct-winstep.log"; rc_ctws=$?
+check "companions: winget install on the Windows branch prints the new-shell hint (direct)" bash -c \
+  "[ '$rc_ctws' -eq 0 ] && grep -qF 'new shell' '$TMP/ct-winstep.log' && grep -qF 'WinGet Links' '$TMP/ct-winstep.log' && grep -qF 'PATH' '$TMP/ct-winstep.log' && grep -qF 'winget install -e --id Genymobile.scrcpy' '$TMP/pkg.log'"
+
+rm -f "$TMP/pkg.log"
+cp_direct 0 "$PKG_STUB:$CP_BIN" $'all\nn\n' "$TMP/ct-nostep.log" APT_HAS_TAILSCALE=0; rc_ctns=$?
+check "companions: declined tools print no next-step hint (direct)" bash -c \
+  "[ '$rc_ctns' -eq 0 ] && ! grep -qF 'Next steps' '$TMP/ct-nostep.log' && ! grep -qF 'tailscale up' '$TMP/ct-nostep.log' && ! grep -qF 'udevadm control' '$TMP/ct-nostep.log' && ! grep -qF 'WinGet Links' '$TMP/ct-nostep.log' && ! grep -qF ' install ' '$TMP/pkg.log'"
+
+rm -f "$TMP/pkg.log"
+cp_direct 1 "$PKG_STUB:$CP_BIN" $'1\ny\n' "$TMP/ct-choco.log" WINGET_FAIL=1 CHOCO_FAIL=1; rc_ctch=$?
+check "companions: choco failure prints the elevated choco fallback, never winget (direct)" bash -c \
+  "[ '$rc_ctch' -eq 0 ] && grep -qF 'Commands to run:' '$TMP/ct-choco.log' && grep -qF 'NOT installed: scrcpy - choco install -y scrcpy (run it from an elevated prompt)' '$TMP/ct-choco.log' && grep -qF 'Install manually later:' '$TMP/ct-choco.log' && ! grep -qF 'winget install' '$TMP/ct-choco.log' && grep -qF 'choco install -y scrcpy' '$TMP/pkg.log'"
+
+# --- non-PTY full-installer hint rows (also runnable on hosts without script(1)) ---
+COMP_HOME="$TMP/comp-home"; profile_home "$COMP_HOME"
+rm -f "$TMP/pkg.log"
+env HOME="$COMP_HOME" PATH="$STUB:$PATH" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
+  --adb "$COMP_HOME/Android/Sdk/platform-tools/adb" --jar "$JAR" --home "$COMP_HOME" </dev/null >"$TMP/cp-hint-linux.log" 2>&1; rc_cphl=$?
+COMP_WIN_HOME="$TMP/comp-win-home"; profile_home "$COMP_WIN_HOME"
+env HOME="$COMP_WIN_HOME" PATH="$WIN_STUB:$STUB:$PATH" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
+  --adb "$COMP_WIN_HOME/Android/Sdk/platform-tools/adb" --jar "$JAR" --no-ui --home "$COMP_WIN_HOME" \
+  </dev/null >"$TMP/cp-hint-win.log" 2>&1; rc_cphw=$?
+if cp_has_udev_rules; then
+  echo "skip companions: host already has Android udev rules; the udev hints row has no case here" >&2
+else
+  check "companions: udev-rules is listed on Linux hints and absent on the MINGW branch (hints)" bash -c \
+    "[ '$rc_cphl' -eq 0 ] && [ '$rc_cphw' -eq 0 ] && grep -qF 'Android udev rules' '$TMP/cp-hint-linux.log' && ! grep -qF 'udev' '$TMP/cp-hint-win.log'"
+fi
+
+rm -f "$TMP/pkg.log"
+env HOME="$COMP_HOME" PATH="$SC_STUB:$STUB:$PATH" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
+  --adb "$COMP_HOME/Android/Sdk/platform-tools/adb" --jar "$JAR" --home "$COMP_HOME" --suggest-tools \
+  </dev/null >"$TMP/cp-hint-present.log" 2>&1; rc_cphp=$?
+check "companions: already-present scrcpy is not listed in hints and runs no package manager" bash -c \
+  "[ '$rc_cphp' -eq 0 ] && grep -qF 'Optional companion tools' '$TMP/cp-hint-present.log' && ! grep -qF 'console live view' '$TMP/cp-hint-present.log' && [ ! -s '$TMP/pkg.log' ]"
+
+rm -f "$TMP/pkg.log"
+env HOME="$COMP_HOME" PATH="$STUB:$PATH" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
+  --adb "$COMP_HOME/Android/Sdk/platform-tools/adb" --jar "$JAR" --home "$COMP_HOME" --suggest-tools \
+  </dev/null >"$TMP/cp-hint-manual.log" 2>&1; rc_cphm=$?
+check "companions: non-TTY --suggest-tools with package-manager stubs is hints only and prints manual commands" bash -c \
+  "[ '$rc_cphm' -eq 0 ] && grep -qF 'Install manually later:' '$TMP/cp-hint-manual.log' && grep -qF 'install KVM' '$TMP/cp-hint-manual.log' && ! grep -qF 'Install these' '$TMP/cp-hint-manual.log' && [ ! -e '$TMP/pkg.log' ]"
+rm -f "$TMP/pkg.log"
+env HOME="$COMP_HOME" PATH="$PKG_STUB:$STUB:$PATH" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
+  --adb "$COMP_HOME/Android/Sdk/platform-tools/adb" --jar "$JAR" --home "$COMP_HOME" --suggest-tools \
+  </dev/null >"$TMP/cp-hint-stub.log" 2>&1; rc_cphs=$?
+check "companions: non-TTY --suggest-tools never calls a package manager even with stubs on PATH" bash -c \
+  "[ '$rc_cphs' -eq 0 ] && grep -qF 'Optional companion tools' '$TMP/cp-hint-stub.log' && ! grep -qF 'Install these' '$TMP/cp-hint-stub.log' && [ ! -s '$TMP/pkg.log' ]"
+
+# --- PTY rows: only where util-linux script(1) exists (Linux CI); loudly skipped on winbox ---
+run_pty() {
+  command -v script >/dev/null || { echo "SKIP: no script(1) for PTY rows"; return 0; }
+  printf '%s' "$1" | script -qec "bash $SRC/install.sh --java $FAKE_JAVA --adb $FAKE_ADB --jar $JAR --home $TMPHOME${2:+ $2}" /dev/null
+}
+if command -v script >/dev/null 2>&1; then
+  rm -f "$TMP/pkg.log"
+  ( export PATH="$PKG_STUB:$STUB:$PATH"; export APT_HAS_TAILSCALE=0; run_pty $'\n' ) >"$TMP/pt-empty.log" 2>&1; rc_pte=$?
+  check "companions: empty Enter installs nothing and prints manual commands" bash -c \
+    "[ '$rc_pte' -eq 0 ] && ! grep -qF 'Install these' '$TMP/pt-empty.log' && grep -qF 'Install manually later:' '$TMP/pt-empty.log' && grep -qF 'CUTOVER.md#companion-tools' '$TMP/pt-empty.log' && [ ! -s '$TMP/pkg.log' ]"
+
+  if command -v scrcpy >/dev/null 2>&1; then
+    echo "skip companions: host already has scrcpy; the PTY selection rows have no case here" >&2
+  else
+    rm -f "$TMP/pkg.log"
+    ( export PATH="$WIN_STUB:$PKG_STUB:$STUB:$PATH"; run_pty $'1\ny\n' ) >"$TMP/pt-winy.log" 2>&1; rc_ptwy=$?
+    check "companions: select 1 + y runs the exact winget argv on the Windows branch" bash -c \
+      "[ '$rc_ptwy' -eq 0 ] && grep -qF 'winget install -e --id Genymobile.scrcpy --accept-source-agreements --accept-package-agreements' '$TMP/pkg.log' && grep -qF 'Install these 1 tools?' '$TMP/pt-winy.log'"
+
+    rm -f "$TMP/pkg.log"
+    ( export PATH="$PKG_STUB:$STUB:$PATH"; export APT_HAS_TAILSCALE=0; run_pty $'1\nn\n' ) >"$TMP/pt-decline.log" 2>&1; rc_ptd=$?
+    check "companions: selected tool + n at the confirmation runs nothing" bash -c \
+      "[ '$rc_ptd' -eq 0 ] && grep -qF 'Install these 1 tools?' '$TMP/pt-decline.log' && [ ! -s '$TMP/pkg.log' ]"
+
+    rm -f "$TMP/pkg.log"
+    ( export PATH="$SC_STUB:$PKG_STUB:$STUB:$PATH"; export APT_HAS_TAILSCALE=0; run_pty $'\n' ) >"$TMP/pt-present.log" 2>&1; rc_ptp=$?
+    check "companions: already-present scrcpy is not listed and never reinstalled" bash -c \
+      "[ '$rc_ptp' -eq 0 ] && ! grep -qF 'console live view' '$TMP/pt-present.log' && [ ! -s '$TMP/pkg.log' ]"
+
+    if cp_has_udev_rules; then
+      echo "skip companions: host already has Android udev rules; the PTY udev row has no case here" >&2
+    else
+      ( export PATH="$PKG_STUB:$STUB:$PATH"; export APT_HAS_TAILSCALE=0; run_pty $'\n' ) >"$TMP/pt-udev-linux.log" 2>&1
+      ( export PATH="$WIN_STUB:$PKG_STUB:$STUB:$PATH"; run_pty $'\n' ) >"$TMP/pt-udev-win.log" 2>&1
+      check "companions: udev-rules is offered on Linux and absent on the MINGW branch" bash -c \
+        "grep -qF 'Android udev rules' '$TMP/pt-udev-linux.log' && ! grep -qF 'udev' '$TMP/pt-udev-win.log'"
+    fi
+
+    if command -v tailscale >/dev/null 2>&1; then
+      echo "skip companions: host already has tailscale; the PTY Tailscale rows have no case here" >&2
+    else
+      rm -f "$TMP/pkg.log"
+      ( export PATH="$PKG_STUB:$STUB:$PATH"; export APT_HAS_TAILSCALE=0; run_pty $'2\ny\n' ) >"$TMP/pt-tail.log" 2>&1; rc_ptt=$?
+      pt_note=$(grep -nF 'pkgs.tailscale.com' "$TMP/pt-tail.log" | head -n 1 | cut -d: -f1)
+      pt_run=$(grep -nF 'curl-stub-ran' "$TMP/pt-tail.log" | head -n 1 | cut -d: -f1)
+      check "companions: Linux confirmation for Tailscale names the official script URL and the apt repo + key before running" bash -c \
+        "[ '$rc_ptt' -eq 0 ] && grep -qF 'https://tailscale.com/install.sh' '$TMP/pt-tail.log' && grep -qF 'apt repository' '$TMP/pt-tail.log' && grep -qF 'signing key' '$TMP/pt-tail.log' && [ -n '$pt_note' ] && [ -n '$pt_run' ] && [ '$pt_note' -lt '$pt_run' ] && grep -qF 'curl -fsSL https://tailscale.com/install.sh' '$TMP/pkg.log'"
+    fi
+
+    rm -f "$TMP/pkg.log"
+    ( export PATH="$PKG_STUB:$STUB:$PATH"; export APT_HAS_TAILSCALE=0; export APT_FAIL=1; run_pty $'1\ny\n' ) >"$TMP/pt-fail.log" 2>&1; rc_ptf=$?
+    check "companions: apt-get failure prints NOT installed and keeps exit 0" bash -c \
+      "[ '$rc_ptf' -eq 0 ] && grep -qF 'NOT installed: scrcpy - sudo apt-get install -y scrcpy' '$TMP/pt-fail.log' && grep -qF 'Install manually later:' '$TMP/pt-fail.log'"
+
+    rm -f "$TMP/pkg.log"
+    ( export PATH="$WIN_STUB:$PKG_STUB:$STUB:$PATH"; run_pty $'1\ny\n' ) >"$TMP/pt-winsudo.log" 2>&1; rc_ptws=$?
+    check "companions: Windows branch never invokes sudo or apt-get" bash -c \
+      "[ '$rc_ptws' -eq 0 ] && grep -qF 'winget install -e --id Genymobile.scrcpy' '$TMP/pkg.log' && ! grep -qE '/(sudo|apt-get)( |\$)' '$TMP/pkg.log'"
+  fi
+
+  # No package manager on the Windows branch (winget --version fails, no choco on PATH).
+  PP_NOPKG="$TMP/pt-nopkg"; mkdir -p "$PP_NOPKG"
+  printf '%s\n' '#!/bin/sh' 'echo "MINGW64_NT-10.0-22631"' > "$PP_NOPKG/uname"
+  printf '#!/bin/sh\necho "$0 $*" >> "%s"\nexit 1\n' "$TMP/pkg.log" > "$PP_NOPKG/winget"
+  chmod +x "$PP_NOPKG/uname" "$PP_NOPKG/winget"
+  ps_stub "$PP_NOPKG"
+  rm -f "$TMP/pkg.log"
+  if command -v choco >/dev/null 2>&1; then
+    echo "skip companions: host has choco; the PTY no-package-manager row has no case here" >&2
+  else
+    ( export PATH="$PP_NOPKG:$WIN_STUB:$STUB:$PATH"; run_pty $'\n' ) >"$TMP/pt-nopkg.log" 2>&1; rc_ptn=$?
+    check "companions: no package manager found lists manual commands only" bash -c \
+      "[ '$rc_ptn' -eq 0 ] && grep -qF 'No supported package manager found' '$TMP/pt-nopkg.log' && grep -qF 'Install manually later:' '$TMP/pt-nopkg.log' && grep -qF 'winget install -e --id Genymobile.scrcpy' '$TMP/pt-nopkg.log' && ! grep -qF 'Install these' '$TMP/pt-nopkg.log' && ! grep -qF ' install ' '$TMP/pkg.log'"
+  fi
+
+  # F4: --answers-file is unattended even on a TTY: hints only, no companion prompt, no package call.
+  ( umask 077; printf 'CORRAL_PROFILE=both\n' > "$TMP/cp-answers.answers" )
+  rm -f "$TMP/pkg.log"
+  ( export PATH="$PKG_STUB:$STUB:$PATH"; export APT_HAS_TAILSCALE=0; run_pty $'\n' "--answers-file $TMP/cp-answers.answers --no-ui" ) >"$TMP/pt-answers.log" 2>&1; rc_pta=$?
+  check "companions: --answers-file on a TTY prints hints only and never prompts" bash -c \
+    "[ '$rc_pta' -eq 0 ] && grep -qF 'Optional companion tools' '$TMP/pt-answers.log' && grep -qF 'Install manually later:' '$TMP/pt-answers.log' && ! grep -qF 'Install these' '$TMP/pt-answers.log' && ! grep -qF 'Select companion tools' '$TMP/pt-answers.log' && [ ! -s '$TMP/pkg.log' ]"
+
+  rm -f "$TMP/pkg.log"
+  ( export PATH="$PKG_STUB:$STUB:$PATH"; run_pty $'\n' "--no-suggest" ) >"$TMP/pt-nosuggest.log" 2>&1; rc_ptns=$?
+  check "companions: --no-suggest on a TTY prints no prompt" bash -c \
+    "[ '$rc_ptns' -eq 0 ] && ! grep -qF 'Optional companion tools' '$TMP/pt-nosuggest.log' && ! grep -qF 'Install these' '$TMP/pt-nosuggest.log' && [ ! -s '$TMP/pkg.log' ]"
+else
+  echo "skip companions: no script(1) on this host - PTY rows (selection/confirmation) skipped" >&2
+fi
+
+# ===== registration: Windows app registration (ARP + Start Menu/desktop shortcuts) =============
+# Task 5: a non-sandbox Windows install registers Corral in HKCU Uninstall (Add/Remove Programs) for
+# every profile (both, agent, monitor), and creates Start Menu + desktop shortcuts only when a
+# console launcher exists (want_ui and profile != agent). The reg.exe and powershell.exe stubs sit
+# first on PATH ($WIN_STUB plus the $STUB backstop, whose copies were installed before the first
+# install), so no row can reach the host's real reg.exe or powershell.exe. reg.exe logs to
+# $TMP/reg.log and stores values in $TMP/reg-store.tsv; PowerShell logs to $TMP/ps.log (PS_LOG) and
+# records shortcuts in $TMP/ps-shortcuts.tsv (PS_SHORTCUTS).
+REG="$TMP/registration"; mkdir -p "$REG"
+reg_reset() { rm -f "$TMP/reg.log" "$TMP/ps.log" "$TMP/reg-store.tsv" "$TMP/ps-shortcuts.tsv" "$TMP/reg-add-count"; }
+reg_win_run() { # reg_win_run <home> <log> [args...]
+  local home="$1" log="$2"; shift 2
+  env HOME="$home" PATH="$WIN_STUB:$STUB:$PATH" PS_LOG="$TMP/ps.log" CORRAL_UI_JAR="$UI_JAR" \
+    bash "$SRC/install.sh" --java "$FAKE_JAVA" --adb "$home/Android/Sdk/platform-tools/adb" \
+    --jar "$JAR" --home "$home" "$@" </dev/null >"$log" 2>&1
+}
+
+REG_BOTH_HOME="$TMP/reg-home-both"; profile_home "$REG_BOTH_HOME"
+reg_reset
+reg_win_run "$REG_BOTH_HOME" "$REG/both.log" --profile both --ui; rc_reg_both=$?
+dump_on_fail "$rc_reg_both" "$REG/both.log"
+REG_BOTH_HOME_W=$(winp "$REG_BOTH_HOME")
+check "registration: Windows install writes the HKCU Uninstall values" bash -c \
+  "[ '$rc_reg_both' -eq 0 ] && \
+   grep -qF 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Corral' '$TMP/reg.log' && \
+   grep -F '/v DisplayName' '$TMP/reg.log' | grep -qF 'Corral' && \
+   grep -F '/v DisplayName' '$TMP/reg.log' | grep -qF 'REG_SZ' && \
+   grep -F '/v Publisher' '$TMP/reg.log' | grep -qF 'ciszkin' && \
+   grep -F '/v DisplayIcon' '$TMP/reg.log' | grep -qF 'corral.ico' && \
+   grep -F '/v DisplayIcon' '$TMP/reg.log' | grep -qF '$REG_BOTH_HOME_W' && \
+   grep -F '/v InstallLocation' '$TMP/reg.log' | grep -qF '$REG_BOTH_HOME_W' && \
+   grep -F '/v UninstallString' '$TMP/reg.log' | grep -qF 'bash' && \
+   grep -F '/v UninstallString' '$TMP/reg.log' | grep -qF 'install.sh' && \
+   grep -F '/v UninstallString' '$TMP/reg.log' | grep -qF -- '--uninstall' && \
+   grep -F '/v UninstallString' '$TMP/reg.log' | grep -qF '$REG_BOTH_HOME_W' && \
+   grep -F '/v NoModify' '$TMP/reg.log' | grep -qF '/t REG_DWORD /d 1' && \
+   grep -F '/v NoRepair' '$TMP/reg.log' | grep -qF '/t REG_DWORD /d 1' && \
+   [ -f '$REG_BOTH_HOME/.corral/corral.ico' ] && \
+   [ -f '$REG_BOTH_HOME/.corral/install.sh' ] && \
+   cmp -s '$SRC/corral.ico' '$REG_BOTH_HOME/.corral/corral.ico' && \
+   cmp -s '$SRC/install.sh' '$REG_BOTH_HOME/.corral/install.sh'"
+check "registration: Start Menu and desktop shortcuts target corral-ui.bat with the corral.ico icon" bash -c \
+  "grep -F \"GetFolderPath('Programs')\" '$TMP/ps.log' | grep -F 'Corral.lnk' | grep -F 'CreateShortcut' | grep -F 'TargetPath' | grep -qF 'corral-ui.bat' && \
+   grep -F \"GetFolderPath('Programs')\" '$TMP/ps.log' | grep -F 'Corral.lnk' | grep -F 'CreateShortcut' | grep -F 'IconLocation' | grep -qF 'corral.ico' && \
+   grep -F \"GetFolderPath('Programs')\" '$TMP/ps.log' | grep -F 'Corral.lnk' | grep -F 'WorkingDirectory' | grep -qF '$REG_BOTH_HOME_W' && \
+   grep -F \"GetFolderPath('Desktop')\" '$TMP/ps.log' | grep -F 'Corral.lnk' | grep -F 'CreateShortcut' | grep -F 'TargetPath' | grep -qF 'corral-ui.bat' && \
+   grep -F \"GetFolderPath('Desktop')\" '$TMP/ps.log' | grep -F 'Corral.lnk' | grep -F 'CreateShortcut' | grep -F 'IconLocation' | grep -qF 'corral.ico' && \
+   grep -F \"GetFolderPath('Desktop')\" '$TMP/ps.log' | grep -F 'Corral.lnk' | grep -F 'WorkingDirectory' | grep -qF '$REG_BOTH_HOME_W' && \
+   grep -F \"Join-Path ([Environment]::GetFolderPath('Programs')) 'Corral'\" '$TMP/ps.log' | grep -qF 'New-Item -ItemType Directory -Force' && \
+   grep -qF 'WScript.Shell' '$TMP/ps.log' && \
+   grep '^Programs' '$TMP/ps-shortcuts.tsv' | grep -qF 'corral-ui.bat' && \
+   grep '^Programs' '$TMP/ps-shortcuts.tsv' | grep -qF 'corral.ico' && \
+   grep '^Desktop' '$TMP/ps-shortcuts.tsv' | grep -qF 'corral-ui.bat' && \
+   grep '^Desktop' '$TMP/ps-shortcuts.tsv' | grep -qF 'corral.ico'"
+
+REG_SB_OTHER="$TMP/reg-home-other"; profile_home "$REG_SB_OTHER"
+REG_SB_HOME="$TMP/reg-home-sandbox"; profile_home "$REG_SB_HOME"
+reg_reset
+env HOME="$REG_SB_OTHER" PATH="$WIN_STUB:$STUB:$PATH" PS_LOG="$TMP/ps.log" CORRAL_UI_JAR="$UI_JAR" \
+  bash "$SRC/install.sh" --java "$FAKE_JAVA" --adb "$REG_SB_HOME/Android/Sdk/platform-tools/adb" \
+  --jar "$JAR" --home "$REG_SB_HOME" --profile both --ui \
+  </dev/null >"$REG/sandbox.log" 2>&1; rc_reg_sb=$?
+dump_on_fail "$rc_reg_sb" "$REG/sandbox.log"
+check "registration: sandbox performs no registry or shortcut writes" bash -c \
+  "[ '$rc_reg_sb' -eq 0 ] && [ ! -s '$TMP/reg.log' ] && [ ! -s '$TMP/ps.log' ] && \
+   [ ! -e '$TMP/ps-shortcuts.tsv' ] && [ ! -e '$REG_SB_HOME/.corral/corral.ico' ] && \
+   [ ! -e '$REG_SB_HOME/.corral/install.sh' ]"
+
+REG_AG_HOME="$TMP/reg-home-agent"; profile_home "$REG_AG_HOME"
+reg_reset
+reg_win_run "$REG_AG_HOME" "$REG/agent.log" --profile agent --url "http://corral-lab:8798"; rc_reg_ag=$?
+dump_on_fail "$rc_reg_ag" "$REG/agent.log"
+check "registration: agent profile registers ARP but creates no shortcuts" bash -c \
+  "[ '$rc_reg_ag' -eq 0 ] && \
+   grep -qF 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Corral' '$TMP/reg.log' && \
+   grep -F '/v DisplayName' '$TMP/reg.log' | grep -qF 'Corral' && \
+   grep -F '/v UninstallString' '$TMP/reg.log' | grep -qF -- '--uninstall' && \
+   [ -f '$REG_AG_HOME/.corral/install.sh' ] && [ -f '$REG_AG_HOME/.corral/corral.ico' ] && \
+   [ ! -s '$TMP/ps.log' ] && [ ! -e '$TMP/ps-shortcuts.tsv' ] && \
+   grep -qF 'App registration: Add/Remove Programs entry (no console launcher, so no shortcuts)' '$REG/agent.log'"
+
+REG_FAIL_HOME="$TMP/reg-home-regfail"; profile_home "$REG_FAIL_HOME"
+reg_reset
+env HOME="$REG_FAIL_HOME" PATH="$WIN_STUB:$STUB:$PATH" PS_LOG="$TMP/ps.log" REG_FAIL=1 \
+  CORRAL_UI_JAR="$UI_JAR" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
+  --adb "$REG_FAIL_HOME/Android/Sdk/platform-tools/adb" --jar "$JAR" --home "$REG_FAIL_HOME" \
+  --profile both --ui </dev/null >"$REG/regfail.log" 2>&1; rc_reg_fail=$?
+dump_on_fail "$rc_reg_fail" "$REG/regfail.log"
+check "registration: reg.exe failure warns and keeps exit 0" bash -c \
+  "[ '$rc_reg_fail' -eq 0 ] && grep -qF 'WARNING: app registration' '$REG/regfail.log' && \
+   grep -qF 'App registration: NOT registered' '$REG/regfail.log' && \
+   [ ! -s '$TMP/reg-store.tsv' ] && ! grep -qF 'Corral.lnk' '$TMP/ps.log' 2>/dev/null"
+
+# Q1 mid-loop failure: DisplayName + Publisher succeed, DisplayIcon (3rd add) fails; the installer
+# rolls the half-written key back with reg delete and leaves no partial entry or shortcut table row.
+REG_MIDFAIL_HOME="$TMP/reg-home-midfail"; profile_home "$REG_MIDFAIL_HOME"
+reg_reset
+env HOME="$REG_MIDFAIL_HOME" PATH="$WIN_STUB:$STUB:$PATH" PS_LOG="$TMP/ps.log" REG_FAIL_AT=3 \
+  CORRAL_UI_JAR="$UI_JAR" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
+  --adb "$REG_MIDFAIL_HOME/Android/Sdk/platform-tools/adb" --jar "$JAR" --home "$REG_MIDFAIL_HOME" \
+  --profile both --ui </dev/null >"$REG/midfail.log" 2>&1; rc_reg_midfail=$?
+dump_on_fail "$rc_reg_midfail" "$REG/midfail.log"
+check "registration: a failed reg write mid-loop rolls back and leaves no partial entry" bash -c \
+  "[ '$rc_reg_midfail' -eq 0 ] && \
+   grep -qF 'WARNING: app registration: Add/Remove Programs entry was not registered (reg.exe add DisplayIcon exit 1)' '$REG/midfail.log' && \
+   grep -qF 'App registration: NOT registered (Add/Remove Programs entry was not registered (reg.exe add DisplayIcon exit 1))' '$REG/midfail.log' && \
+   grep -F '/v DisplayName' '$TMP/reg.log' | grep -qF 'Corral' && \
+   grep -F '/v Publisher' '$TMP/reg.log' | grep -qF 'ciszkin' && \
+   grep -F 'delete HKCU' '$TMP/reg.log' | grep -qF 'Uninstall' && \
+   { [ ! -e '$TMP/reg-store.tsv' ] || ! grep -qF 'Uninstall\\Corral' '$TMP/reg-store.tsv'; } && \
+   [ ! -e '$TMP/ps-shortcuts.tsv' ] && ! grep -qF 'CreateShortcut' '$TMP/ps.log' 2>/dev/null"
+
+# Q1 re-install rollback: seed a working registration, then fail the 3rd add on a second install;
+# the pre-existing key is restored (store byte-identical) instead of being deleted. A fresh counter
+# file makes REG_FAIL_AT=3 hit the third add of the retry, not the seventh overall.
+REG_RESTORE_HOME="$TMP/reg-home-restore"; profile_home "$REG_RESTORE_HOME"
+reg_reset
+reg_win_run "$REG_RESTORE_HOME" "$REG/restore-seed.log" --profile monitor --ui; rc_reg_seed=$?
+dump_on_fail "$rc_reg_seed" "$REG/restore-seed.log"
+REG_RESTORE_SNAPSHOT=$(sha256sum "$TMP/reg-store.tsv" | cut -d' ' -f1)
+: > "$TMP/reg.log"; : > "$TMP/ps.log"
+env HOME="$REG_RESTORE_HOME" PATH="$WIN_STUB:$STUB:$PATH" PS_LOG="$TMP/ps.log" REG_FAIL_AT=3 \
+  REG_COUNT_FILE="$TMP/reg-add-count-retry" CORRAL_UI_JAR="$UI_JAR" \
+  bash "$SRC/install.sh" --java "$FAKE_JAVA" \
+  --adb "$REG_RESTORE_HOME/Android/Sdk/platform-tools/adb" --jar "$JAR" --home "$REG_RESTORE_HOME" \
+  --profile monitor --ui </dev/null >"$REG/restore-retry.log" 2>&1; rc_reg_restore=$?
+dump_on_fail "$rc_reg_restore" "$REG/restore-retry.log"
+check "registration: a mid-loop failure restores a pre-existing registration instead of deleting it" bash -c \
+  "[ '$rc_reg_restore' -eq 0 ] && \
+   grep -qF 'WARNING: app registration: Add/Remove Programs entry was not registered (reg.exe add DisplayIcon exit 1)' '$REG/restore-retry.log' && \
+   grep -qF 'App registration: NOT registered' '$REG/restore-retry.log' && \
+   [ \"\$(sha256sum '$TMP/reg-store.tsv' | cut -d' ' -f1)\" = '$REG_RESTORE_SNAPSHOT' ] && \
+   [ \"\$(grep -cF 'delete HKCU' '$TMP/reg.log')\" -eq 1 ] && \
+   grep -qF '/v UninstallString' '$TMP/reg.log' && \
+   grep -qF '/v NoRepair' '$TMP/reg.log' && \
+   ! grep -qF 'rollback could not restore' '$REG/restore-retry.log'"
+
+REG_POS_HOME="$TMP/reg-home-posix"; profile_home "$REG_POS_HOME"
+reg_reset
+env HOME="$REG_POS_HOME" PATH="$STUB:$PATH" PS_LOG="$TMP/ps.log" CORRAL_UI_JAR="$UI_JAR" \
+  bash "$SRC/install.sh" --java "$FAKE_JAVA" --adb "$REG_POS_HOME/Android/Sdk/platform-tools/adb" \
+  --jar "$JAR" --home "$REG_POS_HOME" --profile both --ui \
+  </dev/null >"$REG/posix.log" 2>&1; rc_reg_pos=$?
+dump_on_fail "$rc_reg_pos" "$REG/posix.log"
+check "registration: POSIX install never calls reg.exe or powershell.exe for registration" bash -c \
+  "[ '$rc_reg_pos' -eq 0 ] && [ ! -s '$TMP/reg.log' ] && [ ! -s '$TMP/ps.log' ] && \
+   [ ! -e '$REG_POS_HOME/.corral/corral.ico' ] && [ ! -e '$REG_POS_HOME/.corral/install.sh' ] && \
+   ! grep -qF 'App registration:' '$REG/posix.log'"
+
+REG_MON_HOME="$TMP/reg-home-monitor"; profile_home "$REG_MON_HOME"
+reg_reset
+reg_win_run "$REG_MON_HOME" "$REG/mon.log" --profile monitor --ui; rc_reg_mon=$?
+dump_on_fail "$rc_reg_mon" "$REG/mon.log"
+check "registration: monitor profile registers ARP and creates shortcuts" bash -c \
+  "[ '$rc_reg_mon' -eq 0 ] && \
+   grep -qF 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Corral' '$TMP/reg.log' && \
+   grep -F '/v DisplayName' '$TMP/reg.log' | grep -qF 'Corral' && \
+   grep -F \"GetFolderPath('Programs')\" '$TMP/ps.log' | grep -F 'Corral.lnk' | grep -qF 'corral-ui.bat' && \
+   grep -F \"GetFolderPath('Desktop')\" '$TMP/ps.log' | grep -F 'Corral.lnk' | grep -qF 'corral-ui.bat' && \
+   [ -f '$REG_MON_HOME/.corral/corral.ico' ] && [ -f '$REG_MON_HOME/.corral/install.sh' ] && \
+   grep -qF 'App registration: Start Menu + desktop shortcuts, Add/Remove Programs entry' '$REG/mon.log' && \
+   grep -qF 'console launcher: ~/bin/corral-ui.bat (runs the installed jar with the detected JDK)' '$REG/mon.log' && \
+   ! grep -qF 'no Start Menu entry' '$REG/mon.log' && \
+   [ ! -e '$REG_MON_HOME/.corral/corral-daemon-all.jar' ]"
+
+check "registration: Windows summary names the App registration outcome" bash -c \
+  "grep -qF 'App registration: Start Menu + desktop shortcuts, Add/Remove Programs entry' '$REG/both.log' && \
+   grep -qF 'App registration: Add/Remove Programs entry (no console launcher, so no shortcuts)' '$REG/agent.log' && \
+   ! grep -qF 'no Start Menu entry' '$REG/both.log' && \
+   ! grep -qF 'no Start Menu entry' '$REG/agent.log'"
+
+# R1: a bundle missing corral.ico (install.sh copied alone beside no icon; monitor needs no other
+# bundle asset) must not claim the Add/Remove Programs entry landed: the summary says NOT registered
+# with the corral.ico reason and no shortcuts are attempted (no PowerShell shortcut call, no table).
+REG_NOICO_DIR="$REG/noico-bundle"; rm -rf "$REG_NOICO_DIR"; mkdir -p "$REG_NOICO_DIR"
+cp "$SRC/install.sh" "$REG_NOICO_DIR/install.sh"
+REG_NOICO_HOME="$TMP/reg-home-noico"; profile_home "$REG_NOICO_HOME"
+reg_reset
+env HOME="$REG_NOICO_HOME" PATH="$WIN_STUB:$STUB:$PATH" PS_LOG="$TMP/ps.log" CORRAL_UI_JAR="$UI_JAR" \
+  bash "$REG_NOICO_DIR/install.sh" --java "$FAKE_JAVA" \
+  --adb "$REG_NOICO_HOME/Android/Sdk/platform-tools/adb" --jar "$JAR" --home "$REG_NOICO_HOME" \
+  --profile monitor --ui --no-suggest </dev/null >"$REG/noico.log" 2>&1; rc_reg_noico=$?
+dump_on_fail "$rc_reg_noico" "$REG/noico.log"
+check "registration: missing corral.ico marks the registration NOT registered and creates no shortcuts" bash -c \
+  "[ '$rc_reg_noico' -eq 0 ] && \
+   grep -qF 'WARNING: app registration: corral.ico was not registered (bundle is missing corral.ico)' '$REG/noico.log' && \
+   grep -F 'App registration: NOT registered' '$REG/noico.log' | grep -qF 'corral.ico' && \
+   [ -f '$REG_NOICO_HOME/.corral/install.sh' ] && [ ! -e '$REG_NOICO_HOME/.corral/corral.ico' ] && \
+   { [ ! -e '$TMP/reg.log' ] || ! grep -qF 'add HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Corral' '$TMP/reg.log'; } && \
+   { [ ! -e '$TMP/reg-store.tsv' ] || ! grep -qF 'Uninstall\\Corral' '$TMP/reg-store.tsv'; } && \
+   ! grep -qF 'WScript.Shell' '$TMP/ps.log' 2>/dev/null && \
+   ! grep -qF 'Corral.lnk' '$TMP/ps.log' 2>/dev/null && \
+   [ ! -e '$TMP/ps-shortcuts.tsv' ]"
+
+# R2: Start Menu succeeds, desktop fails (PS_CREATE_FAIL_DESKTOP=1): the warning and summary name
+# ONLY the desktop shortcut, the ARP entry stays registered, and the table has the Programs row only.
+REG_DKFAIL_HOME="$TMP/reg-home-dkfail"; profile_home "$REG_DKFAIL_HOME"
+reg_reset
+env HOME="$REG_DKFAIL_HOME" PATH="$WIN_STUB:$STUB:$PATH" PS_LOG="$TMP/ps.log" PS_CREATE_FAIL_DESKTOP=1 \
+  CORRAL_UI_JAR="$UI_JAR" bash "$SRC/install.sh" --java "$FAKE_JAVA" \
+  --adb "$REG_DKFAIL_HOME/Android/Sdk/platform-tools/adb" --jar "$JAR" --home "$REG_DKFAIL_HOME" \
+  --profile monitor --ui --no-suggest </dev/null >"$REG/dkfail.log" 2>&1; rc_reg_dkfail=$?
+dump_on_fail "$rc_reg_dkfail" "$REG/dkfail.log"
+check "registration: a desktop-only shortcut failure names only the desktop shortcut and keeps exit 0" bash -c \
+  "[ '$rc_reg_dkfail' -eq 0 ] && \
+   grep -qF 'WARNING: app registration: the desktop shortcut was not registered (powershell exit 1)' '$REG/dkfail.log' && \
+   ! grep -qF 'the Start Menu shortcut was not registered' '$REG/dkfail.log' && \
+   ! grep -qF 'Start Menu and desktop shortcuts were not registered' '$REG/dkfail.log' && \
+   grep -qF 'App registration: Add/Remove Programs entry only (desktop shortcut was not registered (powershell exit 1))' '$REG/dkfail.log' && \
+   ! grep -qF 'App registration: Start Menu + desktop shortcuts' '$REG/dkfail.log' && \
+   grep -qF 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Corral' '$TMP/reg.log' && \
+   grep -q '^Programs' '$TMP/ps-shortcuts.tsv' && \
+   ! grep -q '^Desktop' '$TMP/ps-shortcuts.tsv' && \
+   grep -F \"GetFolderPath('Programs')\" '$TMP/ps.log' | grep -qF 'Corral.lnk' && \
+   grep -F \"GetFolderPath('Desktop')\" '$TMP/ps.log' | grep -qF 'Corral.lnk'"
+
+REG_DOCDIR="$ROOT"; [ -f "$SRC/CUTOVER.md" ] && REG_DOCDIR="$SRC"
+check "docs: CUTOVER says copy failures make registration NOT registered and names the failed shortcut precisely" bash -c \
+  "grep -qF 'A missing or failed copy of' '$REG_DOCDIR/CUTOVER.md' && \
+   grep -qF 'could not be copied into' '$REG_DOCDIR/CUTOVER.md' && \
+   grep -qF 'names exactly the shortcut that failed' '$REG_DOCDIR/CUTOVER.md' && \
+   grep -qF 'parenthesised reason names the Start Menu shortcut, the desktop shortcut, or both' '$REG_DOCDIR/CUTOVER.md' && \
+   grep -qF 'desktop shortcut was not registered (powershell exit 1)' '$REG_DOCDIR/CUTOVER.md'"
+
+# ===== unregistration: uninstall removes owned registration, leaves foreign ====================
+# Task 6: a non-sandbox Windows --uninstall checks ownership before removing the Add/Remove
+# Programs entry and the Start Menu/desktop shortcuts. The ARP key is deleted only when its
+# DisplayIcon or UninstallString names this install root; a shortcut is deleted only when its
+# TargetPath is this root's bin\corral-ui.bat; foreign or unreadable pieces are left in place and
+# named, and companions are never invoked or removed. Every scenario starts from reg_reset so the
+# shared reg/ps stub state cannot leak between rows; the install log and uninstall log are separate,
+# and the stub logs are cleared before the uninstall when a row asserts on the uninstall calls only.
+reg_win_uninstall() { # reg_win_uninstall <home> <log> [args...]
+  local home="$1" log="$2"; shift 2
+  env HOME="$home" PATH="$WIN_STUB:$STUB:$PATH" PS_LOG="$TMP/ps.log" CORRAL_UI_JAR="$UI_JAR" \
+    bash "$SRC/install.sh" --home "$home" --uninstall "$@" </dev/null >"$log" 2>&1
+}
+shortcut_set_target() { # shortcut_set_target <Programs|Desktop> <target>
+  local dest="$1" tgt="$2"
+  [ -f "$TMP/ps-shortcuts.tsv" ] || return 0
+  awk -F '\t' -v d="$dest" -v t="$tgt" 'BEGIN { OFS = "\t" } $1 == d { $3 = t } { print }' \
+    "$TMP/ps-shortcuts.tsv" > "$TMP/ps-shortcuts.tsv.tmp" && mv -f "$TMP/ps-shortcuts.tsv.tmp" "$TMP/ps-shortcuts.tsv"
+}
+
+# (a) owned ARP entry and owned shortcuts: all removed and claimed.
+REG_UN_OWNED="$TMP/reg-un-owned"; profile_home "$REG_UN_OWNED"
+reg_reset
+reg_win_run "$REG_UN_OWNED" "$REG/un-owned-install.log" --profile both --ui; rc_reg_un_oi=$?
+dump_on_fail "$rc_reg_un_oi" "$REG/un-owned-install.log"
+: > "$TMP/reg.log"; : > "$TMP/ps.log"
+reg_win_uninstall "$REG_UN_OWNED" "$REG/un-owned.log"; rc_reg_un_o=$?
+dump_on_fail "$rc_reg_un_o" "$REG/un-owned.log"
+check "uninstall: owned ARP key and owned shortcuts are removed" bash -c \
+  "[ '$rc_reg_un_o' -eq 0 ] && \
+   grep -qF 'delete HKCU' '$TMP/reg.log' && \
+   grep -F 'delete HKCU' '$TMP/reg.log' | grep -qF 'Uninstall' && \
+   ! grep -qF 'Uninstall' '$TMP/reg-store.tsv' 2>/dev/null && \
+   grep '^Removed:' '$REG/un-owned.log' | grep -qF 'Add/Remove Programs entry' && \
+   grep '^Removed:' '$REG/un-owned.log' | grep -qF 'Start Menu shortcut (Corral.lnk)' && \
+   grep '^Removed:' '$REG/un-owned.log' | grep -qF 'desktop shortcut (Corral.lnk)' && \
+   grep -qF 'Remove-Item' '$TMP/ps.log' && \
+   grep -qF 'Get-ChildItem' '$TMP/ps.log' && \
+   [ ! -s '$TMP/ps-shortcuts.tsv' ]"
+
+# (b) a foreign ARP key (another install root) is never deleted and is named.
+REG_UN_FOREIGN="$TMP/reg-un-foreign"; profile_home "$REG_UN_FOREIGN"
+reg_reset
+reg_win_run "$REG_UN_FOREIGN" "$REG/un-foreign-install.log" --profile both --ui; rc_reg_un_fi=$?
+dump_on_fail "$rc_reg_un_fi" "$REG/un-foreign-install.log"
+PATH="$STUB:$PATH" MSYS2_ARG_CONV_EXCL='*' MSYS_NO_PATHCONV=1 reg.exe add \
+  'HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Corral' \
+  /v DisplayIcon /t REG_SZ /d 'C:/Other/.corral/corral.ico' /f
+PATH="$STUB:$PATH" MSYS2_ARG_CONV_EXCL='*' MSYS_NO_PATHCONV=1 reg.exe add \
+  'HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Corral' \
+  /v UninstallString /t REG_SZ /d '"C:/Other/bash.exe" "C:/Other/.corral/install.sh" --uninstall' /f
+: > "$TMP/reg.log"
+reg_win_uninstall "$REG_UN_FOREIGN" "$REG/un-foreign.log"; rc_reg_un_f=$?
+dump_on_fail "$rc_reg_un_f" "$REG/un-foreign.log"
+check "uninstall: a foreign ARP key is left in place and named" bash -c \
+  "[ '$rc_reg_un_f' -eq 0 ] && \
+   grep -qF 'Left in place (the Add/Remove Programs entry belongs to another install: C:/Other/.corral/corral.ico)' '$REG/un-foreign.log' && \
+   ! grep -qF 'delete HKCU' '$TMP/reg.log' && \
+   grep -qF 'C:/Other/.corral/corral.ico' '$TMP/reg-store.tsv' && \
+   grep -qF 'C:/Other/.corral/install.sh' '$TMP/reg-store.tsv' && \
+   ! grep '^Removed:' '$REG/un-foreign.log' | grep -qF 'Add/Remove Programs entry'"
+
+# an unreadable ARP entry (reg.exe query fails with something other than "unable to find", e.g.
+# Access is denied) is never deleted and is named under Left in place; the key rows stay intact.
+REG_UN_ARPUR="$TMP/reg-un-arp-unreadable"; profile_home "$REG_UN_ARPUR"
+reg_reset
+reg_win_run "$REG_UN_ARPUR" "$REG/un-arp-unreadable-install.log" --profile both --ui; rc_reg_un_aui=$?
+dump_on_fail "$rc_reg_un_aui" "$REG/un-arp-unreadable-install.log"
+: > "$TMP/reg.log"; : > "$TMP/ps.log"
+env HOME="$REG_UN_ARPUR" PATH="$WIN_STUB:$STUB:$PATH" PS_LOG="$TMP/ps.log" REG_QUERY_FAIL=1 \
+  bash "$SRC/install.sh" --home "$REG_UN_ARPUR" --uninstall </dev/null >"$REG/un-arp-unreadable.log" 2>&1; rc_reg_un_arpur=$?
+dump_on_fail "$rc_reg_un_arpur" "$REG/un-arp-unreadable.log"
+check "uninstall: an unreadable ARP registry entry is left in place and named" bash -c \
+  "[ '$rc_reg_un_arpur' -eq 0 ] && \
+   grep -qF 'Left in place (the Add/Remove Programs entry could not be read: ERROR: Access is denied.): HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Corral' '$REG/un-arp-unreadable.log' && \
+   ! grep -qF 'delete HKCU' '$TMP/reg.log' && \
+   grep -qF 'HKCU' '$TMP/reg-store.tsv' && \
+   grep -qF 'DisplayIcon' '$TMP/reg-store.tsv' && \
+   grep -qF 'UninstallString' '$TMP/reg-store.tsv' && \
+   ! grep '^Removed:' '$REG/un-arp-unreadable.log' | grep -qF 'Add/Remove Programs entry'"
+
+# (c) a desktop shortcut pointing at another launcher is left in place and named; the owned Start
+#     Menu shortcut and ARP entry still go.
+REG_UN_SH="$TMP/reg-un-shortcut"; profile_home "$REG_UN_SH"
+reg_reset
+reg_win_run "$REG_UN_SH" "$REG/un-shortcut-install.log" --profile both --ui; rc_reg_un_si=$?
+dump_on_fail "$rc_reg_un_si" "$REG/un-shortcut-install.log"
+shortcut_set_target Desktop 'C:/Other/bin/corral-ui.bat'
+: > "$TMP/reg.log"; : > "$TMP/ps.log"
+reg_win_uninstall "$REG_UN_SH" "$REG/un-shortcut.log"; rc_reg_un_s=$?
+dump_on_fail "$rc_reg_un_s" "$REG/un-shortcut.log"
+check "uninstall: a shortcut pointing at another launcher is left in place" bash -c \
+  "[ '$rc_reg_un_s' -eq 0 ] && \
+   grep -qF 'Left in place (the desktop shortcut points at another launcher: C:/Other/bin/corral-ui.bat)' '$REG/un-shortcut.log' && \
+   grep '^Desktop' '$TMP/ps-shortcuts.tsv' | grep -qF 'C:/Other/bin/corral-ui.bat' && \
+   ! grep -q '^Programs' '$TMP/ps-shortcuts.tsv' && \
+   ! grep '^Removed:' '$REG/un-shortcut.log' | grep -qF 'desktop shortcut' && \
+   grep '^Removed:' '$REG/un-shortcut.log' | grep -qF 'Start Menu shortcut (Corral.lnk)' && \
+   grep '^Removed:' '$REG/un-shortcut.log' | grep -qF 'Add/Remove Programs entry' && \
+   ! grep -qF 'Uninstall' '$TMP/reg-store.tsv' 2>/dev/null"
+
+# (d) no PowerShell on PATH: shortcuts cannot be checked, so they are left and the line says why;
+#     the ARP part still removes when owned (reg.exe is present), and no shell error leaks.
+REG_UN_NP="$TMP/reg-un-no-ps"; profile_home "$REG_UN_NP"
+reg_reset
+reg_win_run "$REG_UN_NP" "$REG/un-nops-install.log" --profile both --ui; rc_reg_un_npi=$?
+dump_on_fail "$rc_reg_un_npi" "$REG/un-nops-install.log"
+REG_NOPPS_STUB="$TMP/reg-un-nops-stub"; rm -rf "$REG_NOPPS_STUB"; mkdir -p "$REG_NOPPS_STUB"
+printf '%s\n' '#!/bin/sh' 'echo "MINGW64_NT-10.0-22631"' > "$REG_NOPPS_STUB/uname"
+cp "$TMP/reg-stub.sh" "$REG_NOPPS_STUB/reg.exe"
+# Keep win_path's rendering identical to the install run: cygpath wins where the host has it, and the
+# pure-bash /c/... fallback needs no tr (this restricted PATH has none), so the ARP entry is still
+# recognised as this root's and removed.
+if command -v cygpath >/dev/null 2>&1; then
+  printf '#!/bin/sh\nexec "%s" "$@"\n' "$(command -v cygpath)" > "$REG_NOPPS_STUB/cygpath"
+fi
+chmod +x "$REG_NOPPS_STUB/uname" "$REG_NOPPS_STUB/reg.exe"
+[ -f "$REG_NOPPS_STUB/cygpath" ] && chmod +x "$REG_NOPPS_STUB/cygpath"
+: > "$TMP/reg.log"; : > "$TMP/ps.log"
+env HOME="$REG_UN_NP" PATH="$REG_NOPPS_STUB:$CORETOOLS" "$BASH_BIN" \
+  "$SRC/install.sh" --home "$REG_UN_NP" --uninstall >"$REG/un-no-ps.log" 2>&1; rc_reg_un_np=$?
+dump_on_fail "$rc_reg_un_np" "$REG/un-no-ps.log"
+check "uninstall: no PowerShell available leaves shortcuts and says so" bash -c \
+  "[ '$rc_reg_un_np' -eq 0 ] && \
+   grep -qF 'Left in place (no PowerShell available, so the Start Menu and desktop shortcuts could not be checked): Corral.lnk' '$REG/un-no-ps.log' && \
+   grep -qF 'shortcut' '$REG/un-no-ps.log' && \
+   grep -q '^Programs' '$TMP/ps-shortcuts.tsv' && grep -q '^Desktop' '$TMP/ps-shortcuts.tsv' && \
+   [ ! -s '$TMP/ps.log' ] && \
+   ! grep -q 'command not found' '$REG/un-no-ps.log' && \
+   grep -qF 'delete HKCU' '$TMP/reg.log' && \
+   ! grep -qF 'Uninstall' '$TMP/reg-store.tsv' 2>/dev/null && \
+   grep '^Removed:' '$REG/un-no-ps.log' | grep -qF 'Add/Remove Programs entry'"
+
+# (e) companions are never invoked or removed by uninstall (package-manager stubs stay silent;
+#     a planted companion-like tool in the install root survives byte-for-byte).
+REG_UN_CP="$TMP/reg-un-companions"; profile_home "$REG_UN_CP"
+reg_reset
+reg_win_run "$REG_UN_CP" "$REG/un-companions-install.log" --profile both --ui; rc_reg_un_cpi=$?
+dump_on_fail "$rc_reg_un_cpi" "$REG/un-companions-install.log"
+printf '#!/bin/sh\necho companion-scrcpy\n' > "$REG_UN_CP/bin/scrcpy"; chmod +x "$REG_UN_CP/bin/scrcpy"
+REG_UN_CP_SHA=$(sha256sum "$REG_UN_CP/bin/scrcpy" | cut -d' ' -f1)
+rm -f "$TMP/pkg.log"; : > "$TMP/reg.log"; : > "$TMP/ps.log"
+env HOME="$REG_UN_CP" PATH="$WIN_STUB:$PKG_STUB:$STUB:$PATH" PS_LOG="$TMP/ps.log" \
+  bash "$SRC/install.sh" --home "$REG_UN_CP" --uninstall --suggest-tools \
+  </dev/null >"$REG/un-companions.log" 2>&1; rc_reg_un_cp=$?
+dump_on_fail "$rc_reg_un_cp" "$REG/un-companions.log"
+check "uninstall: companions are never invoked or removed" bash -c \
+  "[ '$rc_reg_un_cp' -eq 0 ] && \
+   { [ ! -e '$TMP/pkg.log' ] || [ ! -s '$TMP/pkg.log' ]; } && \
+   [ -f '$REG_UN_CP/bin/scrcpy' ] && \
+   [ \"\$(sha256sum '$REG_UN_CP/bin/scrcpy' | cut -d' ' -f1)\" = '$REG_UN_CP_SHA' ] && \
+   ! grep -qF 'Optional companion tools' '$REG/un-companions.log'"
+
+# monitor profile: its Windows install registers ARP + shortcuts, so its uninstall unregisters both.
+REG_UN_MON="$TMP/reg-un-monitor"; profile_home "$REG_UN_MON"
+reg_reset
+reg_win_run "$REG_UN_MON" "$REG/un-mon-install.log" --profile monitor --ui; rc_reg_un_mi=$?
+dump_on_fail "$rc_reg_un_mi" "$REG/un-mon-install.log"
+: > "$TMP/reg.log"; : > "$TMP/ps.log"
+reg_win_uninstall "$REG_UN_MON" "$REG/un-monitor.log" --profile monitor; rc_reg_un_m=$?
+dump_on_fail "$rc_reg_un_m" "$REG/un-monitor.log"
+check "uninstall: monitor profile uninstall removes its owned registration" bash -c \
+  "[ '$rc_reg_un_m' -eq 0 ] && \
+   grep -qF 'delete HKCU' '$TMP/reg.log' && \
+   ! grep -qF 'Uninstall' '$TMP/reg-store.tsv' 2>/dev/null && \
+   grep '^Removed:' '$REG/un-monitor.log' | grep -qF 'Add/Remove Programs entry' && \
+   grep '^Removed:' '$REG/un-monitor.log' | grep -qF 'Start Menu shortcut (Corral.lnk)' && \
+   grep '^Removed:' '$REG/un-monitor.log' | grep -qF 'desktop shortcut (Corral.lnk)' && \
+   [ ! -s '$TMP/ps-shortcuts.tsv' ]"
+
+# agent profile: ARP only, no shortcuts created; uninstall deletes the owned ARP key and claims no
+# shortcut lines.
+REG_UN_AG="$TMP/reg-un-agent"; profile_home "$REG_UN_AG"
+reg_reset
+reg_win_run "$REG_UN_AG" "$REG/un-agent-install.log" --profile agent --url "http://corral-lab:8798"; rc_reg_un_ai=$?
+dump_on_fail "$rc_reg_un_ai" "$REG/un-agent-install.log"
+: > "$TMP/reg.log"; : > "$TMP/ps.log"
+reg_win_uninstall "$REG_UN_AG" "$REG/un-agent.log" --profile agent; rc_reg_un_a=$?
+dump_on_fail "$rc_reg_un_a" "$REG/un-agent.log"
+check "uninstall: agent profile uninstall removes its owned ARP key and claims no shortcuts" bash -c \
+  "[ '$rc_reg_un_a' -eq 0 ] && \
+   grep -qF 'delete HKCU' '$TMP/reg.log' && \
+   ! grep -qF 'Uninstall' '$TMP/reg-store.tsv' 2>/dev/null && \
+   grep '^Removed:' '$REG/un-agent.log' | grep -qF 'Add/Remove Programs entry' && \
+   ! grep -q 'shortcut' '$REG/un-agent.log' && \
+   ! grep -qF 'Remove-Item' '$TMP/ps.log' && \
+   { [ ! -e '$TMP/ps-shortcuts.tsv' ] || [ ! -s '$TMP/ps-shortcuts.tsv' ]; }"
+
+# Q2 profile coexistence: a host install plus an agent install share the same root; uninstalling the
+# agent must keep the host's ARP entry, shortcuts and registration copies, and say so.
+REG_UN_HOST_AG="$TMP/reg-un-host-agent"; profile_home "$REG_UN_HOST_AG"
+reg_reset
+reg_win_run "$REG_UN_HOST_AG" "$REG/un-host-agent-host.log" --profile both --ui; rc_reg_un_hah=$?
+dump_on_fail "$rc_reg_un_hah" "$REG/un-host-agent-host.log"
+reg_win_run "$REG_UN_HOST_AG" "$REG/un-host-agent-agent.log" --profile agent --url "http://corral-lab:8798"; rc_reg_un_haa=$?
+dump_on_fail "$rc_reg_un_haa" "$REG/un-host-agent-agent.log"
+REG_UN_HOST_AG_STORE=$(sha256sum "$TMP/reg-store.tsv" | cut -d' ' -f1)
+REG_UN_HOST_AG_TABLE=$(sha256sum "$TMP/ps-shortcuts.tsv" | cut -d' ' -f1)
+: > "$TMP/reg.log"; : > "$TMP/ps.log"
+reg_win_uninstall "$REG_UN_HOST_AG" "$REG/un-host-agent.log" --profile agent; rc_reg_un_ha=$?
+dump_on_fail "$rc_reg_un_ha" "$REG/un-host-agent.log"
+check "uninstall: a coexisting host keeps its registration and shortcuts when the agent profile uninstalls" bash -c \
+  "[ '$rc_reg_un_ha' -eq 0 ] && \
+   [ \"\$(sha256sum '$TMP/reg-store.tsv' | cut -d' ' -f1)\" = '$REG_UN_HOST_AG_STORE' ] && \
+   grep -qF 'Uninstall\\Corral' '$TMP/reg-store.tsv' && \
+   [ \"\$(sha256sum '$TMP/ps-shortcuts.tsv' | cut -d' ' -f1)\" = '$REG_UN_HOST_AG_TABLE' ] && \
+   grep -q '^Programs' '$TMP/ps-shortcuts.tsv' && grep -q '^Desktop' '$TMP/ps-shortcuts.tsv' && \
+   ! grep -q 'delete' '$TMP/reg.log' && ! grep -qF 'Remove-Item' '$TMP/ps.log' && \
+   [ -f '$REG_UN_HOST_AG/.corral/install.sh' ] && [ -f '$REG_UN_HOST_AG/.corral/corral.ico' ] && \
+   grep -qF \"Left in place (the Add/Remove Programs entry belongs to this host\" '$REG/un-host-agent.log' && \
+   ! grep -qF 'and shortcuts belong' '$REG/un-host-agent.log' && \
+   grep -qF 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Corral' '$REG/un-host-agent.log'"
+
+# Q2 monitor-only cleanup: no host exists, so unregistration removes ARP/shortcuts and the two
+# registration copies it placed in ~/.corral, naming them in Removed:.
+REG_UN_MONONLY="$TMP/reg-un-monitor-only"; profile_home "$REG_UN_MONONLY"
+reg_reset
+reg_win_run "$REG_UN_MONONLY" "$REG/un-mononly-install.log" --profile monitor --ui; rc_reg_un_moi=$?
+dump_on_fail "$rc_reg_un_moi" "$REG/un-mononly-install.log"
+: > "$TMP/reg.log"; : > "$TMP/ps.log"
+reg_win_uninstall "$REG_UN_MONONLY" "$REG/un-mononly.log" --profile monitor; rc_reg_un_mo=$?
+dump_on_fail "$rc_reg_un_mo" "$REG/un-mononly.log"
+check "uninstall: a monitor-only uninstall removes the owned registration and its copied install.sh and corral.ico" bash -c \
+  "[ '$rc_reg_un_mo' -eq 0 ] && \
+   ! grep -qF 'Uninstall\\Corral' '$TMP/reg-store.tsv' 2>/dev/null && \
+   [ ! -e '$REG_UN_MONONLY/.corral/install.sh' ] && [ ! -e '$REG_UN_MONONLY/.corral/corral.ico' ] && \
+   grep '^Removed:' '$REG/un-mononly.log' | grep -qF '~/.corral/install.sh' && \
+   grep '^Removed:' '$REG/un-mononly.log' | grep -qF '~/.corral/corral.ico' && \
+   grep -qF 'delete HKCU' '$TMP/reg.log'"
+
+# Q2 monitor coexistence: host + monitor share the root; the monitor uninstall removes the console
+# launcher it owns, so owned shortcuts (which point at that launcher) go too, while the host's ARP
+# entry and registration copies stay and the note names only the ARP entry as the host's.
+REG_UN_HOST_MON="$TMP/reg-un-host-monitor"; profile_home "$REG_UN_HOST_MON"
+reg_reset
+reg_win_run "$REG_UN_HOST_MON" "$REG/un-host-monitor-host.log" --profile both --ui; rc_reg_un_hmh=$?
+dump_on_fail "$rc_reg_un_hmh" "$REG/un-host-monitor-host.log"
+reg_win_run "$REG_UN_HOST_MON" "$REG/un-host-monitor-monitor.log" --profile monitor --ui; rc_reg_un_hmm=$?
+dump_on_fail "$rc_reg_un_hmm" "$REG/un-host-monitor-monitor.log"
+REG_UN_HOST_MON_STORE=$(sha256sum "$TMP/reg-store.tsv" | cut -d' ' -f1)
+: > "$TMP/reg.log"; : > "$TMP/ps.log"
+reg_win_uninstall "$REG_UN_HOST_MON" "$REG/un-host-monitor.log" --profile monitor; rc_reg_un_hm=$?
+dump_on_fail "$rc_reg_un_hm" "$REG/un-host-monitor.log"
+check "uninstall: monitor-profile uninstall with a coexisting host removes owned shortcuts but keeps the host's ARP entry and copies" bash -c \
+  "[ '$rc_reg_un_hm' -eq 0 ] && \
+   [ \"\$(sha256sum '$TMP/reg-store.tsv' | cut -d' ' -f1)\" = '$REG_UN_HOST_MON_STORE' ] && \
+   grep -qF 'Uninstall\\Corral' '$TMP/reg-store.tsv' && \
+   [ -f '$REG_UN_HOST_MON/.corral/install.sh' ] && [ -f '$REG_UN_HOST_MON/.corral/corral.ico' ] && \
+   [ ! -s '$TMP/ps-shortcuts.tsv' ] && ! grep -q '^Programs' '$TMP/ps-shortcuts.tsv' && \
+   ! grep -q 'delete' '$TMP/reg.log' && \
+   grep -F \"GetFolderPath('Programs')\" '$TMP/ps.log' | grep -qF 'TargetPath' && \
+   grep -qF 'Remove-Item' '$TMP/ps.log' && \
+   grep '^Removed:' '$REG/un-host-monitor.log' | grep -qF 'Start Menu shortcut (Corral.lnk)' && \
+   grep '^Removed:' '$REG/un-host-monitor.log' | grep -qF 'desktop shortcut (Corral.lnk)' && \
+   ! grep '^Removed:' '$REG/un-host-monitor.log' | grep -qF 'Add/Remove Programs entry' && \
+   grep -qF \"Left in place (the Add/Remove Programs entry belongs to this host\" '$REG/un-host-monitor.log' && \
+   ! grep -qF 'and shortcuts belong' '$REG/un-host-monitor.log' && \
+   grep -qF 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Corral' '$REG/un-host-monitor.log'"
+
+# Q2 negative monitor coexist case: a foreign shortcut (TargetPath = another launcher) is still left
+# in place and named by the --keep-arp shortcut pass, while the owned ARP entry and copies stay.
+REG_UN_HOST_MON_FOR="$TMP/reg-un-host-monitor-foreign"; profile_home "$REG_UN_HOST_MON_FOR"
+reg_reset
+reg_win_run "$REG_UN_HOST_MON_FOR" "$REG/un-host-mon-for-host.log" --profile both --ui; rc_reg_un_hmfh=$?
+dump_on_fail "$rc_reg_un_hmfh" "$REG/un-host-mon-for-host.log"
+reg_win_run "$REG_UN_HOST_MON_FOR" "$REG/un-host-mon-for-monitor.log" --profile monitor --ui; rc_reg_un_hmfm=$?
+dump_on_fail "$rc_reg_un_hmfm" "$REG/un-host-mon-for-monitor.log"
+shortcut_set_target Programs 'C:/Other/bin/corral-ui.bat'
+shortcut_set_target Desktop 'C:/Other/bin/corral-ui.bat'
+REG_UN_HOST_MON_FOR_STORE=$(sha256sum "$TMP/reg-store.tsv" | cut -d' ' -f1)
+: > "$TMP/reg.log"; : > "$TMP/ps.log"
+reg_win_uninstall "$REG_UN_HOST_MON_FOR" "$REG/un-host-mon-for.log" --profile monitor; rc_reg_un_hmf=$?
+dump_on_fail "$rc_reg_un_hmf" "$REG/un-host-mon-for.log"
+check "uninstall: foreign shortcuts are left and named in the monitor-coexist uninstall" bash -c \
+  "[ '$rc_reg_un_hmf' -eq 0 ] && \
+   [ \"\$(sha256sum '$TMP/reg-store.tsv' | cut -d' ' -f1)\" = '$REG_UN_HOST_MON_FOR_STORE' ] && \
+   grep -q '^Programs' '$TMP/ps-shortcuts.tsv' && grep -q '^Desktop' '$TMP/ps-shortcuts.tsv' && \
+   grep '^Programs' '$TMP/ps-shortcuts.tsv' | grep -qF 'C:/Other/bin/corral-ui.bat' && \
+   grep '^Desktop' '$TMP/ps-shortcuts.tsv' | grep -qF 'C:/Other/bin/corral-ui.bat' && \
+   ! grep -qF 'Remove-Item' '$TMP/ps.log' && \
+   grep -qF 'Left in place (the Start Menu shortcut points at another launcher: C:/Other/bin/corral-ui.bat)' '$REG/un-host-mon-for.log' && \
+   grep -qF 'Left in place (the desktop shortcut points at another launcher: C:/Other/bin/corral-ui.bat)' '$REG/un-host-mon-for.log' && \
+   ! grep '^Removed:' '$REG/un-host-mon-for.log' | grep -qF 'shortcut' && \
+   [ -f '$REG_UN_HOST_MON_FOR/.corral/install.sh' ] && [ -f '$REG_UN_HOST_MON_FOR/.corral/corral.ico' ] && \
+   ! grep -q 'delete' '$TMP/reg.log' && \
+   grep -qF \"Left in place (the Add/Remove Programs entry belongs to this host\" '$REG/un-host-mon-for.log'"
+
+# an unreadable shortcut: read fails, so it is left in place and named; ARP (owned) still goes.
+REG_UN_UR="$TMP/reg-un-unreadable"; profile_home "$REG_UN_UR"
+reg_reset
+reg_win_run "$REG_UN_UR" "$REG/un-unreadable-install.log" --profile both --ui; rc_reg_un_ui=$?
+dump_on_fail "$rc_reg_un_ui" "$REG/un-unreadable-install.log"
+: > "$TMP/reg.log"; : > "$TMP/ps.log"
+env HOME="$REG_UN_UR" PATH="$WIN_STUB:$STUB:$PATH" PS_LOG="$TMP/ps.log" PS_READ_FAIL=1 \
+  bash "$SRC/install.sh" --home "$REG_UN_UR" --uninstall </dev/null >"$REG/un-unreadable.log" 2>&1; rc_reg_un_ur=$?
+dump_on_fail "$rc_reg_un_ur" "$REG/un-unreadable.log"
+check "uninstall: an unreadable shortcut is left in place and named" bash -c \
+  "[ '$rc_reg_un_ur' -eq 0 ] && \
+   grep -qF 'Left in place (the Start Menu shortcut could not be read): Corral.lnk' '$REG/un-unreadable.log' && \
+   grep -qF 'Left in place (the desktop shortcut could not be read): Corral.lnk' '$REG/un-unreadable.log' && \
+   grep -q '^Programs' '$TMP/ps-shortcuts.tsv' && grep -q '^Desktop' '$TMP/ps-shortcuts.tsv' && \
+   ! grep -qF 'Remove-Item' '$TMP/ps.log' && \
+   ! grep '^Removed:' '$REG/un-unreadable.log' | grep -qF 'shortcut' && \
+   grep -qF 'delete HKCU' '$TMP/reg.log'"
+
+# a foreign Start Menu shortcut keeps the Corral folder (never removed while non-empty) and is named;
+# the owned desktop shortcut and ARP entry still go.
+REG_UN_FSM="$TMP/reg-un-foreign-sm"; profile_home "$REG_UN_FSM"
+reg_reset
+reg_win_run "$REG_UN_FSM" "$REG/un-fsm-install.log" --profile both --ui; rc_reg_un_fsmi=$?
+dump_on_fail "$rc_reg_un_fsmi" "$REG/un-fsm-install.log"
+shortcut_set_target Programs 'C:/Other/bin/corral-ui.bat'
+: > "$TMP/reg.log"; : > "$TMP/ps.log"
+reg_win_uninstall "$REG_UN_FSM" "$REG/un-fsm.log"; rc_reg_un_fsm=$?
+dump_on_fail "$rc_reg_un_fsm" "$REG/un-fsm.log"
+check "uninstall: a foreign Start Menu shortcut keeps the Corral folder and names it" bash -c \
+  "[ '$rc_reg_un_fsm' -eq 0 ] && \
+   grep -qF 'Left in place (the Start Menu shortcut points at another launcher: C:/Other/bin/corral-ui.bat)' '$REG/un-fsm.log' && \
+   grep '^Programs' '$TMP/ps-shortcuts.tsv' | grep -qF 'C:/Other/bin/corral-ui.bat' && \
+   ! grep -q '^Desktop' '$TMP/ps-shortcuts.tsv' && \
+   ! grep -qF 'Get-ChildItem' '$TMP/ps.log' && \
+   ! grep '^Removed:' '$REG/un-fsm.log' | grep -qF 'Start Menu shortcut' && \
+   ! grep '^Removed:' '$REG/un-fsm.log' | grep -qF 'Start Menu Corral folder' && \
+   grep '^Removed:' '$REG/un-fsm.log' | grep -qF 'desktop shortcut (Corral.lnk)'"
+
+# a shortcut removal that fails is left in place and named, never claimed removed.
+REG_UN_RMF="$TMP/reg-un-rmfail"; profile_home "$REG_UN_RMF"
+reg_reset
+reg_win_run "$REG_UN_RMF" "$REG/un-rmfail-install.log" --profile both --ui; rc_reg_un_rmi=$?
+dump_on_fail "$rc_reg_un_rmi" "$REG/un-rmfail-install.log"
+: > "$TMP/reg.log"; : > "$TMP/ps.log"
+env HOME="$REG_UN_RMF" PATH="$WIN_STUB:$STUB:$PATH" PS_LOG="$TMP/ps.log" PS_REMOVE_FAIL=1 \
+  bash "$SRC/install.sh" --home "$REG_UN_RMF" --uninstall </dev/null >"$REG/un-rmfail.log" 2>&1; rc_reg_un_rm=$?
+dump_on_fail "$rc_reg_un_rm" "$REG/un-rmfail.log"
+check "uninstall: a shortcut that cannot be removed is left in place and named" bash -c \
+  "[ '$rc_reg_un_rm' -eq 0 ] && \
+   grep -qF 'Left in place (the Start Menu shortcut could not be removed): Corral.lnk' '$REG/un-rmfail.log' && \
+   grep -qF 'Left in place (the desktop shortcut could not be removed): Corral.lnk' '$REG/un-rmfail.log' && \
+   grep -q '^Programs' '$TMP/ps-shortcuts.tsv' && grep -q '^Desktop' '$TMP/ps-shortcuts.tsv' && \
+   ! grep -qF 'Get-ChildItem' '$TMP/ps.log' && \
+   ! grep '^Removed:' '$REG/un-rmfail.log' | grep -qF 'shortcut' && \
+   grep -qF 'delete HKCU' '$TMP/reg.log'"
+
+# ===== row 30 / F1: the LATE stub dirs (created after the first audit) are covered too =====
+# The audit above runs before ROW 109/112/114, the companion PTY block (PP_NOPKG exists only where
+# script(1) does) and the registration/unregistration rows. Repeat the discovery at the end so the
+# invariant holds over the whole suite. NOP_STUB and REG_NOPPS_STUB are the ONLY dirs DEFINED by
+# having no PowerShell (their rows test the no-PowerShell paths), so they are excluded from the
+# powershell.exe checks; every dir must still resolve reg.exe under $TMP through the suite's stub.
+late_audit_dirs=$(find "$TMP" -maxdepth 2 -type f \( -name uname -o -name schtasks -o -name cygpath \) \
+  -exec dirname {} \; | sort -u)
+check "windows stubs: the end-of-suite audit found the late stub dirs (it cannot pass vacuously)" \
+  test "$(printf '%s\n' "$late_audit_dirs" | grep -c .)" -ge 15
+late_ps_missing=$(printf '%s\n' "$late_audit_dirs" | while IFS= read -r d; do
+  [ -n "$d" ] || continue
+  [ "$d" = "$NOP_STUB" ] && continue
+  [ "$d" = "$REG_NOPPS_STUB" ] && continue
+  [ -x "$d/powershell.exe" ] || printf '%s ' "$d"
+done)
+check "windows stubs: every late audited dir except the no-PowerShell ones carries powershell.exe (F1)" \
+  test -z "$late_ps_missing"
+late_ps_host=$(printf '%s\n' "$late_audit_dirs" | while IFS= read -r d; do
+  [ -n "$d" ] || continue
+  [ "$d" = "$NOP_STUB" ] && continue
+  [ "$d" = "$REG_NOPPS_STUB" ] && continue
+  r=$(env PATH="$d:$STUB:$PATH" bash -c 'command -v powershell.exe' 2>/dev/null)
+  case "$r" in "$TMP"/*) ;; *) printf '%s->%s ' "$d" "${r:-none}";; esac
+done)
+check "windows stubs: the late stub dirs also carry or resolve the suite's stubs (F1)" \
+  test -z "$late_ps_host"
+late_reg_host=$(printf '%s\n' "$late_audit_dirs" | while IFS= read -r d; do
+  [ -n "$d" ] || continue
+  r=$(env PATH="$d:$STUB:$PATH" bash -c 'command -v reg.exe' 2>/dev/null)
+  case "$r" in "$TMP"/*) ;; *) printf '%s->%s ' "$d" "${r:-none}";; esac
+done)
+check "windows stubs: reg.exe resolution in every late audited dir lands on the suite's stub (F1)" \
+  test -z "$late_reg_host"
 
 # ===== review 43 §3: the README's cutover links must resolve where the README is =====
 # README.md is shipped verbatim in the bundle, so its [CUTOVER.md](CUTOVER.md#updates) link has to
@@ -5512,6 +6711,143 @@ check "docs: SECURITY states which install channels provenance can and cannot se
   "grep -q 'build-provenance\|Build provenance' '$DOCDIR/SECURITY.md' && grep -q 'ddmlib' '$DOCDIR/SECURITY.md'"
 check "docs: CUTOVER documents the sidecar file, stale semantics and that provenance never gates" bash -c \
   "grep -q 'provenance.json' '$DOCDIR/CUTOVER.md' && grep -q 'untracked' '$DOCDIR/CUTOVER.md'"
+
+# Companion tools: the CUTOVER section is the anchor the installer prints (COMPANION_DOC) and
+# the README links. These rows pin the candidate table, the two flags and defaults, the skip
+# conditions, the safety rules (no silent install, no repo without naming it, no upgrade, no
+# removal on uninstall, failures keep the core exit code), Linux sudo semantics, and adb as a
+# preflight concern rather than a companion.
+check "docs: CUTOVER has a Companion tools section naming scrcpy, Tailscale, udev rules and jq" bash -c \
+  "grep -q '^## Companion tools' '$DOCDIR/CUTOVER.md' && grep -qF 'Genymobile.scrcpy' '$DOCDIR/CUTOVER.md' && grep -qF 'android-sdk-platform-tools-common' '$DOCDIR/CUTOVER.md' && grep -qF 'Tailscale.Tailscale' '$DOCDIR/CUTOVER.md' && grep -qF 'jqlang.jq' '$DOCDIR/CUTOVER.md' && grep -qF 'tailscale.com/install.sh' '$DOCDIR/CUTOVER.md'"
+check "docs: CUTOVER companion section states no silent installs, no repo without saying so, and uninstall leaves companions" bash -c \
+  "grep -qF 'No silent installs' '$DOCDIR/CUTOVER.md' && grep -qF 'Install these N tools? [y/N]' '$DOCDIR/CUTOVER.md' && grep -qF 'never read from an answers file' '$DOCDIR/CUTOVER.md' && grep -qF 'named before it runs' '$DOCDIR/CUTOVER.md' && grep -qF 'pkgs.tailscale.com' '$DOCDIR/CUTOVER.md' && grep -qF 'never upgrades a tool that is already present' '$DOCDIR/CUTOVER.md' && grep -qF 'does not remove companion tools' '$DOCDIR/CUTOVER.md' && grep -qF 'companions installed through this block stay' '$DOCDIR/CUTOVER.md' && grep -qF 'never changes the core exit code' '$DOCDIR/CUTOVER.md' && grep -qF 'Install INCOMPLETE' '$DOCDIR/CUTOVER.md'"
+check "docs: CUTOVER companion section gives both flags, the auto default, skip conditions and Linux sudo semantics" bash -c \
+  "grep -qF -- '--suggest-tools' '$DOCDIR/CUTOVER.md' && grep -qF -- '--no-suggest' '$DOCDIR/CUTOVER.md' && grep -qF 'default: prompt on a TTY, hints otherwise' '$DOCDIR/CUTOVER.md' && grep -qF 'stdin and stdout' '$DOCDIR/CUTOVER.md' && grep -qF 'sandbox (' '$DOCDIR/CUTOVER.md' && grep -qF -- '--home DIR' '$DOCDIR/CUTOVER.md' && grep -qF -- '--uninstall' '$DOCDIR/CUTOVER.md' && grep -qF 'reads its own password' '$DOCDIR/CUTOVER.md' && grep -qF 'Windows never uses \`sudo\`' '$DOCDIR/CUTOVER.md' && grep -qF 'stays a preflight concern of the core install' '$DOCDIR/CUTOVER.md' && grep -qF 'not companions' '$DOCDIR/CUTOVER.md'"
+check "docs: CUTOVER companion section says --answers-file runs print hints only and never prompt" bash -c \
+  "grep -qF -- '--answers-file' '$DOCDIR/CUTOVER.md' && grep -qF 'prints companion hints only and never' '$DOCDIR/CUTOVER.md' && grep -qF 'prompts for companions' '$DOCDIR/CUTOVER.md'"
+check "docs: CUTOVER companion section states next steps are printed and never run" bash -c \
+  "grep -qF 'next-step commands' '$DOCDIR/CUTOVER.md' && grep -qF 'never runs them' '$DOCDIR/CUTOVER.md' && grep -qF 'replug' '$DOCDIR/CUTOVER.md' && grep -qF 'sudo udevadm control --reload-rules' '$DOCDIR/CUTOVER.md' && grep -qF 'sudo tailscale up' '$DOCDIR/CUTOVER.md' && grep -qF 'new shell' '$DOCDIR/CUTOVER.md' && grep -qF 'WinGet Links' '$DOCDIR/CUTOVER.md' && grep -qF 'fresh shell' '$DOCDIR/CUTOVER.md'"
+check "docs: CUTOVER companion section states failing downloads and choco failures are reported" bash -c \
+  "grep -qF 'failing download' '$DOCDIR/CUTOVER.md' && grep -qF 'pipefail' '$DOCDIR/CUTOVER.md' && grep -qF 'choco needs' '$DOCDIR/CUTOVER.md' && grep -qF 'run it from an elevated prompt' '$DOCDIR/CUTOVER.md' && grep -qF 'elevated choco' '$DOCDIR/CUTOVER.md'"
+check "docs: README links the companion section" \
+  grep -qF '](CUTOVER.md#companion-tools)' "$DOCDIR/README.md"
+check "docs: README says the installer can suggest optional companion tools after a successful install" bash -c \
+  "grep -qF 'suggest optional companion tools' '$DOCDIR/README.md' && grep -qF 'After a successful install' '$DOCDIR/README.md' && grep -qF 'scrcpy, Tailscale' '$DOCDIR/README.md'"
+
+# ===== docs: Windows app registration and ARP uninstall (Task 7) =====
+# The Windows app registration (Task 5) and ownership-checked unregistration (Task 6) are
+# documented truthfully in the shipped docs: the per-user HKCU Add/Remove Programs entry (DN-1:
+# DisplayName Corral, Publisher ciszkin), the Start Menu/desktop shortcuts only when a console
+# launcher exists (DN-3: ARP for every non-sandbox Windows install, agent gets no shortcuts), the
+# Add/Remove Programs uninstall running the full core uninstaller (DN-2) with its accepted
+# install.sh leftover edge, the sandbox and no-elevation rules, failure warnings, and the removal
+# of the old "no Start Menu or desktop entry" claims from CUTOVER, README and SECURITY.
+check "docs: CUTOVER documents Start Menu, desktop shortcut and the per-user Uninstall registry entry" bash -c \
+  "grep -qF 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Corral' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'DisplayIcon' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'DisplayName' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'Publisher' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'ciszkin' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'Corral.lnk' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'Start Menu' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'desktop' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'Add/Remove Programs' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'per-user' '$DOCDIR/CUTOVER.md'"
+check "docs: CUTOVER documents ARP uninstall behavior and the install.sh leftover edge" bash -c \
+  "grep -qF 'UninstallString' '$DOCDIR/CUTOVER.md' && \
+   grep -qF '\"<bash.exe>\" \"<home>\\.corral\\install.sh\" --uninstall' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'command -v bash' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'C:\\Program Files\\Git\\usr\\bin\\bash.exe' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'core uninstaller' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'the full uninstall' '$DOCDIR/CUTOVER.md' && \
+   grep -qF -- '--uninstall' '$DOCDIR/CUTOVER.md' && \
+   grep -qF '~/.corral/install.sh' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'can be left behind' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'names this install root' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'Left in place' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'foreign or unreadable' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'no PowerShell' '$DOCDIR/CUTOVER.md'"
+check "docs: README mentions Corral appears in Start Menu and Add/Remove Programs on Windows" bash -c \
+  "grep -qF 'Start Menu' '$DOCDIR/README.md' && grep -qF 'Add/Remove Programs' '$DOCDIR/README.md'"
+check "docs: CUTOVER gives the DN-1 DisplayName Corral and Publisher ciszkin values" bash -c \
+  "grep -F 'DisplayName' '$DOCDIR/CUTOVER.md' | grep -qF 'Corral' && \
+   grep -F 'Publisher' '$DOCDIR/CUTOVER.md' | grep -qF 'ciszkin'"
+check "docs: CUTOVER gives DN-2 the full core uninstaller as the Add/Remove Programs uninstall" bash -c \
+  "grep -qF 'UninstallString' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'install.sh --uninstall' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'the full uninstall' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'removes the registration' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'owned shortcuts' '$DOCDIR/CUTOVER.md'"
+check "docs: CUTOVER says a copy-to-temp uninstaller is future polish, not built" bash -c \
+  "grep -qF 'copy-to-temp uninstaller' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'future polish' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'not built' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'can be left behind' '$DOCDIR/CUTOVER.md'"
+check "docs: CUTOVER covers DN-3 profiles: ARP for every non-sandbox Windows install, agent gets no shortcuts" bash -c \
+  "grep -qF 'every non-sandbox install' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'profiles \`both\`, \`agent\` and \`monitor\`' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'The \`agent\` profile has no' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'so it gets the Add/Remove Programs entry and no shortcuts' '$DOCDIR/CUTOVER.md' && \
+   grep -qF '(DN-3)' '$DOCDIR/CUTOVER.md'"
+check "docs: CUTOVER states per-user HKCU registration without elevation and the sandbox opt-out" bash -c \
+  "grep -qF 'per-user' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'no elevation' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'HKCU' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'sandbox install' '$DOCDIR/CUTOVER.md' && \
+   grep -qF -- '--home DIR' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'registers nothing and creates no shortcuts' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'no registry or shortcut writes' '$DOCDIR/CUTOVER.md'"
+check "docs: CUTOVER lists NoModify and NoRepair and says updates go through install.sh" bash -c \
+  "grep -qF 'NoModify' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'NoRepair' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'updates go through' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'REG_DWORD 1' '$DOCDIR/CUTOVER.md'"
+check "docs: CUTOVER says corral.ico and install.sh are copied into .corral and shortcuts target corral-ui.bat" bash -c \
+  "grep -qF 'The installer copies' '$DOCDIR/CUTOVER.md' && \
+   grep -qF '<home>\\.corral\\corral.ico' '$DOCDIR/CUTOVER.md' && \
+   grep -qF '<home>\\.corral\\install.sh' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'Corral\\Corral.lnk' '$DOCDIR/CUTOVER.md' && \
+   grep -qF '<home>\\bin\\corral-ui.bat' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'working directory' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'desktop shortcuts' '$DOCDIR/CUTOVER.md'"
+check "docs: CUTOVER documents ownership-checked unregistration, foreign pieces left and companions untouched" bash -c \
+  "grep -qF 'Ownership on uninstall' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'DisplayIcon' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'UninstallString' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'names this install root' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'TargetPath' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'bin\\corral-ui.bat' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'only when it is empty' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'Companion tools are never touched' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'Left in place' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'foreign or unreadable' '$DOCDIR/CUTOVER.md'"
+check "docs: CUTOVER says a no-PowerShell uninstall leaves shortcuts in place and names them" bash -c \
+  "grep -qF 'with no PowerShell' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'the shortcuts are left in place and named' '$DOCDIR/CUTOVER.md'"
+check "docs: CUTOVER says registration failures warn without changing the exit code and names the App registration summary" bash -c \
+  "grep -qF 'WARNING: app registration:' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'never changes the install exit code' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'App registration: Start Menu + desktop shortcuts, Add/Remove Programs entry' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'App registration: Add/Remove Programs entry (no console launcher, so no shortcuts)' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'App registration: NOT registered' '$DOCDIR/CUTOVER.md'"
+check "docs: CUTOVER's Uninstall section points at the Windows app registration ownership rules" bash -c \
+  "grep -qF 'also removes the Add/Remove Programs entry' '$DOCDIR/CUTOVER.md' && \
+   grep -qF '](#windows-app-registration)' '$DOCDIR/CUTOVER.md' && \
+   grep -qF 'marker-guarded' '$DOCDIR/CUTOVER.md'"
+check "docs: SECURITY describes the per-user Windows app registration truthfully" bash -c \
+  "grep -qF 'per-user' '$DOCDIR/SECURITY.md' && \
+   grep -qF 'no elevation' '$DOCDIR/SECURITY.md' && \
+   grep -qF 'Add/Remove Programs entry' '$DOCDIR/SECURITY.md' && \
+   grep -qF 'HKCU' '$DOCDIR/SECURITY.md' && \
+   grep -qF 'shortcuts only when' '$DOCDIR/SECURITY.md' && \
+   grep -qF 'registers nothing' '$DOCDIR/SECURITY.md'"
+check "docs: README's Windows paragraph says per-user HKCU registration and that agent gets no shortcuts" bash -c \
+  "grep -qF 'per-user Add/Remove Programs entry under \`HKCU\`' '$DOCDIR/README.md' && \
+   grep -qF 'no elevation' '$DOCDIR/README.md' && \
+   grep -qF 'no console launcher, so no shortcuts' '$DOCDIR/README.md'"
+check "docs: the old no-Start-Menu/desktop-entry claims are gone from CUTOVER, README and SECURITY" bash -c \
+  "! grep -qF 'Start Menu or desktop entry' '$DOCDIR/CUTOVER.md' '$DOCDIR/README.md' '$DOCDIR/SECURITY.md' && \
+   ! grep -qi 'no Start Menu' '$DOCDIR/CUTOVER.md' '$DOCDIR/README.md' '$DOCDIR/SECURITY.md'"
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 exit "$fail"

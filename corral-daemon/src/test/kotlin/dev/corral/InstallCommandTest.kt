@@ -128,7 +128,8 @@ class InstallCommandTest {
         val monitor = installSummaryLines(plan.copy(profile = InstallProfile.MONITOR)).joinToString("\n")
         assertTrue(monitor.contains("C:/corral/.corral/corral-ui-all.jar"), monitor)
         assertTrue(monitor.contains("C:/corral/bin/corral-ui.bat"), monitor)
-        assertTrue(monitor.contains("no app-grid launcher or Start Menu entry"), monitor)
+        assertTrue(monitor.contains("Start Menu and desktop shortcuts + Add/Remove Programs entry"), monitor)
+        assertFalse(monitor.contains("no app-grid launcher or Start Menu entry"), monitor)
         assertFalse(monitor.contains("console jar only on Windows"), monitor)
         assertFalse(monitor.contains("no corral-ui shim"), monitor)
 

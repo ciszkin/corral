@@ -7,6 +7,13 @@ set -u
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
+# The multi-frame Windows icon shipped beside install.sh (scripts/corral.ico in a checkout, the
+# bundle root in a release). register_windows_app copies it into the install root for DisplayIcon
+# and the shortcuts; a missing file warns without failing the install.
+ICON_SRC="$SCRIPT_DIR/corral.ico"
+# Windows app registration outcome, set by register_windows_app and read by the Windows summaries.
+APP_REG_STATE=""
+APP_REG_REASON=""
 TARGET_HOME="${HOME:-}"
 
 JAVA_ARG=""
@@ -22,6 +29,9 @@ SHIM=1
 SHIM_ACTIVE=0
 SHIM_STASH=""
 INSTALL_UI=auto
+# Companion suggestions after a successful core install: auto (default), on (--suggest-tools),
+# off (--no-suggest). Corral is fully installed before this block runs.
+SUGGEST=auto
 
 # Row 110 non-interactive preset state. With no preset flags and no answers file PRESET stays 0
 # and every legacy code path below is byte-for-byte the shipped behaviour.
@@ -244,6 +254,8 @@ Usage: install.sh [options]
   --no-sdk-shim   do NOT shim the SDK's platform-tools/adb (needed to gate gradle/AGP installs)
   --uninstall     stop + remove the daemon service, shims, and ~/.corral; with --client, remove
                   only the device host's own artifacts and leave the daemon host's files alone
+  --suggest-tools  offer optional companion tools after a successful install (default: prompt on a TTY, hints otherwise)
+  --no-suggest    no companion suggestions or hints
 
   Non-interactive presets: flag > answers file > prompt (skipped with no TTY) > default. Every
   supplied answer is validated before the first write; a missing/invalid required answer exits 2
@@ -314,6 +326,8 @@ while [[ $# -gt 0 ]]; do
     --ui) INSTALL_UI=1; UI_FLAG=1; shift;;
     --no-ui) INSTALL_UI=0; UI_FLAG=1; shift;;
     --uninstall) UNINSTALL=1; shift;;
+    --suggest-tools) SUGGEST=on; shift;;
+    --no-suggest) SUGGEST=off; shift;;
     -h|--help) usage; exit 0;;
     *) echo "unknown option: $1" >&2; usage; exit 2;;
   esac
@@ -329,6 +343,380 @@ IS_WINDOWS=0
 case "$UNAME_S" in
   MINGW*|MSYS*|CYGWIN*) IS_WINDOWS=1;;
 esac
+
+# --- optional companion tools (post-install, Corral is fully installed without them) -----------
+# Printed on every decline/hint. The anchor is pinned by the docs rows (CUTOVER.md#companion-tools).
+COMPANION_DOC=CUTOVER.md#companion-tools
+
+# companion_candidates prints one line per candidate for this OS, six pipe-separated fields:
+#   <id>|<display name>|<one-line benefit>|<recommended>|<optional>|<manual install command>
+# Field 4 is the word "recommended" for a recommended tool (empty otherwise); field 5 is the word
+# "optional" for an optional tool (empty otherwise). The manual command is last so a pipe inside it
+# (Tailscale's official Linux script) stays in that field. Hint-only ids (openssh-server,
+# emulator-accel) come last and never get a package-manager command. Linux udev rules are listed
+# only on POSIX. The Linux Tailscale manual command is the official script deterministically:
+# the hints path must not probe apt (no package-manager calls when hints-only); the interactive
+# path (later task) may prefer a distro package when apt-cache reports one.
+companion_candidates() {
+  if [[ $IS_WINDOWS -eq 1 ]]; then
+    cat <<'EOF'
+scrcpy|scrcpy|console live view|recommended||winget install -e --id Genymobile.scrcpy
+tailscale|Tailscale|remote access to the lab|recommended||winget install -e --id Tailscale.Tailscale
+jq|jq|JSON for scripts||optional|winget install -e --id jqlang.jq
+openssh-server|OpenSSH server|remote shell into the lab box||optional|Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0
+emulator-accel|emulator acceleration|faster emulators (Windows Hypervisor Platform)||optional|Turn Windows features on: Windows Hypervisor Platform
+EOF
+  else
+    cat <<'EOF'
+scrcpy|scrcpy|console live view|recommended||sudo apt-get install -y scrcpy
+tailscale|Tailscale|remote access to the lab|recommended||curl -fsSL https://tailscale.com/install.sh | sh
+udev-rules|Android udev rules|Android USB access without root|recommended||sudo apt-get install -y android-sdk-platform-tools-common
+jq|jq|JSON for scripts||optional|sudo apt-get install -y jq
+openssh-server|OpenSSH server|remote shell into the lab box||optional|sudo apt-get install -y openssh-server
+emulator-accel|emulator acceleration|faster emulators (KVM)||optional|install KVM (kvm package, /dev/kvm) and join the kvm group
+EOF
+  fi
+}
+
+# companion_present <id>: 0 when the tool is already installed, 1 when it is missing. Hint-only ids
+# always return 1 so they are always listed as hints; an unknown id also returns 1.
+companion_present() {
+  case "$1" in
+    scrcpy|tailscale|jq) command -v "$1" >/dev/null 2>&1;;
+    udev-rules)
+      local f
+      for f in /etc/udev/rules.d/51-android.rules /usr/lib/udev/rules.d/51-android.rules \
+               /lib/udev/rules.d/51-android.rules /run/udev/rules.d/51-android.rules; do
+        [[ -e "$f" ]] && return 0
+      done
+      return 1;;
+    openssh-server|emulator-accel) return 1;;
+    *) return 1;;
+  esac
+}
+
+# companion_source: the package manager the interactive path offers, platform-aware. Windows:
+# winget when it answers --version, else choco when present; POSIX: apt-get when present. Never
+# crosses platforms and never names a manager that is not on PATH. Prints one word.
+companion_source() {
+  if [[ $IS_WINDOWS -eq 1 ]]; then
+    if command -v winget >/dev/null 2>&1 && winget --version >/dev/null 2>&1; then
+      echo winget
+    elif command -v choco >/dev/null 2>&1; then
+      echo choco
+    else
+      echo none
+    fi
+  else
+    if command -v apt-get >/dev/null 2>&1; then
+      echo apt-get
+    else
+      echo none
+    fi
+  fi
+}
+
+# companion_install_cmd <id> <source>: the exact command line for one selectable candidate.
+# Prints nothing and returns 1 for hint-only ids and unsupported pairs. On apt, Tailscale prefers
+# the distro package when apt-cache reports a candidate, else the official install script.
+companion_install_cmd() {
+  local id="$1" src="$2"
+  case "$id" in
+    scrcpy|tailscale|jq|udev-rules) ;;
+    *) return 1;;
+  esac
+  case "$src" in
+    winget)
+      case "$id" in
+        scrcpy) echo 'winget install -e --id Genymobile.scrcpy --accept-source-agreements --accept-package-agreements';;
+        tailscale) echo 'winget install -e --id Tailscale.Tailscale --accept-source-agreements --accept-package-agreements';;
+        jq) echo 'winget install -e --id jqlang.jq --accept-source-agreements --accept-package-agreements';;
+        *) return 1;;
+      esac;;
+    choco)
+      case "$id" in
+        scrcpy|tailscale|jq) echo "choco install -y $id";;
+        *) return 1;;
+      esac;;
+    apt-get)
+      case "$id" in
+        scrcpy) echo 'sudo apt-get install -y scrcpy';;
+        jq) echo 'sudo apt-get install -y jq';;
+        udev-rules) echo 'sudo apt-get install -y android-sdk-platform-tools-common';;
+        tailscale)
+          local out line cand=""
+          out=$(apt-cache policy tailscale 2>/dev/null || true)
+          while IFS= read -r line; do
+            case "$line" in
+              *Candidate:*)
+                cand=${line#*Candidate:}
+                cand=${cand#"${cand%%[![:space:]]*}"}
+                cand=${cand%"${cand##*[![:space:]]}"}
+                break;;
+            esac
+          done <<< "$out"
+          if [[ -n "$cand" && "$cand" != "(none)" ]]; then
+            echo 'sudo apt-get install -y tailscale'
+          else
+            echo 'curl -fsSL https://tailscale.com/install.sh | sh'
+          fi;;
+        *) return 1;;
+      esac;;
+    *) return 1;;
+  esac
+}
+
+# companion_manual_cmd <id> <source> <table manual>: the fallback command shown when a candidate
+# is not installed. Windows choco is chosen when winget is absent or broken, so its selectable
+# candidates fall back to the elevated choco command instead of the winget table row; hint-only
+# ids keep their own manual hint.
+companion_manual_cmd() {
+  local id="$1" src="$2" fallback="$3"
+  case "$id" in
+    openssh-server|emulator-accel) printf '%s\n' "$fallback"; return 0;;
+  esac
+  if [[ "$src" == choco ]]; then
+    case "$id" in
+      scrcpy|tailscale|jq) printf 'choco install -y %s (run it from an elevated prompt)\n' "$id"; return 0;;
+    esac
+  fi
+  printf '%s\n' "$fallback"
+}
+
+# Hints-only body: the non-interactive / unattended output (no prompt, no package-manager call).
+companions_hints() {
+  local id name benefit rec opt manual tier
+  echo
+  echo "==> Optional companion tools - Corral works without them"
+  while IFS='|' read -r id name benefit rec opt manual; do
+    [[ -n "$id" ]] || continue
+    companion_present "$id" && continue
+    if [[ -n "$rec" ]]; then tier=recommended; else tier=optional; fi
+    echo "  $name - $benefit [$tier]"
+  done < <(companion_candidates)
+  echo
+  echo "Install manually later:"
+  while IFS='|' read -r id name benefit rec opt manual; do
+    [[ -n "$id" ]] || continue
+    companion_present "$id" && continue
+    echo "  $manual"
+  done < <(companion_candidates)
+  echo "Docs: $COMPANION_DOC"
+}
+
+# companions_interactive: the TTY path. Numbered list of not-present selectable candidates, one
+# prompt for numbers or all, then every exact command is shown and confirmed with y/yes before
+# anything runs. Bare Enter, EOF, invalid input and anything but y/yes install nothing. Always
+# returns 0 so the installer's exit status is unchanged.
+companions_interactive() {
+  local src id name benefit rec opt manual tier eff_manual i j
+  local has_mgr=0
+  local sel_ids=() sel_names=() sel_benefits=() sel_tiers=() sel_manuals=()
+  local hint_lines=() cand_ids=() cand_manuals=()
+  src=$(companion_source)
+  [[ "$src" != none ]] && has_mgr=1
+
+  echo
+  echo "==> Optional companion tools - Corral works without them"
+  while IFS='|' read -r id name benefit rec opt manual; do
+    [[ -n "$id" ]] || continue
+    companion_present "$id" && continue
+    if [[ -n "$rec" ]]; then tier=recommended; else tier=optional; fi
+    eff_manual=$(companion_manual_cmd "$id" "$src" "$manual")
+    cand_ids+=("$id"); cand_manuals+=("$eff_manual")
+    if [[ "$id" == openssh-server || "$id" == emulator-accel || $has_mgr -eq 0 ]]; then
+      hint_lines+=("  $name - $benefit [$tier]")
+    else
+      local usable=0
+      case "$src:$id" in
+        winget:scrcpy|winget:tailscale|winget:jq) usable=1;;
+        choco:scrcpy|choco:tailscale|choco:jq) usable=1;;
+        apt-get:scrcpy|apt-get:tailscale|apt-get:udev-rules|apt-get:jq) usable=1;;
+      esac
+      if [[ $usable -eq 1 ]]; then
+        sel_ids+=("$id"); sel_names+=("$name"); sel_benefits+=("$benefit"); sel_tiers+=("$tier"); sel_manuals+=("$eff_manual")
+      else
+        hint_lines+=("  $name - $benefit [$tier] - hint only: $eff_manual")
+      fi
+    fi
+  done < <(companion_candidates)
+
+  if [[ $has_mgr -eq 0 ]]; then
+    for ((i=0; i<${#hint_lines[@]}; i++)); do echo "${hint_lines[$i]}"; done
+    echo "No supported package manager found on this host (Windows: winget or choco; Linux: apt-get)."
+    echo
+    echo "Install manually later:"
+    for ((i=0; i<${#cand_manuals[@]}; i++)); do echo "  ${cand_manuals[$i]}"; done
+    echo "Docs: $COMPANION_DOC"
+    return 0
+  fi
+
+  if [[ ${#sel_ids[@]} -eq 0 ]]; then
+    for ((i=0; i<${#hint_lines[@]}; i++)); do echo "${hint_lines[$i]}"; done
+    echo
+    echo "Install manually later:"
+    for ((i=0; i<${#cand_manuals[@]}; i++)); do echo "  ${cand_manuals[$i]}"; done
+    echo "Docs: $COMPANION_DOC"
+    return 0
+  fi
+
+  for ((i=0; i<${#sel_ids[@]}; i++)); do
+    echo "  $((i+1))) ${sel_names[$i]} - ${sel_benefits[$i]} [${sel_tiers[$i]}] (${src})"
+  done
+  for ((i=0; i<${#hint_lines[@]}; i++)); do echo "${hint_lines[$i]}"; done
+
+  # Selection grammar: empty/EOF = none; all = every selectable candidate; otherwise comma/space
+  # separated 1-based numbers. Invalid input gets one re-ask, then none.
+  local ans="" chosen=() attempt tok n seen ok line_tokens toks=() ordered=() k
+  for attempt in 1 2; do
+    printf 'Select companion tools to install (numbers, or all; Enter for none): '
+    IFS= read -r ans || ans=""
+    ans=${ans#"${ans%%[![:space:]]*}"}
+    ans=${ans%"${ans##*[![:space:]]}"}
+    chosen=()
+    [[ -z "$ans" ]] && break
+    if [[ "$ans" == all ]]; then
+      for ((i=0; i<${#sel_ids[@]}; i++)); do chosen+=("$i"); done
+      break
+    fi
+    ok=1
+    line_tokens=${ans//,/ }
+    # Split with read -a (no pathname expansion): a literal "*" must be rejected, not globbed into
+    # numbers by files named 1, 2, ... in the current directory.
+    toks=()
+    read -r -a toks <<< "$line_tokens"
+    for ((k=0; k<${#toks[@]}; k++)); do
+      tok=${toks[$k]}
+      case "$tok" in
+        ''|*[!0-9]*) ok=0; break;;
+      esac
+      if [[ ${#tok} -gt 6 ]]; then ok=0; break; fi
+      n=$((10#$tok))
+      if [[ $n -lt 1 || $n -gt ${#sel_ids[@]} ]]; then ok=0; break; fi
+      seen=0
+      for ((j=0; j<${#chosen[@]}; j++)); do
+        [[ ${chosen[$j]} -eq $((n-1)) ]] && seen=1
+      done
+      [[ $seen -eq 0 ]] && chosen+=("$((n-1))")
+    done
+    if [[ $ok -eq 1 && ${#chosen[@]} -gt 0 ]]; then break; fi
+    chosen=()
+    if [[ $attempt -eq 1 ]]; then
+      echo "Not a valid selection: enter numbers between 1 and ${#sel_ids[@]}, or all."
+    fi
+  done
+
+  if [[ ${#chosen[@]} -eq 0 ]]; then
+    echo
+    echo "Install manually later:"
+    for ((i=0; i<${#cand_manuals[@]}; i++)); do echo "  ${cand_manuals[$i]}"; done
+    echo "Docs: $COMPANION_DOC"
+    return 0
+  fi
+
+  for ((i=0; i<${#sel_ids[@]}; i++)); do
+    seen=0
+    for ((j=0; j<${#chosen[@]}; j++)); do
+      [[ ${chosen[$j]} -eq $i ]] && seen=1
+    done
+    [[ $seen -eq 1 ]] && ordered+=("$i")
+  done
+
+  local sel_cmds=() sel_cmd_ids=() sel_cmd_manuals=() cmd
+  for ((i=0; i<${#ordered[@]}; i++)); do
+    j=${ordered[$i]}
+    id=${sel_ids[$j]}
+    cmd=$(companion_install_cmd "$id" "$src") || continue
+    [[ -n "$cmd" ]] || continue
+    sel_cmd_ids+=("$id"); sel_cmds+=("$cmd"); sel_cmd_manuals+=("${sel_manuals[$j]}")
+  done
+  if [[ ${#sel_cmds[@]} -eq 0 ]]; then
+    echo
+    echo "Install manually later:"
+    for ((i=0; i<${#cand_manuals[@]}; i++)); do echo "  ${cand_manuals[$i]}"; done
+    echo "Docs: $COMPANION_DOC"
+    return 0
+  fi
+
+  echo
+  echo "Commands to run:"
+  for ((i=0; i<${#sel_cmds[@]}; i++)); do
+    echo "  ${sel_cmds[$i]}"
+    if [[ "${sel_cmd_ids[$i]}" == tailscale && "$src" == apt-get && "${sel_cmds[$i]}" == *"tailscale.com/install.sh"* ]]; then
+      echo "    note: runs https://tailscale.com/install.sh, which adds the pkgs.tailscale.com apt repository and signing key"
+    fi
+  done
+  printf 'Install these %d tools? [y/N] ' "${#sel_cmds[@]}"
+  IFS= read -r ans || ans=""
+  ans=${ans#"${ans%%[![:space:]]*}"}
+  ans=${ans%"${ans##*[![:space:]]}"}
+  ans=${ans,,}
+  if [[ "$ans" != y && "$ans" != yes ]]; then
+    echo
+    echo "Install manually later:"
+    for ((i=0; i<${#cand_manuals[@]}; i++)); do echo "  ${cand_manuals[$i]}"; done
+    echo "Docs: $COMPANION_DOC"
+    return 0
+  fi
+
+  echo
+  local installed_list=" "
+  local installed_any=0 installed_udev=0 installed_tailscale_linux=0
+  for ((i=0; i<${#sel_cmds[@]}; i++)); do
+    # pipefail: a failing download in the Tailscale "curl ... | sh" pipeline must fail the command
+    # (sh would otherwise mask curl's non-zero status with 0).
+    if bash -o pipefail -c "${sel_cmds[$i]}"; then
+      installed_list="${installed_list}${sel_cmd_ids[$i]} "
+      installed_any=1
+      case "${sel_cmd_ids[$i]}" in
+        udev-rules) [[ "$src" == apt-get ]] && installed_udev=1;;
+        tailscale) [[ "$src" == apt-get ]] && installed_tailscale_linux=1;;
+      esac
+    else
+      echo "NOT installed: ${sel_cmd_ids[$i]} - ${sel_cmd_manuals[$i]}"
+    fi
+  done
+
+  # Next steps are printed only (never executed) and only for tools that installed successfully.
+  local next_header=0
+  if [[ $installed_udev -eq 1 ]]; then
+    echo
+    echo "Next steps (run these yourself; nothing here runs them):"
+    next_header=1
+    echo "  Android udev rules: replug USB devices, then run: sudo udevadm control --reload-rules"
+  fi
+  if [[ $installed_tailscale_linux -eq 1 ]]; then
+    if [[ $next_header -eq 0 ]]; then echo; echo "Next steps (run these yourself; nothing here runs them):"; next_header=1; fi
+    echo "  Tailscale: run: sudo tailscale up"
+  fi
+  if [[ $installed_any -eq 1 && ( "$src" == winget || "$src" == choco ) ]]; then
+    if [[ $next_header -eq 0 ]]; then echo; echo "Next steps (run these yourself; nothing here runs them):"; next_header=1; fi
+    echo "  Windows tools: open a new shell so WinGet Links / PATH sees the new tools (the console finds scrcpy on a fresh shell)"
+  fi
+
+  echo
+  echo "Install manually later:"
+  for ((i=0; i<${#cand_ids[@]}; i++)); do
+    [[ "$installed_list" == *" ${cand_ids[$i]} "* ]] && continue
+    echo "  ${cand_manuals[$i]}"
+  done
+  echo "Docs: $COMPANION_DOC"
+  return 0
+}
+
+# suggest_companions: the optional post-install block. Skipped on --uninstall, in a sandbox
+# (--home DIR different from $HOME), with --no-suggest, and after an INCOMPLETE core install.
+# An --answers-file run is unattended even on a TTY: it takes the hints path and never prompts.
+suggest_companions() {
+  [[ $UNINSTALL -eq 1 || $SANDBOX -eq 1 || $SUGGEST == off ]] && return 0
+  [[ ${JAR_FAILED:-0} -eq 1 || ${UI_JAR_FAILED:-0} -eq 1 || ${UI_LAUNCHER_FAILED:-0} -eq 1 || ${CLIENT_JAR_FAILED:-0} -eq 1 ]] && return 0
+  if [[ -t 0 && -t 1 && "$SUGGEST" != off && -z "${ANSWERS_FILE:-}" ]]; then
+    companions_interactive
+  else
+    companions_hints
+  fi
+  return 0
+}
 
 PRESET=0
 if [[ -n "$ANSWERS_FILE" || $RULE_TOKEN_FLAG -eq 1 || $MONITOR_TOKEN_FLAG -eq 1 ]]; then PRESET=1; fi
@@ -605,8 +993,8 @@ win_path() { # win_path <path>
   fi
   case "$p" in
     /[A-Za-z]/*)
-      local drive; drive=$(printf '%s' "${p:1:1}" | tr 'a-z' 'A-Z')
-      printf '%s:\\%s\n' "$drive" "$(printf '%s' "${p:3}" | tr '/' '\\')";;
+      local drive="${p:1:1}" rest="${p:3}"
+      printf '%s:\\%s\n' "${drive^^}" "${rest//\//\\}";;
     *) printf '%s\n' "$p";;
   esac
 }
@@ -1795,11 +2183,214 @@ EOF
   fi
   remove_shim "$BIN_DIR/corral-daemon.bat" "$MARKER_DAEMON_BAT" '~/bin/corral-daemon.bat'
 }
+
+# Git Bash rewrites native-program arguments that start with `/` (e.g. `/v` and `/d` here) into
+# paths. These two switches are the documented opt-out, the same guard schtasks_run uses.
+reg_run() { MSYS2_ARG_CONV_EXCL='*' MSYS_NO_PATHCONV=1 reg.exe "$@"; }
+
+# Remove the Windows app registration written by register_windows_app, but ONLY the pieces this
+# install root can be shown to own: the Add/Remove Programs entry goes when its DisplayIcon equals
+# this root's corral.ico or its UninstallString names this root's install.sh, and each Start Menu/
+# desktop shortcut goes when its TargetPath is this root's bin\corral-ui.bat. Foreign or unreadable
+# pieces are left in place and named; the Start Menu Corral folder is removed only while empty;
+# companion tools are never touched. Called from all three --uninstall branches, so it lives before
+# them and self-gates on Windows + non-sandbox + --uninstall: POSIX/sandbox uninstall output stays
+# byte-identical. Failures are notes; this always returns 0 so an uninstall stays exit-0.
+# Options: --keep-arp skips the Add/Remove Programs section and --keep-copies skips the ~/.corral
+# copy cleanup; the monitor-coexist uninstall passes both to remove only owned shortcuts while
+# leaving the host's ARP entry and registration copies in place. No arguments keeps the full
+# unregistration behaviour used by the no-host and full uninstall paths.
+unregister_windows_app() {
+  [[ $IS_WINDOWS -eq 1 && $SANDBOX -eq 0 && ${UNINSTALL:-0} -eq 1 ]] || return 0
+  local keep_arp=0 keep_copies=0 arg
+  for arg in "$@"; do
+    case "$arg" in
+      --keep-arp) keep_arp=1;;
+      --keep-copies) keep_copies=1;;
+    esac
+  done
+  local key='HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Corral'
+  local home_w target_w ico_w install_w ui_target_w
+  local out rc line v low icon_val uninst_val owned norm_ico norm_inst norm_uninst norm_want
+  local ps ps_bin sm_read sm_rm sm_dir dk_read dk_rm dir_out t_norm
+
+  if [[ $keep_arp -eq 0 ]]; then
+    # --- Add/Remove Programs entry -------------------------------------------------------------
+    if ! command -v reg.exe >/dev/null 2>&1; then
+      note_left_in_place "Left in place (reg.exe not found, so the Add/Remove Programs entry could not be checked): $key"
+    else
+      # Capture stdout and stderr together: reg.exe reports a missing key with "unable to find"
+      # (absent, silent) and a real failure (e.g. "Access is denied") differently, and an unreadable
+      # entry must be left in place and NAMED rather than silently ignored.
+      out=$(reg_run query "$key" 2>&1); rc=$?
+      if [[ $rc -ne 0 ]]; then
+        low="${out,,}"
+        if [[ "$low" != *"unable to find"* ]]; then
+          v="${out//$'\r'/}"
+          v="${v//$'\n'/ }"
+          v="${v#"${v%%[![:space:]]*}"}"
+          v="${v%"${v##*[![:space:]]}"}"
+          [[ -n "$v" ]] || v="reg.exe query failed (exit $rc)"
+          note_left_in_place "Left in place (the Add/Remove Programs entry could not be read: $v): $key"
+        fi
+      elif [[ -n "$out" ]]; then
+        home_w=$(win_path "$CORRAL_HOME")
+        ico_w="$home_w\\corral.ico"
+        install_w="$home_w\\install.sh"
+        icon_val=""; uninst_val=""
+        while IFS= read -r line; do
+          line=${line%$'\r'}
+          case "$line" in
+            *DisplayIcon*)
+              v="${line#*DisplayIcon}"
+              case "$v" in *REG_EXPAND_SZ*) v="${v#*REG_EXPAND_SZ}";; *REG_SZ*) v="${v#*REG_SZ}";; esac
+              v="${v#"${v%%[![:space:]]*}"}"
+              v="${v%"${v##*[![:space:]]}"}"
+              icon_val="$v";;
+            *UninstallString*)
+              v="${line#*UninstallString}"
+              case "$v" in *REG_EXPAND_SZ*) v="${v#*REG_EXPAND_SZ}";; *REG_SZ*) v="${v#*REG_SZ}";; esac
+              v="${v#"${v%%[![:space:]]*}"}"
+              v="${v%"${v##*[![:space:]]}"}"
+              uninst_val="$v";;
+          esac
+        done <<< "$out"
+        # Separator-blind and case-insensitive (Windows paths), with pure bash parameter expansion so
+        # a restricted PATH needs neither tr nor sed/awk for this check.
+        norm_ico="${icon_val,,}"; norm_ico="${norm_ico//\\//}"
+        norm_uninst="${uninst_val,,}"; norm_uninst="${norm_uninst//\\//}"
+        norm_inst="$ico_w"; norm_inst="${norm_inst,,}"; norm_inst="${norm_inst//\\//}"
+        norm_want="$install_w"; norm_want="${norm_want,,}"; norm_want="${norm_want//\\//}"
+        owned=0
+        if [[ -n "$norm_ico" && "$norm_ico" = "$norm_inst" ]]; then owned=1; fi
+        if [[ -n "$norm_uninst" && "$norm_uninst" == *"$norm_want"* ]]; then owned=1; fi
+        if [[ $owned -eq 1 ]]; then
+          reg_run delete "$key" /f >/dev/null 2>&1
+          rc=$?
+          if [[ $rc -eq 0 ]]; then
+            note_removed "the Add/Remove Programs entry (HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Corral)"
+          else
+            note_left_in_place "Left in place (the Add/Remove Programs entry could not be removed): $key"
+          fi
+        else
+          v="${icon_val:-$uninst_val}"
+          [[ -n "$v" ]] || v="unknown owner"
+          note_left_in_place "Left in place (the Add/Remove Programs entry belongs to another install: $v)"
+        fi
+      fi
+      # A missing key ("unable to find") or an empty successful query: nothing is claimed and nothing
+      # is deleted. Any other non-zero query is named under Left in place above.
+    fi
+  fi
+
+  # --- Start Menu and desktop shortcuts ------------------------------------------------------
+  ps_bin=""
+  for ps in powershell.exe powershell pwsh.exe pwsh; do
+    if command -v "$ps" >/dev/null 2>&1; then ps_bin="$ps"; break; fi
+  done
+  if [[ -z "$ps_bin" ]]; then
+    note_left_in_place "Left in place (no PowerShell available, so the Start Menu and desktop shortcuts could not be checked): Corral.lnk"
+  else
+    target_w=$(win_path "$TARGET_HOME")
+    ui_target_w="$target_w\\bin\\corral-ui.bat"
+    t_norm="$ui_target_w"; t_norm="${t_norm,,}"; t_norm="${t_norm//\\//}"
+    local ui_norm="$t_norm"
+    sm_read="\$p = Join-Path ([Environment]::GetFolderPath('Programs')) 'Corral\\Corral.lnk'; if (Test-Path -LiteralPath \$p) { (New-Object -ComObject WScript.Shell).CreateShortcut(\$p).TargetPath } else { '' }"
+    sm_rm="\$p = Join-Path ([Environment]::GetFolderPath('Programs')) 'Corral\\Corral.lnk'; if (Test-Path -LiteralPath \$p) { Remove-Item -LiteralPath \$p -Force -ErrorAction Stop }"
+    sm_dir="\$d = Join-Path ([Environment]::GetFolderPath('Programs')) 'Corral'; if ((Test-Path -LiteralPath \$d) -and -not (Get-ChildItem -LiteralPath \$d -Force)) { Remove-Item -LiteralPath \$d -Force -ErrorAction Stop; 'RMDIR-OK' }"
+    dk_read="\$p = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Corral.lnk'; if (Test-Path -LiteralPath \$p) { (New-Object -ComObject WScript.Shell).CreateShortcut(\$p).TargetPath } else { '' }"
+    dk_rm="\$p = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Corral.lnk'; if (Test-Path -LiteralPath \$p) { Remove-Item -LiteralPath \$p -Force -ErrorAction Stop }"
+
+    out=$("$ps_bin" -NoProfile -Command "$sm_read" 2>/dev/null); rc=$?
+    if [[ $rc -ne 0 ]]; then
+      note_left_in_place "Left in place (the Start Menu shortcut could not be read): Corral.lnk"
+    elif [[ -n "$out" ]]; then
+      out="${out%$'\r'}"
+      t_norm="${out,,}"; t_norm="${t_norm//\\//}"
+      if [[ "$t_norm" = "$ui_norm" ]]; then
+        "$ps_bin" -NoProfile -Command "$sm_rm" >/dev/null 2>&1
+        rc=$?
+        if [[ $rc -eq 0 ]]; then
+          note_removed "the Start Menu shortcut (Corral.lnk)"
+          # The folder goes only when it is empty; PowerShell prints RMDIR-OK only when it really
+          # removed the folder (exit 0), so an emptied-by-hand, non-empty or failed removal is never
+          # claimed as removed.
+          dir_out=$("$ps_bin" -NoProfile -Command "$sm_dir" 2>/dev/null); rc=$?
+          if [[ $rc -eq 0 && "$dir_out" == *RMDIR-OK* ]]; then
+            note_removed "the Start Menu Corral folder"
+          fi
+        else
+          note_left_in_place "Left in place (the Start Menu shortcut could not be removed): Corral.lnk"
+        fi
+      else
+        note_left_in_place "Left in place (the Start Menu shortcut points at another launcher: $out)"
+      fi
+    fi
+
+    out=$("$ps_bin" -NoProfile -Command "$dk_read" 2>/dev/null); rc=$?
+    if [[ $rc -ne 0 ]]; then
+      note_left_in_place "Left in place (the desktop shortcut could not be read): Corral.lnk"
+    elif [[ -n "$out" ]]; then
+      out="${out%$'\r'}"
+      t_norm="${out,,}"; t_norm="${t_norm//\\//}"
+      if [[ "$t_norm" = "$ui_norm" ]]; then
+        "$ps_bin" -NoProfile -Command "$dk_rm" >/dev/null 2>&1
+        rc=$?
+        if [[ $rc -eq 0 ]]; then
+          note_removed "the desktop shortcut (Corral.lnk)"
+        else
+          note_left_in_place "Left in place (the desktop shortcut could not be removed): Corral.lnk"
+        fi
+      else
+        note_left_in_place "Left in place (the desktop shortcut points at another launcher: $out)"
+      fi
+    fi
+  fi
+
+  # --- registration copies in ~/.corral ------------------------------------------------------
+  # The main both-profile uninstall removes ~/.corral with rm -rf; only the profile-scoped uninstalls
+  # (monitor and agent) need explicit cleanup of the two copies register_windows_app placed there.
+  # Compare before removing so a user-replaced icon or edited script is left in place and named;
+  # claim a removal only once the file is really gone (on Windows bash may hold install.sh open).
+  if [[ $keep_copies -eq 0 && ( "$PROFILE" == monitor || $CLIENT_MODE -eq 1 ) ]]; then
+    if [[ -e "$CORRAL_HOME/corral.ico" ]]; then
+      if cmp -s "$ICON_SRC" "$CORRAL_HOME/corral.ico"; then
+        rm -f "$CORRAL_HOME/corral.ico" 2>/dev/null
+        if [[ ! -e "$CORRAL_HOME/corral.ico" ]]; then
+          note_removed "~/.corral/corral.ico"
+        else
+          note_left_in_place "Left in place (could not remove the registration icon copy): $CORRAL_HOME/corral.ico"
+        fi
+      else
+        note_left_in_place "Left in place (the icon in ~/.corral differs from the bundle's corral.ico): $CORRAL_HOME/corral.ico"
+      fi
+    fi
+    if [[ -e "$CORRAL_HOME/install.sh" ]]; then
+      if cmp -s "$SCRIPT_DIR/install.sh" "$CORRAL_HOME/install.sh"; then
+        rm -f "$CORRAL_HOME/install.sh" 2>/dev/null
+        if [[ ! -e "$CORRAL_HOME/install.sh" ]]; then
+          note_removed "~/.corral/install.sh"
+        else
+          note_left_in_place "Left in place (could not remove the installed uninstaller; it may be the running script): $CORRAL_HOME/install.sh"
+        fi
+      else
+        note_left_in_place "Left in place (the install.sh in ~/.corral differs from this bundle's install.sh): $CORRAL_HOME/install.sh"
+      fi
+    fi
+  fi
+  return 0
+}
 if [[ $UNINSTALL -eq 1 ]]; then
   # The monitor profile is console-only. Its uninstall removes only the console artifacts and the
   # console's own ui.conf; the daemon jar, unit/task, access file, gates and skill are never touched.
   if [[ $PROFILE == monitor ]]; then
     echo "==> Uninstalling the corral monitor from $TARGET_HOME"
+    # Whether a host install coexists here is decided BEFORE any removals: a profile-scoped monitor
+    # uninstall must not remove the host's Windows app registration. Same safe signals as the client
+    # uninstall: the POSIX unit file and the host's daemon.env (the Windows-safe signal).
+    MONITOR_HOST_COEXISTS=0
+    [[ -e "$UNIT_DIR/corral.service" ]] && MONITOR_HOST_COEXISTS=1
+    [[ -e "$TARGET_HOME/.config/corral/daemon.env" ]] && MONITOR_HOST_COEXISTS=1
     if [[ $IS_WINDOWS -eq 1 ]]; then
       remove_shim "$BIN_DIR/corral-ui" "$MARKER_CORRAL_UI" '~/bin/corral-ui'
       remove_shim "$BIN_DIR/corral-ui.bat" "$MARKER_UI_BAT" '~/bin/corral-ui.bat'
@@ -1821,6 +2412,16 @@ if [[ $UNINSTALL -eq 1 ]]; then
     fi
     if [[ -e "$TARGET_HOME/.config/corral/ui.conf" ]]; then
       remove_ours "$TARGET_HOME/.config/corral/ui.conf" "~/.config/corral/ui.conf"
+    fi
+    if [[ $MONITOR_HOST_COEXISTS -eq 1 ]]; then
+      if [[ $IS_WINDOWS -eq 1 ]]; then
+        # The monitor launcher is removed below, so owned shortcuts must go; the coexisting host's
+        # ARP entry and registration copies stay.
+        unregister_windows_app --keep-arp --keep-copies
+        note_left_in_place "Left in place (the Add/Remove Programs entry belongs to this host's daemon install): HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Corral"
+      fi
+    else
+      unregister_windows_app
     fi
     if [[ -n "$REMOVED" ]]; then
       echo "Removed: ${REMOVED%, }"
@@ -2013,6 +2614,14 @@ if [[ $UNINSTALL -eq 1 ]]; then
     # daemon.env is the host daemon's config; a device host neither writes nor reads it.
     if [[ -e "$TARGET_HOME/.config/corral/daemon.env" ]]; then
       note_left_in_place "Left in place (daemon.env is the host daemon's config; a device host does not use it): $TARGET_HOME/.config/corral/daemon.env"
+    fi
+
+    if [[ $HOST_COEXISTS -eq 1 ]]; then
+      if [[ $IS_WINDOWS -eq 1 ]]; then
+        note_left_in_place "Left in place (the Add/Remove Programs entry belongs to this host's daemon install): HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Corral"
+      fi
+    else
+      unregister_windows_app
     fi
 
     # Build the coexistence note from what was ACTUALLY removed, so it cannot claim a piece that
@@ -2232,11 +2841,17 @@ if [[ $UNINSTALL -eq 1 ]]; then
     done
   done
 
+  unregister_windows_app
+
   if [[ -n "$REMOVED" ]]; then
     echo "Removed: ${REMOVED%, }"
   else
     echo "Removed: nothing (no corral install found here)"
   fi
+  # Empty on every POSIX uninstall (nothing there uses note_left_in_place), so POSIX output stays
+  # byte-identical; on Windows this prints the foreign/unreadable app-registration keeps named by
+  # unregister_windows_app.
+  if [[ -n "$LEFT_IN_PLACE" ]]; then printf '%s' "$LEFT_IN_PLACE"; fi
   if [[ -n "$TASK_LEFT" ]]; then
     echo "Left alone ($TASK_LEFT)"
   fi
@@ -2377,6 +2992,216 @@ replace_file() { # replace_file <src> <dst> <label> [mode]
     echo "ERROR: cannot rename $tmp over $dst; $label was NOT replaced (the file still there is the old one)." >&2
     return 1
   fi
+}
+
+# reg_run lives beside unregister_windows_app, before the --uninstall branches that call it; this
+# install-time registration reuses it.
+
+# Register Corral as an installed per-user Windows app: an Add/Remove Programs entry under
+# HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Corral for EVERY non-sandbox install
+# (both, agent and monitor profiles), and Start Menu + desktop shortcuts only when a console
+# launcher exists (want_ui and not the agent profile - an agent install has no console). Runs after
+# the artifacts are installed and before the closing summary. Failures are WARNING lines and never
+# make the install exit non-zero; the summary reports APP_REG_STATE/APP_REG_REASON honestly.
+register_windows_app() {
+  [[ $IS_WINDOWS -eq 1 && $SANDBOX -eq 0 && ${UNINSTALL:-0} -eq 0 ]] || return 0
+  APP_REG_STATE=failed
+  APP_REG_REASON=""
+
+  local key='HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Corral'
+  local home_w target_w ico_w uninst_w ui_target_w bash_bin bash_w
+  local arp_ok=1 arp_reason="" shortcuts_ok=0 shortcut_reason=""
+  local pre_out="" pre_rc=1 line
+  local -a pre_names=() pre_types=() pre_datas=()
+  home_w=$(win_path "$CORRAL_HOME")
+  target_w=$(win_path "$TARGET_HOME")
+  ico_w="$home_w\\corral.ico"
+  uninst_w="$home_w\\install.sh"
+  ui_target_w="$target_w\\bin\\corral-ui.bat"
+
+  # The files the ARP entry points at: UninstallString runs the installed installer --uninstall, and
+  # DisplayIcon names the installed icon. Atomic replace keeps a re-run idempotent. A missing source
+  # or failed copy marks the registration NOT registered (the summary must not claim an Add/Remove
+  # Programs entry whose icon or uninstall command points at a file that is not there); no registry
+  # values are written when any precheck failed, and shortcuts are skipped whenever arp_ok=0.
+  if [[ -f "$ICON_SRC" ]]; then
+    if ! replace_file "$ICON_SRC" "$CORRAL_HOME/corral.ico" "corral.ico"; then
+      echo "WARNING: app registration: corral.ico was not registered (could not copy the bundle's corral.ico)"
+      arp_ok=0
+      arp_reason="corral.ico was not copied into $CORRAL_HOME (copy failed)"
+    fi
+  else
+    echo "WARNING: app registration: corral.ico was not registered (bundle is missing corral.ico)"
+    arp_ok=0
+    arp_reason="corral.ico was not copied into $CORRAL_HOME (bundle is missing corral.ico)"
+  fi
+  if [[ ! -f "$SCRIPT_DIR/install.sh" ]]; then
+    echo "WARNING: app registration: the uninstaller was not registered (bundle is missing install.sh)"
+    arp_ok=0
+    arp_reason="${arp_reason:+$arp_reason; }install.sh was not copied into $CORRAL_HOME (bundle is missing install.sh)"
+  elif ! replace_file "$SCRIPT_DIR/install.sh" "$CORRAL_HOME/install.sh" "install.sh"; then
+    echo "WARNING: app registration: the uninstaller was not registered (could not copy install.sh)"
+    arp_ok=0
+    arp_reason="${arp_reason:+$arp_reason; }install.sh was not copied into $CORRAL_HOME (copy failed)"
+  fi
+
+  # The values are written one reg.exe call each so a failure names the value. HKCU needs no
+  # elevation; NoModify/NoRepair hide the Modify/Repair buttons because updates go through install.sh.
+  bash_bin=$(command -v bash 2>/dev/null || true)
+  bash_w=""
+  [[ -n "$bash_bin" ]] && bash_w=$(win_path "$bash_bin")
+  local -a reg_v=(DisplayName Publisher DisplayIcon InstallLocation)
+  local -a reg_t=(REG_SZ REG_SZ REG_SZ REG_SZ)
+  local -a reg_d=("Corral" "ciszkin" "$ico_w" "$target_w")
+  if [[ -n "$bash_w" ]]; then
+    reg_v+=(UninstallString)
+    reg_t+=(REG_SZ)
+    reg_d+=("\"$bash_w\" \"$uninst_w\" --uninstall")
+  else
+    echo "WARNING: app registration: UninstallString was not registered (bash not found)"
+    arp_ok=0
+    arp_reason="${arp_reason:+$arp_reason; }bash not found"
+  fi
+  reg_v+=(NoModify NoRepair)
+  reg_t+=(REG_DWORD REG_DWORD)
+  reg_d+=(1 1)
+  local i reg_rc
+  # A precheck failure means the entry cannot be made usable (its icon or uninstaller is not
+  # there): write nothing at all so no partial/broken Add/Remove Programs entry is left behind.
+  if [[ $arp_ok -eq 1 ]]; then
+    # Snapshot an existing key first so a mid-loop failure restores the operator's working
+    # registration instead of deleting it. A missing key ("unable to find") is expected and silent.
+    pre_out=$(reg_run query "$key" 2>&1); pre_rc=$?
+    if [[ $pre_rc -eq 0 ]]; then
+      while IFS= read -r line; do
+        line=${line%$'\r'}
+        if [[ $line =~ ^[[:space:]]+([^[:space:]]+)[[:space:]]+(REG_[A-Z0-9_]+)[[:space:]]+(.*)$ ]]; then
+          pre_names+=("${BASH_REMATCH[1]}")
+          pre_types+=("${BASH_REMATCH[2]}")
+          pre_datas+=("${BASH_REMATCH[3]}")
+        fi
+      done <<< "$pre_out"
+    fi
+    for ((i=0; i<${#reg_v[@]}; i++)); do
+      reg_run add "$key" /v "${reg_v[$i]}" /t "${reg_t[$i]}" /d "${reg_d[$i]}" /f >/dev/null 2>&1
+      reg_rc=$?
+      if [[ $reg_rc -ne 0 ]]; then
+        echo "WARNING: app registration: Add/Remove Programs entry was not registered (reg.exe add ${reg_v[$i]} exit $reg_rc)"
+        if [[ $pre_rc -ne 0 ]]; then
+          # No prior entry: remove the half-written key (only values under this key) so the
+          # NOT-registered summary matches what is left in the registry.
+          reg_run delete "$key" /f >/dev/null 2>&1
+        else
+          # A prior entry existed: restore its values instead of deleting the operator's working
+          # registration. Delete first so stale/extra values from this attempt do not survive.
+          local restore_ok=1 restore_detail="" delete_rc add_rc j
+          reg_run delete "$key" /f >/dev/null 2>&1
+          delete_rc=$?
+          if [[ $delete_rc -ne 0 ]]; then
+            restore_ok=0
+            restore_detail="reg.exe delete exit $delete_rc"
+          else
+            for ((j=0; j<${#pre_names[@]}; j++)); do
+              reg_run add "$key" /v "${pre_names[$j]}" /t "${pre_types[$j]}" /d "${pre_datas[$j]}" /f >/dev/null 2>&1
+              add_rc=$?
+              if [[ $add_rc -ne 0 ]]; then
+                restore_ok=0
+                restore_detail="reg.exe add ${pre_names[$j]} exit $add_rc"
+                break
+              fi
+            done
+          fi
+          if [[ $restore_ok -eq 0 ]]; then
+            echo "WARNING: app registration: rollback could not restore the previous Add/Remove Programs entry ($restore_detail)"
+            arp_reason="${arp_reason:+$arp_reason; }rollback could not restore the previous Add/Remove Programs entry ($restore_detail)"
+          fi
+        fi
+        arp_ok=0
+        arp_reason="${arp_reason:+$arp_reason; }Add/Remove Programs entry was not registered (reg.exe add ${reg_v[$i]} exit $reg_rc)"
+        break
+      fi
+    done
+  fi
+
+  # Shortcuts need a console launcher. The agent profile has none, --no-ui leaves none, and a failed
+  # launcher write leaves none; in each case the ARP entry still stands and no shortcut is invented.
+  if [[ $arp_ok -eq 1 ]] && want_ui && [[ "$PROFILE" != agent ]]; then
+    if [[ ! -f "$BIN_DIR/corral-ui.bat" ]]; then
+      echo "WARNING: app registration: shortcuts were not registered (no corral-ui.bat launcher)"
+      shortcut_reason="no corral-ui.bat launcher"
+    elif cmd_unspellable "$ui_target_w" || cmd_unspellable "$ico_w" || cmd_unspellable "$target_w"; then
+      echo "WARNING: app registration: shortcuts were not registered (a path contains a \" or a %NAME% pair)"
+      shortcut_reason="a path contains a \" or a %NAME% pair"
+    else
+      local ps="" sm_script dk_script sm_rc=0 dk_rc=0 sm_ok=0 dk_ok=0
+      for ps in powershell.exe powershell pwsh.exe pwsh; do
+        if command -v "$ps" >/dev/null 2>&1; then break; fi
+        ps=""
+      done
+      if [[ -z "$ps" ]]; then
+        echo "WARNING: app registration: shortcuts were not registered (PowerShell not found)"
+        shortcut_reason="PowerShell not found"
+      else
+        # Every path literal goes through ps_quote (single-quoted PowerShell string), so spaces, $,
+        # &, % and ' in the install path cannot change the script. Start Menu gets a Corral folder.
+        sm_script="\$d = Join-Path ([Environment]::GetFolderPath('Programs')) 'Corral'; New-Item -ItemType Directory -Force -Path \$d | Out-Null; \$s = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path \$d 'Corral.lnk')); \$s.TargetPath = $(ps_quote "$ui_target_w"); \$s.IconLocation = $(ps_quote "$ico_w"); \$s.WorkingDirectory = $(ps_quote "$target_w"); \$s.Save()"
+        dk_script="\$s = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path ([Environment]::GetFolderPath('Desktop')) 'Corral.lnk')); \$s.TargetPath = $(ps_quote "$ui_target_w"); \$s.IconLocation = $(ps_quote "$ico_w"); \$s.WorkingDirectory = $(ps_quote "$target_w"); \$s.Save()"
+        # Try both independently so a Start Menu failure does not hide whether the desktop shortcut
+        # landed (and a desktop-only failure is reported as only the desktop shortcut).
+        "$ps" -NoProfile -Command "$sm_script" >/dev/null 2>&1
+        sm_rc=$?
+        "$ps" -NoProfile -Command "$dk_script" >/dev/null 2>&1
+        dk_rc=$?
+        [[ $sm_rc -eq 0 ]] && sm_ok=1
+        [[ $dk_rc -eq 0 ]] && dk_ok=1
+        if [[ $sm_ok -eq 0 ]]; then
+          echo "WARNING: app registration: the Start Menu shortcut was not registered (powershell exit $sm_rc)"
+        fi
+        if [[ $dk_ok -eq 0 ]]; then
+          echo "WARNING: app registration: the desktop shortcut was not registered (powershell exit $dk_rc)"
+        fi
+        if [[ $sm_ok -eq 1 && $dk_ok -eq 1 ]]; then
+          shortcuts_ok=1
+        elif [[ $sm_ok -eq 0 && $dk_ok -eq 0 ]]; then
+          if [[ $sm_rc -eq $dk_rc ]]; then
+            shortcut_reason="Start Menu and desktop shortcuts were not registered (powershell exit $sm_rc)"
+          else
+            shortcut_reason="Start Menu and desktop shortcuts were not registered (powershell exit $sm_rc and $dk_rc)"
+          fi
+        elif [[ $sm_ok -eq 0 ]]; then
+          shortcut_reason="Start Menu shortcut was not registered (powershell exit $sm_rc)"
+        else
+          shortcut_reason="desktop shortcut was not registered (powershell exit $dk_rc)"
+        fi
+      fi
+    fi
+  fi
+
+  if [[ $arp_ok -eq 0 ]]; then
+    APP_REG_STATE=failed
+    APP_REG_REASON="$arp_reason"
+  elif [[ $shortcuts_ok -eq 1 ]]; then
+    APP_REG_STATE=both
+  elif [[ -n "$shortcut_reason" ]]; then
+    APP_REG_STATE=arp-shortcuts-failed
+    APP_REG_REASON="$shortcut_reason"
+  else
+    APP_REG_STATE=arp
+  fi
+  return 0
+}
+
+# One line in each Windows closing summary describing what register_windows_app achieved. POSIX
+# summaries never call this (their output stays byte-identical); on a Windows sandbox nothing is
+# registered and the line says so.
+print_app_reg_summary() {
+  case "${APP_REG_STATE:-}" in
+    both) echo "  App registration: Start Menu + desktop shortcuts, Add/Remove Programs entry";;
+    arp) echo "  App registration: Add/Remove Programs entry (no console launcher, so no shortcuts)";;
+    arp-shortcuts-failed) echo "  App registration: Add/Remove Programs entry only (${APP_REG_REASON:-shortcuts were not registered})";;
+    failed) echo "  App registration: NOT registered (${APP_REG_REASON:-unknown})";;
+    *) echo "  App registration: not registered (sandbox install: --home $TARGET_HOME != \$HOME)";;
+  esac
 }
 
 # Append one export line to a shell rc file unless its marker is already there: a re-run never
@@ -2836,10 +3661,14 @@ if [[ $CLIENT_MODE -eq 1 ]]; then
     }
   fi
 
+  suggest_companions
+  register_windows_app
+
   echo
   echo "==> Installed the corral device host to $TARGET_HOME:"
   if [[ $IS_WINDOWS -eq 1 ]]; then
     echo "  CLI + adb wrapper: $BIN_DIR/corral.bat, $BIN_DIR/adb-wrapper.bat"
+    print_app_reg_summary
   else
     echo "  CLI + adb wrapper: $BIN_DIR/corral, $BIN_DIR/adb"
   fi
@@ -2909,11 +3738,15 @@ if [[ $PROFILE == monitor ]]; then
       > "$TARGET_HOME/.config/corral/url" \
       || { echo "ERROR: cannot write $TARGET_HOME/.config/corral/url." >&2; exit 1; }
   fi
+  suggest_companions
+  register_windows_app
+
   echo
   echo "==> Installed the corral monitor to $TARGET_HOME:"
   if [[ $IS_WINDOWS -eq 1 ]]; then
     echo "  console jar: $CORRAL_HOME/corral-ui-all.jar"
-    echo "  console launcher: ~/bin/corral-ui.bat (runs the installed jar with the detected JDK; no Start Menu entry)"
+    echo "  console launcher: ~/bin/corral-ui.bat (runs the installed jar with the detected JDK)"
+    print_app_reg_summary
   else
     echo "  console: $BIN_DIR/corral-ui (jar in $CORRAL_HOME)"
   fi
@@ -3125,6 +3958,8 @@ ADB_LINE="export CORRAL_REAL_ADB=\"$ADB\""
 write_shell_exports
 service_activate
 
+suggest_companions
+register_windows_app
 
 if [[ $IS_WINDOWS -eq 1 ]]; then
   echo
@@ -3231,6 +4066,7 @@ if [[ $IS_WINDOWS -eq 1 ]]; then
       fi
       ;;
   esac
+  print_app_reg_summary
   echo "NOT done on Windows:"
   echo "  - no POSIX corral/adb shim (an extensionless 'adb' on the Windows PATH would shadow the real adb.exe)"
   echo "  - no systemd unit and no systemctl call (a per-user Scheduled Task runs the daemon instead)"
@@ -3239,7 +4075,7 @@ if [[ $IS_WINDOWS -eq 1 ]]; then
       echo "  - no corral-ui.bat launcher (it was NOT written; see the error above)"
       echo "    start the console instead: \"$JAVA_BIN\" -jar \"$CORRAL_HOME/corral-ui-all.jar\""
     else
-      echo "  - no POSIX corral-ui shim, no app-grid launcher and no Start Menu entry"
+      echo "  - no POSIX corral-ui shim and no app-grid launcher"
       echo "    (the Windows console launcher is ~/bin/corral-ui.bat)"
     fi
   else

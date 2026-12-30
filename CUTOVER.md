@@ -24,6 +24,8 @@ knowledge of the project.
 - JDK 17 or newer.
 - A working Android SDK with `platform-tools/adb`.
 - Optional: `scrcpy`, for the console's read-only live view.
+- Optional companions (scrcpy, Tailscale, udev rules, jq and hints) are offered after a
+  successful install; see [Companion tools](#companion-tools).
 
 ### Windows
 
@@ -47,11 +49,13 @@ token and no URL (the console reads the URL from `~/.config/corral/url`). `start
 forward stdin: the monitor-token handoff pipes directly into the pinned javaw binary (see
 the preset example). A moved or upgraded JDK needs a re-run of `install.sh`. Like the
 `.bat` twins, an unchanged `corral-ui.bat` is never rewritten (byte-identical ⇒ no write),
-and a path with a `"` or a `%NAME%` pair is refused rather than mangled. No Start Menu or
-desktop entry is created on Windows in this release: run `corral-ui.bat` from
-`cmd.exe`/PowerShell, or pin it yourself. Uninstall removes the launcher only while it
-carries the installer's marker; a hand-edited `corral-ui.bat` survives and is named under
-"Left alone". Real `cmd.exe` launch of the interactive launcher (double-click) remains
+and a path with a `"` or a `%NAME%` pair is refused rather than mangled. Every non-sandbox
+Windows install also registers the per-user Add/Remove Programs entry, and when this
+launcher exists the installer adds Start Menu and desktop shortcuts; see
+[Windows app registration](#windows-app-registration). Uninstall removes the launcher only
+while it carries the installer's marker; a hand-edited `corral-ui.bat` survives and is named
+under "Left alone", and the registration and owned shortcuts follow the ownership rules in
+that section. Real `cmd.exe` launch of the interactive launcher (double-click) remains
 staging-only evidence on a real Windows box; the direct javaw monitor-token handoff is
 covered by the suite's runtime row.
 
@@ -105,6 +109,73 @@ install also considers its own, so the outer uninstall ends and deletes it.
 It also stops the inner daemon's `javaw.exe` (or `java.exe`), because the process check has the
 same under-root rule. If you keep two installs in one tree,
 uninstall the inner one first, or register the inner one's task elsewhere.
+
+### Windows app registration
+
+On Windows every non-sandbox install (profiles `both`, `agent` and `monitor`) registers
+Corral as a per-user app in the current user's registry hive, `HKCU`, with no elevation
+and no administrator prompt. The Add/Remove Programs entry lives at
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Corral` and carries:
+
+- `DisplayName`: `Corral` (DN-1)
+- `Publisher`: `ciszkin` (DN-1)
+- `DisplayIcon`: `<home>\.corral\corral.ico`
+- `InstallLocation`: `<home>`
+- `UninstallString`: `"<bash.exe>" "<home>\.corral\install.sh" --uninstall`; `<bash.exe>` is the
+  bash executable the installer resolved with `command -v bash`, rendered as a Windows path
+  (commonly `C:\Program Files\Git\usr\bin\bash.exe`)
+- `NoModify` and `NoRepair` (REG_DWORD 1): Add/Remove Programs shows no Modify or Repair
+  buttons; updates go through `install.sh` (re-run it, or `corral update --apply` where
+  available)
+
+The installer copies `corral.ico` and `install.sh` into `<home>\.corral`; `DisplayIcon`
+and the uninstall command point at those installed copies.
+
+Start Menu and desktop shortcuts are created only when a console launcher exists: the
+`monitor` and `both` profiles with the UI (`want_ui`, and the profile is not `agent`). They
+are `Corral\Corral.lnk` in the Start Menu (folder `Corral`) and `Corral.lnk` on the
+desktop, and they target `<home>\bin\corral-ui.bat` with the icon at
+`<home>\.corral\corral.ico` and working directory `<home>`. The `agent` profile has no
+console launcher, so it gets the Add/Remove Programs entry and no shortcuts (DN-3).
+
+**Uninstall from Add/Remove Programs (DN-2).** `UninstallString` runs the core uninstaller,
+`install.sh --uninstall` (the full uninstall), which also removes the registration and the
+owned shortcuts. Known accepted edge: an Add/Remove Programs uninstall removes
+`<home>\.corral` while bash is still executing `~/.corral/install.sh`, so that one file
+can be left behind. A copy-to-temp uninstaller is future polish, not built now.
+
+**Ownership on uninstall.** Unregistration removes only what this install root can be
+shown to own. The Add/Remove Programs key is deleted only when its `DisplayIcon` equals
+this root's `corral.ico` or its `UninstallString` names this install root's `install.sh`;
+a foreign or unreadable entry is left in place and named under `Left in place`. A
+shortcut is removed only after a PowerShell read shows its `TargetPath` is this root's
+`bin\corral-ui.bat`; foreign or unreadable shortcuts are left in place and named, the
+Start Menu `Corral` folder is removed only when it is empty, and with no PowerShell
+available the shortcuts are left in place and named. Companion tools are never touched by
+uninstall.
+
+**Sandboxes and failures.** A sandbox install (`--home DIR` different from `$HOME`)
+registers nothing and creates no shortcuts: no registry or shortcut writes happen in a
+sandbox or in the test suite. A missing or uncopied `corral.ico` or `install.sh`, a
+`reg.exe` failure, or a PowerShell failure prints a `WARNING: app registration: ...`
+line and never changes the install exit code. A missing or failed copy of `corral.ico`
+or `install.sh` makes the closing summary report `NOT registered (...)` and creates no
+shortcuts; a shortcut creation failure names exactly the shortcut that failed (`the Start Menu
+shortcut was not registered` or `the desktop shortcut was not registered`, with both named
+only when both failed); when no shortcut was attempted the reason names the cause instead
+(`no corral-ui.bat launcher`, a path with a `"` or a `%NAME%` pair, or `PowerShell not found`).
+The closing summary carries an `App registration: ...` line:
+
+- `App registration: Start Menu + desktop shortcuts, Add/Remove Programs entry` when both landed;
+- `App registration: Add/Remove Programs entry (no console launcher, so no shortcuts)` for the
+  `agent` profile or a `--no-ui` install;
+- `App registration: Add/Remove Programs entry only (...)` when a shortcut could not be registered:
+  on a failed PowerShell create the parenthesised reason names the Start Menu shortcut, the desktop shortcut, or both (for
+  example `desktop shortcut was not registered (powershell exit 1)`); otherwise it names the
+  cause (`no corral-ui.bat launcher`, an unspellable path, or `PowerShell not found`);
+- `App registration: NOT registered (...)` on a failure, including when `corral.ico` or
+  `install.sh` could not be copied into `~/.corral`;
+- `App registration: not registered (sandbox install: --home DIR != $HOME)` in a sandbox.
 
 ## Install
 
@@ -168,7 +239,9 @@ re-run. It:
   symlink is not available; if neither can be made the installer prints the one command to run;
 - optionally installs the desktop console with `--ui` (the default when a
   `corral-ui-all.jar` is present) or `--no-ui`; on Windows the console gets the generated
-  `~/bin/corral-ui.bat` launcher (no Start Menu or desktop entry in this release).
+  `~/bin/corral-ui.bat` launcher, plus Start Menu and desktop shortcuts and the per-user
+  Add/Remove Programs entry (see
+  [Windows app registration](#windows-app-registration)).
 
 The installer's own flags: `--java PATH`, `--adb PATH`, `--jar PATH`, `--ui` / `--no-ui`,
 `--client` / `--url URL` (a device host — see
@@ -325,6 +398,136 @@ expose the daemon (see [SECURITY.md](SECURITY.md) and README, *Remote monitor ov
 is a fail-fast tripwire, not a built-in listener: the daemon refuses at startup, naming the
 missing access file first when rule+monitor tokens are absent, and otherwise naming the
 loopback-plus-terminator path because the pinned Ktor CIO engine has no HTTPS.
+
+## Companion tools
+
+Corral works without any of these tools. After a successful core install the
+installer offers the optional companion tools below for this host: a convenience
+list, not a dependency, and the core install is already complete before the
+block runs.
+
+| companion | what it gives the operator | tier | Windows | Linux |
+|---|---|---|---|---|
+| scrcpy | console live view | recommended | winget `Genymobile.scrcpy` (choco `scrcpy`) | apt `scrcpy` |
+| Tailscale | remote access to the lab over a private tailnet | recommended | winget `Tailscale.Tailscale` (choco `tailscale`) | apt `tailscale` where the distro has it, else the official script (below) |
+| Android udev rules | USB device access without root (needed on Linux for USB devices) | recommended | not applicable (Linux only) | apt `android-sdk-platform-tools-common` |
+| jq | JSON for scripts | optional | winget `jqlang.jq` (choco `jq`) | apt `jq` |
+| OpenSSH server | remote shell into the lab box (hint only) | optional | Windows optional feature `OpenSSH.Server` | `sudo apt-get install -y openssh-server` |
+| emulator acceleration | faster emulators (KVM on Linux, Windows Hypervisor Platform) | optional | Turn Windows features on: Windows Hypervisor Platform | install KVM (`/dev/kvm`) and join the `kvm` group |
+
+`recommended` tools are the ones most labs want; `optional` ones are
+conveniences. OpenSSH server and emulator acceleration are hint only: they are
+listed with their manual command and never get a package-manager install
+command.
+
+### When it runs and when it is skipped
+
+The block runs after a successful core install, once the core install has
+finished and before the closing summary. It is skipped on `--uninstall`, in a
+sandbox (`--home DIR` different from `$HOME`), after an INCOMPLETE core install
+(a jar or launcher could not be replaced), and with `--no-suggest`.
+An `--answers-file` run is unattended: it prints companion hints only and never
+prompts for companions, even when stdin and stdout are a TTY (companion answers
+are never read from an answers file).
+
+### Flags and defaults
+
+- `--suggest-tools`: offer optional companion tools after a successful install;
+  default: prompt on a TTY, hints otherwise.
+- `--no-suggest`: no companion suggestions or hints.
+- `--answers-file FILE`: unattended; companion hints only, never a companion
+  prompt.
+- With neither flag, the default is auto: when stdin and stdout are both a TTY
+  the installer shows a numbered selection and then the exact-command
+  confirmation; in a non-TTY or unattended run (CI, pipes, a scheduled task) it
+  prints hints only, naming each missing tool, its tier and its manual command.
+
+### Safety rules
+
+- **No silent installs.** A companion is installed only after you type a
+  selection (numbers or `all`) AND answer `y`/`yes` at the exact-command
+  confirmation `Install these N tools? [y/N]`. An empty Enter, EOF, an invalid
+  selection or a decline installs nothing; `--suggest-tools` in a non-TTY run is
+  hints only. Companion answers are never read from an answers file.
+- **No third-party repo or key without saying so.** Such a repository or signing
+  key is named before it runs: for Linux Tailscale without a distro package the
+  exact command is `curl -fsSL https://tailscale.com/install.sh | sh`, and the
+  confirmation note says it runs that script and adds the `pkgs.tailscale.com`
+  apt repository and signing key.
+- **No upgrades.** The block never upgrades a tool that is already present; a
+  present tool is not listed.
+- **No removal.** `--uninstall` does not remove companion tools;
+  companions installed through this block stay on the host. Uninstall
+  removes only what Corral itself installed.
+- **Failures keep the core install.** A companion install that fails prints
+  `NOT installed: <id> - <manual command>` and lists the manual command again
+  under `Install manually later:`. A failing download in the Tailscale
+  official-script pipeline (`curl ... | sh`) is a failure too: the command runs
+  with `pipefail`, so a failed download prints `NOT installed` and the manual
+  fallback rather than counting as installed. On Windows choco needs
+  elevation: a choco failure prints the elevated choco command
+  (`choco install -y <id> (run it from an elevated prompt)`), never a winget
+  command, and the manual list shows the elevated choco commands for the
+  selectable tools. It never changes the core exit code and never produces an
+  `Install INCOMPLETE` result.
+
+### Next steps after an install
+
+After a companion installs successfully the block prints next-step commands and
+hints only; it never runs them (nothing is executed beyond the confirmed install
+commands). Installing the Linux udev rules prints a replug hint and
+`sudo udevadm control --reload-rules`. Installing Linux Tailscale prints
+`sudo tailscale up`. Installing any Windows tool through winget or choco prints
+a hint to open a new shell so WinGet Links and PATH see the new tools (the
+console finds scrcpy on a fresh shell). Linux scrcpy and jq are on PATH
+immediately and need no next step. A declined or failed install prints no next
+step for that tool.
+
+### `sudo` on Linux
+
+On Linux an accepted apt companion install runs `sudo apt-get install -y <pkg>`.
+The exact command, including `sudo`, is shown at the confirmation.
+`sudo` reads its own password (the installer never reads or stores one);
+when `sudo` is missing or the password is refused, the tool is reported
+`NOT installed: ...` with its manual command and the install continues.
+Windows never uses `sudo`.
+
+### Manual commands
+
+Windows (winget, with choco as a fallback):
+
+```powershell
+winget install -e --id Genymobile.scrcpy
+winget install -e --id Tailscale.Tailscale
+winget install -e --id jqlang.jq
+choco install -y scrcpy
+choco install -y tailscale
+choco install -y jq
+Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0
+```
+
+When choco is the detected source (winget absent or broken), the manual
+fallback and failure lines name the elevated choco command
+(`choco install -y <id>` with `run it from an elevated prompt`) instead of the
+winget lines, because choco needs elevation.
+
+Linux (apt; the Tailscale line is only for a distro that carries the package):
+
+```sh
+sudo apt-get install -y scrcpy
+sudo apt-get install -y tailscale
+curl -fsSL https://tailscale.com/install.sh | sh
+sudo apt-get install -y android-sdk-platform-tools-common
+sudo apt-get install -y jq
+sudo apt-get install -y openssh-server
+```
+
+The official Tailscale script `curl -fsSL https://tailscale.com/install.sh | sh`
+adds the `pkgs.tailscale.com` apt repository and signing key. `adb` and
+`platform-tools` are not companions: the Android SDK's `platform-tools/adb`
+stays a preflight concern of the core install (see [Requirements](#requirements)
+and the `--adb PATH` / `--no-sdk-shim` flags under [Install](#install)). Every
+hint and offer ends with `Docs: CUTOVER.md#companion-tools`.
 
 ## Demo
 
@@ -1395,7 +1598,12 @@ foreign or unreadable task is left alone), stops only daemon processes whose `-j
 install root, removes its marker-guarded `~/bin/corral-daemon.bat`, never calls `systemctl` and
 never removes a systemd unit. On Windows the sweep also removes the marker-guarded
 `~/bin/corral-ui.bat` console launcher; a hand-edited launcher without the marker is left alone
-and named, and POSIX uninstall never touches a `.bat`. Profile-scoped uninstall keeps row 108's
+and named, and POSIX uninstall never touches a `.bat`. It also removes the Add/Remove Programs entry
+and the Start Menu/desktop shortcuts this install root owns (see
+[Windows app registration](#windows-app-registration)): the HKCU entry is deleted only when its
+`DisplayIcon` or `UninstallString` names this install root, and a shortcut only after a
+PowerShell read shows its `TargetPath` is this root's `bin\corral-ui.bat`; foreign or unreadable
+pieces are left in place and named, and companions are never touched. Profile-scoped uninstall keeps row 108's
 scope: `--uninstall --profile agent` and `--uninstall --profile monitor` remove only that
 profile's artifacts and leave a coexisting host's unit/Scheduled Task, `daemon.env`, access file
 and daemon jar byte-identical (`--profile monitor` removes the console jar, `corral-ui.bat`,

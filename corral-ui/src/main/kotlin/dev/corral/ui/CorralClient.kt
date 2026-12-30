@@ -10,6 +10,7 @@ import dev.corral.ui.data.ConfigErrors
 import dev.corral.ui.data.ConfigResponse
 import dev.corral.ui.data.ConfigRules
 import dev.corral.ui.data.DoctorResponse
+import dev.corral.ui.data.EnrollmentInfo
 import dev.corral.ui.data.MachineInfo
 import dev.corral.ui.data.PutConfigRequest
 import dev.corral.ui.data.PutConfigResponse
@@ -65,6 +66,10 @@ import java.nio.file.Path
 )
 
 @Serializable private data class MachineErrorBody(val error: String)
+
+@Serializable private data class EnrollmentApproveBody(val role: String)
+
+@Serializable private class EmptyEnrollmentBody
 
 /** The `/api/whoami` payload the console maps into [Capabilities]. Unknown fields are ignored. */
 @Serializable internal data class WhoamiPayload(
@@ -229,6 +234,32 @@ class CorralClient internal constructor(
 
     override suspend fun removeMachine(name: String): Result<Unit> = try {
         http.delete("$baseUrl/api/machines/${name.encodeURLParameter()}")
+        Result.success(Unit)
+    } catch (e: ClientRequestException) {
+        e.asMachineApiFailure()
+    }
+
+    override suspend fun enrollmentRequests(): List<EnrollmentInfo> = try {
+        http.get("$baseUrl/api/enroll/requests").body()
+    } catch (e: ClientRequestException) {
+        e.asMachineApiFailure().getOrThrow()
+    }
+
+    override suspend fun approveEnrollment(requestId: String, role: String): Result<Unit> = try {
+        http.post("$baseUrl/api/enroll/requests/${requestId.encodeURLParameter()}/approve") {
+            contentType(ContentType.Application.Json)
+            setBody(EnrollmentApproveBody(role))
+        }
+        Result.success(Unit)
+    } catch (e: ClientRequestException) {
+        e.asMachineApiFailure()
+    }
+
+    override suspend fun rejectEnrollment(requestId: String): Result<Unit> = try {
+        http.post("$baseUrl/api/enroll/requests/${requestId.encodeURLParameter()}/reject") {
+            contentType(ContentType.Application.Json)
+            setBody(EmptyEnrollmentBody())
+        }
         Result.success(Unit)
     } catch (e: ClientRequestException) {
         e.asMachineApiFailure()

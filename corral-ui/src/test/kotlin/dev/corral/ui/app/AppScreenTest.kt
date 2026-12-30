@@ -287,6 +287,39 @@ class AppScreenTest {
             "the Settings copy of the record consent is role-gated too")
     }
 
+    /**
+     * Phase-2 enrollment refresh loop: one LaunchedEffect, keyed by connected + effective
+     * canManageMachines, delaying 2 s between RefreshEnrollmentRequests intents so ConfigIntent.Load
+     * remains the first fetch and a MONITOR or disconnected session runs no loop at all.
+     */
+    @Test fun enrollmentRefreshLoopIsKeyedByConnectedAndEffectiveMachineAdminCapability() {
+        val file = Path.of("src/main/kotlin/dev/corral/ui/app/AppScreen.kt").toFile().readText()
+        val intentIdx = file.indexOf("ConfigIntent.RefreshEnrollmentRequests")
+        assertTrue(intentIdx >= 0, "AppScreen must send ConfigIntent.RefreshEnrollmentRequests")
+        assertEquals(intentIdx, file.lastIndexOf("ConfigIntent.RefreshEnrollmentRequests"),
+            "exactly one enrollment refresh loop in AppScreen")
+
+        val effectStart = file.lastIndexOf("LaunchedEffect(", intentIdx)
+        assertTrue(effectStart >= 0, "RefreshEnrollmentRequests must be driven from a LaunchedEffect")
+        val headerEnd = file.indexOf(") {", effectStart)
+        assertTrue(headerEnd in (effectStart + 1) until intentIdx, "effect header precedes its body")
+        val effectEnd = file.indexOf("\n    }", intentIdx)
+        assertTrue(effectEnd > intentIdx)
+        val header = file.substring(effectStart, headerEnd)
+        val body = file.substring(headerEnd, effectEnd)
+
+        assertTrue(header.contains("Connection.Connected"), "effect keyed by connected state: $header")
+        assertTrue(header.contains("configState.capabilities.canManageMachines"),
+            "effect keyed by effective canManageMachines: $header")
+        assertTrue(body.contains("Connection.Connected") && body.contains("configState.capabilities.canManageMachines"),
+            "loop body guards on connected and effective canManageMachines: $body")
+
+        val delayIdx = body.indexOf("delay(2000)")
+        val sendIdx = body.indexOf("config.onIntent(ConfigIntent.RefreshEnrollmentRequests)")
+        assertTrue(delayIdx >= 0, "loop delays 2000 ms: $body")
+        assertTrue(sendIdx > delayIdx, "the loop delays 2 s before refreshing; Load does the first fetch: $body")
+    }
+
     @Test fun updatePillOnlyRendersWhenAnUpdateIsAvailable() {
         assertNull(updatePillVersion(null))
         assertNull(updatePillVersion(UpdateInfo(currentVersion = "1.0.0", state = UpdateState.DISABLED)))

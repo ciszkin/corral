@@ -95,7 +95,7 @@ fun unusableEnvCorralUrl(env: Map<String, String>): String? =
     env[CORRAL_URL_KEY]?.takeIf { it.isNotBlank() }?.takeIf { usableCorralUrl(it) == null }
 
 /** The scheme-defaulted form when it is usable, or null. */
-private fun usableCorralUrl(value: String): String? =
+internal fun usableCorralUrl(value: String): String? =
     value.withDefaultScheme().takeIf { it.hasUsableAuthority() }
 
 /** A bare `host:port` record would make every request URL unparseable — default the scheme. */

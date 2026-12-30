@@ -54,7 +54,8 @@ fun MachinesSection(
     Column(Modifier.fillMaxWidth()) {
         SectionHeader(Icons.Server, "Machines", expanded, onToggle) {
             CorralPill(
-                text = "${state.machines.size} whitelisted",
+                text = "${state.machines.size} whitelisted" +
+                    if (state.enrollmentRequests.isEmpty()) "" else " - ${state.enrollmentRequests.size} pending",
                 container = colors.containerHigh,
                 content = colors.onSurfaceVariant,
             )
@@ -80,6 +81,7 @@ fun MachinesSection(
             )
             Spacer(Modifier.size(Dimens.space8))
         }
+        EnrollmentRequestsSection(state, onConfigIntent)
         if (state.machines.isEmpty()) {
             Text(
                 "No whitelisted machines yet.",
@@ -233,7 +235,7 @@ private fun AddMachineForm(onConfigIntent: (ConfigIntent) -> Unit) {
 }
 
 @Composable
-private fun RolePicker(selected: String, onSelect: (String) -> Unit) {
+fun RolePicker(selected: String, onSelect: (String) -> Unit) {
     val colors = LocalExtendedColors.current
     Row(
         Modifier.clip(RoundedCornerShape(Dimens.radiusPill))

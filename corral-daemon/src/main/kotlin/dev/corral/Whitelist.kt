@@ -68,6 +68,28 @@ object Whitelist {
     /** The trimmed note [raw] normalizes to, or null when [noteError] rejects it. */
     fun normalizeNote(raw: String): String? = if (noteError(raw) == null) raw.trim() else null
 
+    private const val MAX_HOSTNAME_LENGTH = 253
+
+    /**
+     * Why [raw] cannot be stored as enrollment metadata, or null when it can. Hostnames are
+     * trimmed and written verbatim to a single `CORRAL_MACHINE_HOSTNAME=VALUE` line, so blank
+     * text, more than 253 characters, control characters, `#` and a matching
+     * surrounding quote pair would be corrupted by the tolerant reload grammar in [readValues].
+     */
+    fun hostnameError(raw: String): String? {
+        if (raw.hasControlChars()) return "hostname must not contain control characters"
+        val hostname = raw.trim()
+        if (hostname.isEmpty()) return "hostname must not be blank"
+        if (hostname.length > MAX_HOSTNAME_LENGTH) return "hostname must be at most $MAX_HOSTNAME_LENGTH characters"
+        if (hostname.contains('#')) return "hostname must not contain '#'"
+        if (hostname.length >= 2 && hostname.first() == hostname.last() && (hostname.first() == '"' || hostname.first() == '\''))
+            return "hostname must not be wrapped in matching quotes"
+        return null
+    }
+
+    /** The trimmed hostname [raw] normalizes to, or null when [hostnameError] rejects it. */
+    fun normalizeHostname(raw: String): String? = if (hostnameError(raw) == null) raw.trim() else null
+
     /**
      * Normalize an IP literal to [InetAddress.hostAddress] form, or null when [raw] is not an
      * IPv4/IPv6 literal. Never performs a DNS lookup: the literal shape is fully validated first.

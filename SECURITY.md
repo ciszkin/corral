@@ -361,6 +361,114 @@ the access file remains generation-wide: it revokes every session bound to the
 old token generation, as before. `whitelist.d` holds no secrets, only
 metadata, but it grants authority, so protect it like the access file.
 
+### Machine enrollment (credential-free requests)
+
+In token mode a machine that holds no token can ask a rule operator to add it
+to `whitelist.d` without being handed a token. Enrollment never mints, returns
+or delivers a credential: the only durable output is the daemon-side
+`whitelist.d/<name>` metadata file written by an approval. It is available
+only in token mode; every enrollment route answers `409` in legacy-local mode
+(no access file) and in demo mode.
+
+**Two public route shapes; rule-only administration.** The access gate opens
+exactly two public route shapes (matched by exact method and path segments,
+never a public route prefix): `POST /api/enroll/requests` (create a request)
+and `GET /api/enroll/requests/{requestId}` (poll one request's status, where
+`<requestId>` is a non-empty segment). A trailing slash, an empty id or a
+sibling path such as `/api/enroll` does not qualify. Create answers `201` with
+`{"requestId","status":"pending","pendingExpiresAt"}` (no secret field of any
+kind), or `400` for invalid name, role, hostname, note or JSON, `415` for a
+non-JSON Content-Type on a non-empty body, `409` for a conflicting or
+non-token-mode request, and `429` when a cap or rate limit is hit. Status poll
+answers `200` with `{"status":"pending"|"approved"|"rejected","name","role"}`
+(`role` is the approved role once approved, the requested role otherwise) and
+the single common `404` body `{"status":"expired","name":null,"role":null}` for
+expired, purged and unknown ids alike, so id probing reveals nothing extra.
+Rule-only administration stays behind `machine:admin` (rule tokens and `rule`
+whitelist machines): collection `GET /api/enroll/requests` (pending cards
+oldest first with socket `sourceIp`, `name`, `hostname`, requested `role`,
+`note`, `ageSeconds` and `pendingExpiresAt`), `POST .../{id}/approve` and
+`POST .../{id}/reject` all require a rule principal and are never public.
+Approve and reject accept an empty body without Content-Type, apply the same
+`415`/`400` body rules otherwise, and ignore unknown JSON keys. Approve with
+an empty body, `{}` or `{"role":null}` selects `monitor`;
+`{"role":"rule"}` explicitly selects `rule`; any other role answers `400` and
+leaves the request pending. Reject writes no file and answers `200` with
+`"status":"rejected"`. Approving or rejecting an unknown or non-pending id
+answers `404`.
+
+**Socket-only source and loopback refusal.** Identity comes only from the
+connection's socket peer address (`AccessControl.sourceAddressOf`, the TCP
+remote address). `X-Forwarded-For` and other forwarding headers are never
+read; a body `ip` field, `hostname` and DNS lookups are never used to choose
+or match the source address. The rule is simply that loopback cannot enroll:
+`127.0.0.0/8` and `::1` sources are refused at request time with `400`, just
+as loopback never matches a whitelist entry.
+
+**Self-reported metadata and non-authorizing request ID.** The requested
+`name`, `hostname` and `note` are self-reported text supplied by the
+unauthenticated caller. `hostname` is stored only as informational
+`CORRAL_MACHINE_HOSTNAME` metadata and is never matched. The `role` in a
+request is only a request; the operator's approve call chooses the role.
+`requestId` is 128 bits of `SecureRandom` rendered as 32 lowercase hex
+characters. It is a poll and administration handle only, and is explicitly
+not an authorization credential. Holding it allows polling that one
+non-secret status and nothing else; it cannot approve a request or
+authenticate a later API call.
+
+**Bounds, in-memory restart loss and conflict safety.** A pending request has
+a 10-minute TTL (`pendingExpiresAt`); approved and rejected records stay
+pollable for 10 minutes after their transition and are then purged. Expiry
+and purge are a lazy sweep on access, not a background reaper. Limits per
+source IP and globally: at most 3 pending requests per source IP, 20 pending
+globally, and 5 successfully created requests per 10 minutes per source IP.
+Hitting any limit answers `429` with an integer `Retry-After` header (seconds
+to wait) and `retryAfterSeconds` in the body. Notes and hostnames are length
+and character bounded (note at most 512 characters; hostname at most 253;
+neither allows control characters, `#` or matching surrounding quotes).
+Enrollment request bodies on create, approve and reject are size-capped at
+8 KiB, and oversized bodies are refused with `413` before any parsing or
+state change. Queue and rate history are memory-only: a daemon restart drops
+every pending request and the rate history, while approved `whitelist.d` files
+on disk are untouched. Agents still polling a dropped request get `404` and must run
+`corral enroll` again. Approval writes only through `Whitelist.write` after
+re-checking duplicates, never as an upsert: if the requested name (also a
+pending duplicate name at create time) or the captured IP already exists in
+`whitelist.d` (even disabled), create answers `409`, and if one was added
+meanwhile before approval, approve answers `409`, leaves existing entries
+unchanged and keeps the request pending.
+
+**What enrollment changes in the threat model.** Because create and status
+poll are tokenless, anyone who can open a TCP connection to a non-loopback
+listener can place a pending card in front of the operator and keep retrying
+within the 3/20/5-per-10-minute caps. They cannot choose another source IP on
+a direct tailnet link, cannot enroll loopback, cannot overwrite or disable an
+existing entry, cannot self-approve or learn any token, and cannot escalate
+past the approved role. The real risk is operator deception, not protocol
+forgery: `name`, `hostname`, `note` and a requested `rule` role are
+self-reported and can impersonate a trusted machine's naming pattern or
+plead for `rule`. The console therefore labels the hostname self-reported,
+unverified, shows the socket IP as the identity, defaults Approve to
+`monitor` and keeps the `rule` second confirmation. Before approving, check
+the socket IP against the tailnet's own node identity (`tailscale status` or
+the admin console), not the claimed hostname. Restrict reachability with
+tailnet ACLs and host firewall rules and bind the daemon to its tailnet
+address (`CORRAL_BIND`), as for the whitelist itself.
+
+**Direct tailnet source identity is required.** The same dependencies as
+phase-1 matching apply, plus one enrollment-specific hazard: capture happens
+before approval. On a direct tailnet link (WireGuard cryptokey routing, daemon
+bound to its tailnet address, operator-controlled ACLs, no proxy, TLS
+terminator, NAT, port forward or subnet router in between) the socket peer IP
+is the peer's own tailnet IP. Behind a loopback proxy or terminator, sources
+are loopback and loopback cannot enroll. Behind a non-loopback NAT, port
+forward or proxy, every client shares the middlebox's source IP, so approving
+one request would whitelist that middlebox address for everyone behind it.
+A valid bearer still takes precedence over any whitelist match, so
+deployments behind a proxy, TLS terminator, NAT/port forward or subnet
+router must keep bearer tokens and must not use enrollment. The `tailscale serve`
+proxy remains blocked by the `Host` guard; bind the daemon directly instead.
+
 ## The demo is a simulation
 
 `corral demo` runs a second, local daemon whose pool, screenshots and emulator host are simulated

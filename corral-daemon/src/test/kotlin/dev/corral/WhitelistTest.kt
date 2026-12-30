@@ -234,6 +234,35 @@ class WhitelistTest {
         assertNotEquals(afterSecond, afterRemove)
     }
 
+    @Test fun hostnameErrorRejectsAmbiguousTextAndNormalizeTrims() {
+        assertNull(Whitelist.hostnameError("agent-1.tailnet"))
+        assertNull(Whitelist.hostnameError(" agent-1.tailnet "))
+        assertNull(Whitelist.hostnameError("h".repeat(253)))
+        assertNull(Whitelist.hostnameError("\"host"))
+        assertNull(Whitelist.hostnameError("host'"))
+        assertEquals("agent-1.tailnet", Whitelist.normalizeHostname(" agent-1.tailnet "))
+        assertEquals("agent-1.tailnet", Whitelist.normalizeHostname("agent-1.tailnet"))
+        assertNotNull(Whitelist.hostnameError(""))
+        assertNotNull(Whitelist.hostnameError("   "))
+        assertEquals(
+            "hostname must not be blank",
+            Whitelist.hostnameError("   "),
+        )
+        assertEquals("hostname must be at most 253 characters", Whitelist.hostnameError("h".repeat(254)))
+        assertEquals("hostname must not contain control characters", Whitelist.hostnameError("host\nname"))
+        assertEquals("hostname must not contain control characters", Whitelist.hostnameError("ho\u007Fst"))
+        assertEquals("hostname must not contain '#'", Whitelist.hostnameError("host#tag"))
+        assertEquals("hostname must not contain '#'", Whitelist.hostnameError("#host"))
+        assertEquals("hostname must not be wrapped in matching quotes", Whitelist.hostnameError("\"host\""))
+        assertEquals("hostname must not be wrapped in matching quotes", Whitelist.hostnameError("'host'"))
+        assertNull(Whitelist.normalizeHostname("host#tag"))
+    }
+
+    @Test fun writtenHostnameRoundTripsThroughReload() {
+        Whitelist.write(dir, entry(hostname = "agent-1.tailnet"))
+        assertEquals("agent-1.tailnet", Whitelist.load(dir).getValue("agent-1").hostname)
+    }
+
     @Test fun defaultDirHonorsSystemPropertyOverride() {
         val previous = System.getProperty("corral.whitelist.dir")
         try {

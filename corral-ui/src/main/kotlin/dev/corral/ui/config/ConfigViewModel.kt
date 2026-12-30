@@ -56,6 +56,7 @@ class ConfigViewModel(
     private sealed interface PendingRuleChange {
         data class Add(val machine: MachineInfo) : PendingRuleChange
         data class SetRole(val name: String) : PendingRuleChange
+        data class EnrollmentRule(val requestId: String) : PendingRuleChange
     }
 
     private var pendingRuleChange: PendingRuleChange? = null
@@ -95,6 +96,11 @@ class ConfigViewModel(
             is ConfigIntent.RemoveMachine -> if (capabilitiesNow().canManageMachines) removeMachine(intent.name)
             ConfigIntent.ConfirmRuleChange -> if (capabilitiesNow().canManageMachines) confirmRuleChange()
             ConfigIntent.DismissRuleChange -> dismissRuleChange()
+            ConfigIntent.RefreshEnrollmentRequests -> if (capabilitiesNow().canManageMachines) {
+                refreshEnrollmentRequestsNow()
+            }
+            is ConfigIntent.ApproveEnrollment -> if (capabilitiesNow().canManageMachines) approveEnrollment(intent)
+            is ConfigIntent.RejectEnrollment -> if (capabilitiesNow().canManageMachines) rejectEnrollment(intent.requestId)
         }
     }
 
@@ -135,8 +141,11 @@ class ConfigViewModel(
             } catch (_: Exception) {
                 reduceState { copy(loadFailed = true) }
             }
-            // Machines are a rule-console surface; a failure here never fails the config load.
-            if (state.value.capabilities.canManageMachines) refreshMachines(api)
+            // Machines and enrollment cards are rule-console surfaces; failures never fail the config load.
+            if (state.value.capabilities.canManageMachines) {
+                refreshMachines(api)
+                refreshEnrollmentRequests(api)
+            }
             // the check is automatic: populate the update section from the daemon's cached result
             refreshUpdate(api, force = false)
         }
@@ -205,6 +214,8 @@ class ConfigViewModel(
             }
             is PendingRuleChange.SetRole ->
                 runMachineChange { api -> api.setMachine(pending.name, role = "rule") }
+            is PendingRuleChange.EnrollmentRule ->
+                runEnrollmentChange { api -> api.approveEnrollment(pending.requestId, "rule") }
             null -> Unit
         }
     }
@@ -231,6 +242,70 @@ class ConfigViewModel(
                 app.onIntent(AppIntent.DaemonRefused(e.status, e.reason))
             } catch (e: Exception) {
                 reduceState { copy(machinesError = machineError(e)) }
+            }
+        }
+    }
+
+    private fun refreshEnrollmentRequestsNow() {
+        val api = apiFactory() ?: return
+        vmScope.launch { refreshEnrollmentRequests(api) }
+    }
+
+    private suspend fun refreshEnrollmentRequests(api: CorralApi) {
+        val loaded = try {
+            api.enrollmentRequests()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: DaemonRefusedException) {
+            reduceState { copy(enrollmentError = machineError(e)) }
+            app.onIntent(AppIntent.DaemonRefused(e.status, e.reason))
+            return
+        } catch (e: Exception) {
+            reduceState { copy(enrollmentError = machineError(e)) }
+            return
+        }
+        reduceState { copy(enrollmentRequests = loaded, enrollmentError = null) }
+    }
+
+    private fun approveEnrollment(intent: ConfigIntent.ApproveEnrollment) {
+        if (intent.role == "rule") {
+            val request = state.value.enrollmentRequests.firstOrNull { it.requestId == intent.requestId }
+            val pending = if (request != null) {
+                MachineInfo(name = request.name, ip = request.sourceIp, role = "rule", note = request.note)
+            } else {
+                MachineInfo(name = intent.requestId, role = "rule")
+            }
+            pendingRuleChange = PendingRuleChange.EnrollmentRule(intent.requestId)
+            reduceState { copy(machineRuleConfirm = pending) }
+            return
+        }
+        pendingRuleChange = null
+        reduceState { copy(machineRuleConfirm = null) }
+        runEnrollmentChange { api -> api.approveEnrollment(intent.requestId, intent.role) }
+    }
+
+    private fun rejectEnrollment(requestId: String) {
+        runEnrollmentChange { api -> api.rejectEnrollment(requestId) }
+    }
+
+    private fun runEnrollmentChange(call: suspend (CorralApi) -> Result<*>) {
+        val api = apiFactory() ?: return
+        vmScope.launch {
+            try {
+                val failure = call(api).exceptionOrNull()
+                if (failure != null) {
+                    reduceState { copy(enrollmentError = machineError(failure)) }
+                    return@launch
+                }
+                refreshMachines(api)
+                refreshEnrollmentRequests(api)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: DaemonRefusedException) {
+                reduceState { copy(enrollmentError = machineError(e)) }
+                app.onIntent(AppIntent.DaemonRefused(e.status, e.reason))
+            } catch (e: Exception) {
+                reduceState { copy(enrollmentError = machineError(e)) }
             }
         }
     }

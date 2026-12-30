@@ -9,6 +9,7 @@ import dev.corral.ui.data.BuildProvenanceInfo
 import dev.corral.ui.data.ConfigResponse
 import dev.corral.ui.data.ConfigRules
 import dev.corral.ui.data.DoctorResponse
+import dev.corral.ui.data.EnrollmentInfo
 import dev.corral.ui.data.MachineInfo
 import dev.corral.ui.data.PutConfigResponse
 import kotlinx.coroutines.flow.Flow
@@ -90,6 +91,12 @@ interface CorralApi {
         Result.failure(UnsupportedOperationException("machine management is not supported"))
     suspend fun removeMachine(name: String): Result<Unit> =
         Result.failure(UnsupportedOperationException("machine management is not supported"))
+    /** Pending credential-free enrollment cards; defaults keep older fakes compiling. */
+    suspend fun enrollmentRequests(): List<EnrollmentInfo> = emptyList()
+    suspend fun approveEnrollment(requestId: String, role: String): Result<Unit> =
+        Result.failure(UnsupportedOperationException("enrollment is not supported"))
+    suspend fun rejectEnrollment(requestId: String): Result<Unit> =
+        Result.failure(UnsupportedOperationException("enrollment is not supported"))
     /** One connection's frames; completes/throws on disconnect — reconnection is the store's job. */
     fun events(): Flow<String>
     fun capabilities(): Capabilities

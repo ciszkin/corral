@@ -7,11 +7,13 @@ import dev.corral.StatusResponse
 import dev.corral.corralJson
 import dev.corral.ui.data.ConfigRules
 import dev.corral.ui.data.ConfigSetting
+import dev.corral.ui.data.EnrollmentInfo
 import dev.corral.ui.data.MachineInfo
 import io.ktor.client.plugins.ClientRequestException
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.encodeURLParameter
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.install
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation as ServerContentNegotiation
@@ -50,6 +52,12 @@ class CorralClientTest {
     private val machineAdds = mutableListOf<String>()
     private val machineUpdates = mutableListOf<Pair<String, String>>()
     private val machineRemoves = mutableListOf<String>()
+    private val enrollmentApproveCalls = mutableListOf<Triple<String, String, String?>>()
+    private val enrollmentApproveUris = mutableListOf<String>()
+    private val enrollmentRejectCalls = mutableListOf<Triple<String, String, String?>>()
+    private val enrollmentRejectUris = mutableListOf<String>()
+    private var enrollmentListStatus = HttpStatusCode.OK
+    private var enrollmentListErrorBody = ""
     private var whoamiBody = """{"role":"rule","capabilities":{"pool:read":true}}"""
     private var whoamiStatus = HttpStatusCode.OK
     private var lastAuthorization: String? = null
@@ -161,6 +169,54 @@ class CorralClientTest {
                 delete("/api/machines/{name}") {
                     machineRemoves += call.parameters["name"]!!
                     call.respondText("""{"removed":true}""", ContentType.Application.Json)
+                }
+                get("/api/enroll/requests") {
+                    lastAuthorization = call.request.headers[HttpHeaders.Authorization]
+                    if (enrollmentListStatus != HttpStatusCode.OK) {
+                        call.respondText(enrollmentListErrorBody, ContentType.Text.Plain, enrollmentListStatus)
+                    } else {
+                        call.respondText(
+                            """[{"requestId":"abc123","name":"laptop","hostname":"desk-self","role":"rule",""" +
+                                """"note":"please","sourceIp":"100.64.0.9","ageSeconds":12,""" +
+                                """"pendingExpiresAt":"2026-12-30T16:00:00Z","unknownExtra":"ignored"}]""",
+                            ContentType.Application.Json)
+                    }
+                }
+                post("/api/enroll/requests/{id}/approve") {
+                    val id = call.parameters["id"]!!
+                    val body = call.receiveText()
+                    val auth = call.request.headers[HttpHeaders.Authorization]
+                    enrollmentApproveCalls += Triple(id, body, auth)
+                    enrollmentApproveUris += call.request.local.uri
+                    when (id) {
+                        "missing" -> call.respondText("""{"error":"enrollment request not found or not pending"}""",
+                            ContentType.Application.Json, HttpStatusCode.NotFound)
+                        "conflict" -> call.respondText("""{"error":"machine 'laptop' is already whitelisted"}""",
+                            ContentType.Application.Json, HttpStatusCode.Conflict)
+                        "denied" -> call.respondText("corral: machine management is rule-only",
+                            ContentType.Text.Plain, HttpStatusCode.Forbidden)
+                        "unauth" -> call.respondText("corral: authentication required",
+                            ContentType.Text.Plain, HttpStatusCode.Unauthorized)
+                        else -> call.respondText("""{"status":"approved","name":"laptop","role":"rule"}""",
+                            ContentType.Application.Json)
+                    }
+                }
+                post("/api/enroll/requests/{id}/reject") {
+                    val id = call.parameters["id"]!!
+                    val body = call.receiveText()
+                    val auth = call.request.headers[HttpHeaders.Authorization]
+                    enrollmentRejectCalls += Triple(id, body, auth)
+                    enrollmentRejectUris += call.request.local.uri
+                    when (id) {
+                        "missing" -> call.respondText("""{"error":"enrollment request not found or not pending"}""",
+                            ContentType.Application.Json, HttpStatusCode.NotFound)
+                        "denied" -> call.respondText("corral: machine management is rule-only",
+                            ContentType.Text.Plain, HttpStatusCode.Forbidden)
+                        "unauth" -> call.respondText("corral: authentication required",
+                            ContentType.Text.Plain, HttpStatusCode.Unauthorized)
+                        else -> call.respondText("""{"status":"rejected","name":"laptop","role":"rule"}""",
+                            ContentType.Application.Json)
+                    }
                 }
                 get("/api/emulators") {
                     call.respondText(
@@ -352,6 +408,88 @@ class CorralClientTest {
         val c = client(token = "rule-token")
         c.refreshCapabilities()
         assertEquals("Bearer rule-token", lastAuthorization)
+    }
+
+    @Test fun enrollmentRequestsDecodeListIgnoreUnknownKeysAndCarryBearer() = testApplication {
+        val rows = client(token = "rule-token").enrollmentRequests()
+        assertEquals(
+            listOf(
+                EnrollmentInfo(
+                    requestId = "abc123", name = "laptop", hostname = "desk-self", role = "rule",
+                    note = "please", sourceIp = "100.64.0.9", ageSeconds = 12,
+                    pendingExpiresAt = "2026-12-30T16:00:00Z",
+                ),
+            ),
+            rows,
+        )
+        assertEquals("Bearer rule-token", lastAuthorization)
+    }
+
+    @Test fun enrollmentRequestsRoleRefusalsBecomeDaemonRefused() = testApplication {
+        val c = client()
+        enrollmentListStatus = HttpStatusCode.Forbidden
+        enrollmentListErrorBody = "corral: machine management is rule-only"
+        val forbidden = assertFailsWith<DaemonRefusedException> { c.enrollmentRequests() }
+        assertEquals(403, forbidden.status)
+        assertEquals("corral: machine management is rule-only", forbidden.reason)
+
+        enrollmentListStatus = HttpStatusCode.Unauthorized
+        enrollmentListErrorBody = "corral: authentication required"
+        val unauthorized = assertFailsWith<DaemonRefusedException> { c.enrollmentRequests() }
+        assertEquals(401, unauthorized.status)
+    }
+
+    @Test fun approveEnrollmentPostsRoleJsonEscapesRequestIdAndUsesBearer() = testApplication {
+        val requestId = "req/one?two=3#four"
+        val result = client(token = "rule-token").approveEnrollment(requestId, "rule")
+        assertTrue(result.isSuccess)
+        val (seenId, body, auth) = enrollmentApproveCalls.single()
+        assertEquals(requestId, seenId, "the encoded path segment must decode back to the exact requestId")
+        assertEquals("""{"role":"rule"}""", body)
+        assertEquals("Bearer rule-token", auth)
+        assertEquals("/api/enroll/requests/${requestId.encodeURLParameter()}/approve", enrollmentApproveUris.single())
+        assertTrue(enrollmentApproveUris.single().contains("%2F"), enrollmentApproveUris.single())
+    }
+
+    @Test fun rejectEnrollmentPostsEmptyJsonEscapesRequestIdAndUsesBearer() = testApplication {
+        val requestId = "req/one?two=3"
+        val result = client(token = "rule-token").rejectEnrollment(requestId)
+        assertTrue(result.isSuccess)
+        val (seenId, body, auth) = enrollmentRejectCalls.single()
+        assertEquals(requestId, seenId)
+        assertEquals("{}", body.trim())
+        assertEquals("Bearer rule-token", auth)
+        assertEquals("/api/enroll/requests/${requestId.encodeURLParameter()}/reject", enrollmentRejectUris.single())
+    }
+
+    @Test fun enrollmentApproveAndReject404And409BecomeMachineApiFailure() = testApplication {
+        val c = client()
+        val notFoundApprove = c.approveEnrollment("missing", "monitor").exceptionOrNull()
+        assertTrue(notFoundApprove is MachineApiException, "got $notFoundApprove")
+        assertEquals("enrollment request not found or not pending", notFoundApprove?.message)
+
+        val conflict = c.approveEnrollment("conflict", "rule").exceptionOrNull()
+        assertTrue(conflict is MachineApiException, "got $conflict")
+        assertEquals("machine 'laptop' is already whitelisted", conflict?.message)
+
+        val notFoundReject = c.rejectEnrollment("missing").exceptionOrNull()
+        assertTrue(notFoundReject is MachineApiException, "got $notFoundReject")
+        assertEquals("enrollment request not found or not pending", notFoundReject?.message)
+    }
+
+    @Test fun enrollmentApproveAndReject401And403BecomeDaemonRefused() = testApplication {
+        val c = client()
+        val approve403 = assertFailsWith<DaemonRefusedException> { c.approveEnrollment("denied", "monitor") }
+        assertEquals(403, approve403.status)
+        assertEquals("corral: machine management is rule-only", approve403.reason)
+        val approve401 = assertFailsWith<DaemonRefusedException> { c.approveEnrollment("unauth", "monitor") }
+        assertEquals(401, approve401.status)
+
+        val reject403 = assertFailsWith<DaemonRefusedException> { c.rejectEnrollment("denied") }
+        assertEquals(403, reject403.status)
+        assertEquals("corral: machine management is rule-only", reject403.reason)
+        val reject401 = assertFailsWith<DaemonRefusedException> { c.rejectEnrollment("unauth") }
+        assertEquals(401, reject401.status)
     }
 
     @Test fun noTokenMeansNoAuthorizationHeader() = testApplication {

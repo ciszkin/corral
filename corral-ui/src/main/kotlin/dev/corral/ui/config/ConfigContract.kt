@@ -7,6 +7,7 @@ import dev.corral.ui.architecture.MviIntent
 import dev.corral.ui.architecture.MviState
 import dev.corral.ui.data.ConfigResponse
 import dev.corral.ui.data.ConfigRules
+import dev.corral.ui.data.EnrollmentInfo
 import dev.corral.ui.data.MachineInfo
 
 data class ConfigState(
@@ -38,6 +39,8 @@ data class ConfigState(
     val machinesError: String? = null,
     /** Pending rule grant waiting for the second confirmation (W3). */
     val machineRuleConfirm: MachineInfo? = null,
+    val enrollmentRequests: List<EnrollmentInfo> = emptyList(),
+    val enrollmentError: String? = null,
 ) : MviState
 
 private val RulesConcepts = listOf("readonly", "valueflags", "shell_skip", "init_floor", "-s")
@@ -68,6 +71,9 @@ sealed interface ConfigIntent : MviIntent {
     /** Performs the pending rule grant held in `machineRuleConfirm`. */
     data object ConfirmRuleChange : ConfigIntent
     data object DismissRuleChange : ConfigIntent
+    data object RefreshEnrollmentRequests : ConfigIntent
+    data class ApproveEnrollment(val requestId: String, val role: String) : ConfigIntent
+    data class RejectEnrollment(val requestId: String) : ConfigIntent
 }
 
 sealed interface ConfigEffect : MviEffect {

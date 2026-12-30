@@ -20,6 +20,7 @@ import dev.corral.ui.data.ConfigResponse
 import dev.corral.ui.data.ConfigRules
 import dev.corral.ui.data.ConfigSetting
 import dev.corral.ui.data.DoctorResponse
+import dev.corral.ui.data.EnrollmentInfo
 import dev.corral.ui.data.LinkSource
 import dev.corral.ui.data.MachineInfo
 import dev.corral.ui.data.Prefs
@@ -55,6 +56,8 @@ class ConfigViewModelTest {
         var updateError: Exception? = null,
         var machinesResponse: List<MachineInfo> = emptyList(),
         var machinesError: Exception? = null,
+        var enrollmentResponse: List<EnrollmentInfo> = emptyList(),
+        var enrollmentError: Exception? = null,
     ) : CorralApi {
         val putCalls = mutableListOf<Pair<Map<String, String>, ConfigRules?>>()
         val updateForces = mutableListOf<Boolean>()
@@ -65,6 +68,12 @@ class ConfigViewModelTest {
         var setResult: Result<MachineInfo>? = null
         var removeResult: Result<Unit>? = null
         var putGate: CompletableDeferred<Unit>? = null
+        val enrollmentCalls = mutableListOf<String>()
+        var enrollmentListCalls = 0
+        var approveResult: Result<Unit>? = null
+        var rejectResult: Result<Unit>? = null
+        var approveError: Exception? = null
+        var rejectError: Exception? = null
 
         override suspend fun config(): ConfigResponse = configError?.let { throw it } ?: configResponse
         override suspend fun update(force: Boolean): UpdateInfo {
@@ -96,6 +105,22 @@ class ConfigViewModelTest {
         override suspend fun removeMachine(name: String): Result<Unit> {
             machineCalls += "remove:$name"
             return removeResult ?: Result.success(Unit)
+        }
+        override suspend fun enrollmentRequests(): List<EnrollmentInfo> {
+            enrollmentListCalls++
+            enrollmentCalls += "list"
+            enrollmentError?.let { throw it }
+            return enrollmentResponse
+        }
+        override suspend fun approveEnrollment(requestId: String, role: String): Result<Unit> {
+            enrollmentCalls += "approve:$requestId:$role"
+            approveError?.let { throw it }
+            return approveResult ?: Result.success(Unit)
+        }
+        override suspend fun rejectEnrollment(requestId: String): Result<Unit> {
+            enrollmentCalls += "reject:$requestId"
+            rejectError?.let { throw it }
+            return rejectResult ?: Result.success(Unit)
         }
 
         override suspend fun status(): StatusResponse = error("unused")
@@ -855,6 +880,259 @@ class ConfigViewModelTest {
         assertEquals(0, api.machinesCalls)
         assertNull(vm.state.value.machineRuleConfirm)
     }
+
+    @Test fun loadFetchesEnrollmentRequestsForRuleConsoleAndNeverForMonitor() = runTest {
+        val cards = listOf(card("r1", role = "rule"))
+        val hostApi = FakeApi(enrollmentResponse = cards)
+        val host = newVm(hostApi)
+        host.onIntent(ConfigIntent.Load); runCurrent()
+        assertEquals(cards, host.state.value.enrollmentRequests)
+        assertEquals(1, hostApi.enrollmentListCalls)
+        assertNull(host.state.value.enrollmentError)
+
+        val monitorApi = FakeApi(enrollmentResponse = cards)
+        val monitor = newVm(monitorApi, role = Role.MONITOR)
+        monitor.onIntent(ConfigIntent.Load); runCurrent()
+        assertTrue(monitor.state.value.enrollmentRequests.isEmpty())
+        assertEquals(0, monitorApi.enrollmentListCalls, "a MONITOR never calls /api/enroll/requests")
+        assertTrue(monitorApi.enrollmentCalls.isEmpty())
+        assertNotNull(monitor.state.value.loaded)
+    }
+
+    @Test fun refreshEnrollmentRequestsUpdatesMetadataAndClearsError() = runTest {
+        val first = card("r1", role = "rule", ageSeconds = 5)
+        val api = FakeApi(enrollmentResponse = listOf(first))
+        val vm = newVm(api)
+        vm.onIntent(ConfigIntent.Load); runCurrent()
+        assertEquals(5, vm.state.value.enrollmentRequests.single().ageSeconds)
+
+        val updated = first.copy(ageSeconds = 25, note = "updated")
+        api.enrollmentResponse = listOf(updated, card("r2"))
+        vm.onIntent(ConfigIntent.RefreshEnrollmentRequests); runCurrent()
+        assertEquals(listOf(updated, card("r2")), vm.state.value.enrollmentRequests)
+        assertNull(vm.state.value.enrollmentError)
+        assertEquals(2, api.enrollmentListCalls)
+
+        api.enrollmentError = RuntimeException("cards unavailable")
+        vm.onIntent(ConfigIntent.RefreshEnrollmentRequests); runCurrent()
+        assertEquals("cards unavailable", vm.state.value.enrollmentError)
+        api.enrollmentError = null
+        vm.onIntent(ConfigIntent.RefreshEnrollmentRequests); runCurrent()
+        assertNull(vm.state.value.enrollmentError)
+        assertEquals(listOf(updated, card("r2")), vm.state.value.enrollmentRequests)
+    }
+
+    @Test fun monitorEnrollmentIntentsAreInert() = runTest {
+        val api = FakeApi(enrollmentResponse = listOf(card("r1", role = "rule")))
+        val vm = newVm(api, role = Role.MONITOR)
+        vm.onIntent(ConfigIntent.Load); runCurrent()
+
+        vm.onIntent(ConfigIntent.RefreshEnrollmentRequests)
+        vm.onIntent(ConfigIntent.ApproveEnrollment("r1", "monitor"))
+        vm.onIntent(ConfigIntent.ApproveEnrollment("r1", "rule"))
+        vm.onIntent(ConfigIntent.RejectEnrollment("r1"))
+        vm.onIntent(ConfigIntent.ConfirmRuleChange)
+        runCurrent()
+
+        assertTrue(api.enrollmentCalls.isEmpty(), "a MONITOR reaches no enrollment route: ${api.enrollmentCalls}")
+        assertEquals(0, api.machinesCalls)
+        assertTrue(api.machineCalls.isEmpty())
+        assertNull(vm.state.value.machineRuleConfirm)
+    }
+
+    @Test fun monitorApprovalOfRuleRequestedEnrollmentCallsImmediatelyThenRefreshesBothLists() = runTest {
+        val machine = MachineInfo("lab", "10.0.0.5", "monitor")
+        val api = FakeApi(
+            machinesResponse = listOf(machine),
+            enrollmentResponse = listOf(card("r1", role = "rule")),
+        )
+        val vm = newVm(api)
+        vm.onIntent(ConfigIntent.Load); runCurrent()
+        api.enrollmentCalls.clear()
+        val afterApprove = listOf(card("r2"))
+        val afterMachines = listOf(machine, MachineInfo("laptop", "100.64.0.9", "monitor"))
+        api.enrollmentResponse = afterApprove
+        api.machinesResponse = afterMachines
+
+        vm.onIntent(ConfigIntent.ApproveEnrollment("r1", "monitor")); runCurrent()
+
+        assertEquals(listOf("approve:r1:monitor", "list"), api.enrollmentCalls,
+            "monitor approval calls approve first and then refreshes cards")
+        assertEquals(2, api.machinesCalls, "successful approval also refreshes the machine list")
+        assertEquals(afterApprove, vm.state.value.enrollmentRequests)
+        assertEquals(afterMachines, vm.state.value.machines)
+        assertNull(vm.state.value.machineRuleConfirm)
+        assertNull(vm.state.value.enrollmentError)
+    }
+
+    @Test fun ruleApprovalWaitsForConfirmationThenApprovesRuleAndRefreshesBothLists() = runTest {
+        val request = card("r1", role = "rule", ageSeconds = 9)
+        val api = FakeApi(enrollmentResponse = listOf(request))
+        val vm = newVm(api)
+        vm.onIntent(ConfigIntent.Load); runCurrent()
+        api.enrollmentCalls.clear()
+
+        vm.onIntent(ConfigIntent.ApproveEnrollment("r1", "rule")); runCurrent()
+
+        assertTrue(api.enrollmentCalls.isEmpty(), "no approve or refresh before confirmation: ${api.enrollmentCalls}")
+        assertEquals(1, api.machinesCalls)
+        val pending = vm.state.value.machineRuleConfirm
+        assertNotNull(pending, "rule grant surfaces the existing confirmation dialog state")
+        assertEquals(request.name, pending.name)
+        assertEquals(request.sourceIp, pending.ip)
+        assertEquals("rule", pending.role)
+        assertEquals(request.note, pending.note)
+
+        api.enrollmentResponse = emptyList()
+        vm.onIntent(ConfigIntent.ConfirmRuleChange); runCurrent()
+
+        assertEquals(listOf("approve:r1:rule", "list"), api.enrollmentCalls)
+        assertEquals(2, api.machinesCalls, "confirmed rule approval refreshes machines too")
+        assertNull(vm.state.value.machineRuleConfirm)
+        assertTrue(vm.state.value.enrollmentRequests.isEmpty())
+    }
+
+    @Test fun dismissRuleChangeForEnrollmentMakesNoApiCall() = runTest {
+        val api = FakeApi(enrollmentResponse = listOf(card("r1", role = "rule")))
+        val vm = newVm(api)
+        vm.onIntent(ConfigIntent.Load); runCurrent()
+        vm.onIntent(ConfigIntent.ApproveEnrollment("r1", "rule")); runCurrent()
+        assertNotNull(vm.state.value.machineRuleConfirm)
+        api.enrollmentCalls.clear()
+
+        vm.onIntent(ConfigIntent.DismissRuleChange); runCurrent()
+
+        assertNull(vm.state.value.machineRuleConfirm)
+        assertTrue(api.enrollmentCalls.isEmpty())
+        assertEquals(1, api.machinesCalls)
+
+        // A later ConfirmRuleChange with nothing pending must still be a no-op.
+        vm.onIntent(ConfigIntent.ConfirmRuleChange); runCurrent()
+        assertTrue(api.enrollmentCalls.isEmpty())
+    }
+
+    @Test fun rejectionCallsApiAndRefreshesCardsAndMachines() = runTest {
+        val first = card("r1")
+        val second = card("r2")
+        val api = FakeApi(enrollmentResponse = listOf(first, second))
+        val vm = newVm(api)
+        vm.onIntent(ConfigIntent.Load); runCurrent()
+        api.enrollmentCalls.clear()
+        api.enrollmentResponse = listOf(second)
+        api.machinesResponse = listOf(MachineInfo("other", "10.0.0.6", "monitor"))
+
+        vm.onIntent(ConfigIntent.RejectEnrollment("r1")); runCurrent()
+
+        assertEquals(listOf("reject:r1", "list"), api.enrollmentCalls)
+        assertEquals(2, api.machinesCalls)
+        assertEquals(listOf(second), vm.state.value.enrollmentRequests)
+        assertNull(vm.state.value.enrollmentError)
+    }
+
+    @Test fun enrollmentRefreshFailureKeepsLastCardsAndSetsOnlyEnrollmentError() = runTest {
+        val cards = listOf(card("r1"), card("r2"))
+        val api = FakeApi(enrollmentResponse = cards, machinesResponse = listOf(MachineInfo("lab", "10.0.0.5")))
+        val vm = newVm(api)
+        vm.onIntent(ConfigIntent.Load); runCurrent()
+
+        api.enrollmentError = RuntimeException("enrollment list offline")
+        vm.onIntent(ConfigIntent.RefreshEnrollmentRequests); runCurrent()
+
+        assertEquals(cards, vm.state.value.enrollmentRequests, "a failed cards refresh keeps the last cards visible")
+        assertEquals("enrollment list offline", vm.state.value.enrollmentError)
+        assertNull(vm.state.value.machinesError, "a cards refresh failure sets only enrollmentError")
+        assertFalse(vm.state.value.loadFailed)
+
+        // Same guarantee when the failing cards refresh follows a successful approve.
+        api.enrollmentError = null
+        vm.onIntent(ConfigIntent.ApproveEnrollment("r1", "monitor")); runCurrent()
+        assertNull(vm.state.value.enrollmentError)
+        api.enrollmentError = RuntimeException("still offline")
+        vm.onIntent(ConfigIntent.RejectEnrollment("r2")); runCurrent()
+        assertEquals(cards, vm.state.value.enrollmentRequests)
+        assertEquals("still offline", vm.state.value.enrollmentError)
+        assertNull(vm.state.value.machinesError)
+    }
+
+    @Test fun enrollmentMutationFailureSurfacesErrorWithoutWipingCards() = runTest {
+        val cards = listOf(card("r1"))
+        val api = FakeApi(enrollmentResponse = cards)
+        val vm = newVm(api)
+        vm.onIntent(ConfigIntent.Load); runCurrent()
+        api.enrollmentCalls.clear()
+
+        api.approveResult = Result.failure(RuntimeException("enrollment request not found or not pending"))
+        vm.onIntent(ConfigIntent.ApproveEnrollment("r1", "monitor")); runCurrent()
+        assertEquals("enrollment request not found or not pending", vm.state.value.enrollmentError)
+        assertEquals(cards, vm.state.value.enrollmentRequests)
+        assertEquals(listOf("approve:r1:monitor"), api.enrollmentCalls, "a failed approve does not refresh")
+    }
+
+    @Test fun enrollmentRoleRefusalsReachAppDaemonRefusedWithoutDemotingSession() = runTest {
+        val cards = listOf(card("r1"))
+        val refreshApi = FakeApi(enrollmentResponse = cards)
+        val refreshApp = newApp(refreshApi, Role.HOST)
+        val refreshVm = ConfigViewModel({ refreshApi }, refreshApp, backgroundScope)
+        refreshVm.onIntent(ConfigIntent.Load); runCurrent()
+        refreshApi.enrollmentError = DaemonRefusedException(403, "corral: machine management is rule-only")
+        refreshVm.onIntent(ConfigIntent.RefreshEnrollmentRequests); runCurrent()
+        assertTrue(refreshApp.state.value.refused)
+        assertEquals(403, refreshApp.state.value.refusedStatus)
+        assertEquals("corral: machine management is rule-only", refreshApp.state.value.refusedReason)
+        assertEquals(Role.HOST, refreshApp.state.value.role)
+        assertEquals(cards, refreshVm.state.value.enrollmentRequests)
+
+        val approveApi = FakeApi(enrollmentResponse = cards)
+        val approveApp = newApp(approveApi, Role.HOST)
+        val approveVm = ConfigViewModel({ approveApi }, approveApp, backgroundScope)
+        approveVm.onIntent(ConfigIntent.Load); runCurrent()
+        approveApi.approveError = DaemonRefusedException(403, "corral: machine management is rule-only")
+        approveVm.onIntent(ConfigIntent.ApproveEnrollment("r1", "monitor")); runCurrent()
+        assertTrue(approveApp.state.value.refused)
+        assertEquals(403, approveApp.state.value.refusedStatus)
+        assertEquals("corral: machine management is rule-only", approveApp.state.value.refusedReason)
+        assertEquals(Role.HOST, approveApp.state.value.role)
+
+        val rejectApi = FakeApi(enrollmentResponse = cards)
+        val rejectApp = newApp(rejectApi, Role.HOST)
+        val rejectVm = ConfigViewModel({ rejectApi }, rejectApp, backgroundScope)
+        rejectVm.onIntent(ConfigIntent.Load); runCurrent()
+        rejectApi.rejectError = DaemonRefusedException(401, "corral: authentication required")
+        rejectVm.onIntent(ConfigIntent.RejectEnrollment("r1")); runCurrent()
+        assertTrue(rejectApp.state.value.refused)
+        assertEquals(401, rejectApp.state.value.refusedStatus)
+        assertEquals("corral: authentication required", rejectApp.state.value.refusedReason)
+        assertEquals(Role.HOST, rejectApp.state.value.role)
+
+        // ConfirmRuleChange for a rule approval routes a thrown refusal through the same path.
+        val confirmApi = FakeApi(enrollmentResponse = cards)
+        val confirmApp = newApp(confirmApi, Role.HOST)
+        val confirmVm = ConfigViewModel({ confirmApi }, confirmApp, backgroundScope)
+        confirmVm.onIntent(ConfigIntent.Load); runCurrent()
+        confirmVm.onIntent(ConfigIntent.ApproveEnrollment("r1", "rule")); runCurrent()
+        assertNotNull(confirmVm.state.value.machineRuleConfirm)
+        confirmApi.approveError = DaemonRefusedException(403, "corral: machine management is rule-only")
+        confirmVm.onIntent(ConfigIntent.ConfirmRuleChange); runCurrent()
+        assertTrue(confirmApp.state.value.refused)
+        assertEquals(403, confirmApp.state.value.refusedStatus)
+        assertEquals(Role.HOST, confirmApp.state.value.role)
+        assertNull(confirmVm.state.value.machineRuleConfirm)
+    }
+
+    private fun card(
+        requestId: String,
+        role: String = "monitor",
+        ageSeconds: Long = 5,
+    ) = EnrollmentInfo(
+        requestId = requestId,
+        name = "laptop-$requestId",
+        hostname = "desk-self",
+        role = role,
+        note = "from $requestId",
+        sourceIp = "100.64.0.9",
+        ageSeconds = ageSeconds,
+        pendingExpiresAt = "2026-12-30T16:00:00Z",
+    )
 
     private fun available(tag: String) =
         UpdateInfo(currentVersion = "1.0.0", state = UpdateState.UPDATE_AVAILABLE, latestVersion = tag,

@@ -295,6 +295,14 @@ fun AppScreen(
     LaunchedEffect(state.url, state.connection is Connection.Connected) {
         if (state.connection is Connection.Connected) config.onIntent(ConfigIntent.Load)
     }
+    // Load fetches the first batch; this loop refreshes cards only while connected and machine-admin.
+    LaunchedEffect(state.connection is Connection.Connected, configState.capabilities.canManageMachines) {
+        if (state.connection !is Connection.Connected || !configState.capabilities.canManageMachines) return@LaunchedEffect
+        while (true) {
+            delay(2000)
+            config.onIntent(ConfigIntent.RefreshEnrollmentRequests)
+        }
+    }
 
     val stale = state.connection is Connection.Disconnected
     // The status-bar pill is the update entry point above the fold: tapping it opens Settings and

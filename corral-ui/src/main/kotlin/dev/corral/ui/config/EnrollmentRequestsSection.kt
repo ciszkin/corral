@@ -52,7 +52,6 @@ fun EnrollmentRequestsSection(
     state: ConfigState,
     onConfigIntent: (ConfigIntent) -> Unit,
 ) {
-    val colors = LocalExtendedColors.current
     if (state.enrollmentRequests.isEmpty() && state.enrollmentError == null) return
     Column(
         modifier = Modifier.fillMaxWidth(),

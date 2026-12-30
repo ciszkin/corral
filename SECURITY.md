@@ -426,9 +426,11 @@ Hitting any limit answers `429` with an integer `Retry-After` header (seconds
 to wait) and `retryAfterSeconds` in the body. Notes and hostnames are length
 and character bounded (note at most 512 characters; hostname at most 253;
 neither allows control characters, `#` or matching surrounding quotes).
-Queue and rate history are memory-only: a daemon restart drops every pending
-request and the rate history, while approved `whitelist.d` files on disk are
-untouched. Agents still polling a dropped request get `404` and must run
+Enrollment request bodies on create, approve and reject are size-capped at
+8 KiB, and oversized bodies are refused with `413` before any parsing or
+state change. Queue and rate history are memory-only: a daemon restart drops
+every pending request and the rate history, while approved `whitelist.d` files
+on disk are untouched. Agents still polling a dropped request get `404` and must run
 `corral enroll` again. Approval writes only through `Whitelist.write` after
 re-checking duplicates, never as an upsert: if the requested name (also a
 pending duplicate name at create time) or the captured IP already exists in

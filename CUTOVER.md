@@ -1452,13 +1452,14 @@ Outcomes on the agent:
   reported in `pendingExpiresAt` (10 minutes from creation), and approved or
   rejected records remain pollable for 10 minutes after the decision before
   being purged. Expired, purged and unknown ids all answer the same `404`
-  with `{"status":"expired","name":null,"role":null}`, and `corral enroll`
-  exits `1` with `corral: enrollment request expired` (or
-  `corral: enrollment request expired (or unknown to the daemon)` after a
-  `404`). The queue is memory-only, so a daemon restart drops pending requests
-  along with the rate history: the agent's next poll gets `404` and the agent
-  exits `1`. After reject, expiry or restart, run `corral enroll` again to
-  submit a fresh request.
+  with `{"status":"expired","name":null,"role":null}`. A real expiry is a
+  `404`, so `corral enroll` exits `1` with
+  `corral: enrollment request expired (or unknown to the daemon)`; the
+  shorter `corral: enrollment request expired` line only appears for a
+  `200` poll body reporting `"status":"expired"`. The queue is memory-only,
+  so a daemon restart drops pending requests along with the rate history:
+  the agent's next poll gets `404` and the agent exits `1`. After reject,
+  expiry or restart, run `corral enroll` again to submit a fresh request.
 
 Conflicts and limits (all enforced by the daemon, with a lazy time sweep on
 access and no background reaper):

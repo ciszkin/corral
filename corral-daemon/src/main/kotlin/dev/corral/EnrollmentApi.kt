@@ -11,13 +11,15 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCall
+import io.ktor.server.request.contentCharset
 import io.ktor.server.request.header
-import io.ktor.server.request.receiveText
+import io.ktor.server.request.receiveChannel
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
+import io.ktor.utils.io.readAvailable
 import java.time.Instant
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
@@ -28,6 +30,9 @@ import kotlinx.serialization.json.JsonObject
 /** Token-mode-only refusal; contains no secret-field words. */
 internal const val ENROLLMENT_MODE_REFUSAL =
     "corral: machine enrollment requires an access-file daemon and is unavailable in demo"
+
+/** Hard cap on enrollment request bodies; valid create/approve/reject bodies are a few hundred bytes. */
+internal const val MAX_ENROLL_BODY_BYTES = 8192
 
 private val enrollmentJson = Json { ignoreUnknownKeys = true }
 
@@ -53,16 +58,30 @@ private suspend fun ApplicationCall.respondEnrollmentError(status: HttpStatusCod
 }
 
 /**
- * Reads the body once as text so empty bodies are accepted on approve/reject without a Content-Type,
- * non-empty bodies without JSON Content-Type get 415, and malformed JSON gets 400. Only
- * [SerializationException] from in-memory decoding is caught: [kotlinx.coroutines.CancellationException]
- * from [receiveText] propagates untouched.
+ * Reads at most [MAX_ENROLL_BODY_BYTES] bytes from the request body channel (answering 413 beyond it
+ * before Content-Type or JSON checks and before any state change), so empty bodies are accepted on
+ * approve/reject without a Content-Type, non-empty bodies without JSON Content-Type get 415, and
+ * malformed JSON gets 400. Only [SerializationException] from in-memory decoding is caught:
+ * [kotlinx.coroutines.CancellationException] from the channel read propagates untouched.
  */
 private suspend fun <T> ApplicationCall.receiveEnrollmentBody(
     emptyValue: T,
     decode: (String) -> T,
 ): T? {
-    val raw = receiveText()
+    val charset = request.contentCharset() ?: Charsets.UTF_8
+    val channel = receiveChannel()
+    val buf = ByteArray(MAX_ENROLL_BODY_BYTES + 1)
+    var read = 0
+    while (read < buf.size) {
+        val n = channel.readAvailable(buf, read, buf.size - read)
+        if (n <= 0) break
+        read += n
+    }
+    if (read > MAX_ENROLL_BODY_BYTES) {
+        respondEnrollmentError(HttpStatusCode.PayloadTooLarge, "request body too large")
+        return null
+    }
+    val raw = String(buf, 0, read, charset)
     if (raw.isEmpty()) return emptyValue
     if (!hasJsonContentType()) {
         respondEnrollmentError(HttpStatusCode.UnsupportedMediaType,

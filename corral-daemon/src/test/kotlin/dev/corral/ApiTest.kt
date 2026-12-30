@@ -17,9 +17,11 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.content.OutgoingContent
 import io.ktor.http.contentType
 import io.ktor.server.testing.ApplicationTestBuilder
 import io.ktor.server.testing.testApplication
+import io.ktor.utils.io.ByteReadChannel
 import io.ktor.websocket.CloseReason
 import io.ktor.websocket.Frame
 import io.ktor.websocket.WebSocketSession
@@ -3377,6 +3379,116 @@ class ApiTest {
         assertEquals("pending", Json.parseToJsonElement(
             client.enrollGet("/api/enroll/requests/$id").bodyAsText()).jsonObject.str("status"))
         assertTrue(Whitelist.load(wl).isEmpty())
+    }
+
+    private suspend fun assertEnrollment413(r: HttpResponse) {
+        val text = r.bodyAsText()
+        assertEquals(HttpStatusCode.PayloadTooLarge, r.status, "expected 413: $text")
+        assertEquals(ContentType.Application.Json, r.contentType()?.withoutParameters())
+        assertNoSecretFields(text)
+        val lower = text.lowercase()
+        for (word in forbiddenSecretFieldNames) {
+            assertFalse(word in lower, "413 body must not mention '$word': $text")
+        }
+    }
+
+    @Test fun enrollmentOversizedCreateIs413WithoutPendingCardOrWhitelistFile() = testApplication {
+        val wl = apiWhitelistDir()
+        var source: String? = "100.64.0.160"
+        machinesApp(wl, source = { source })
+        val cap = MAX_ENROLL_BODY_BYTES
+
+        val padded = """{"name":"oversize-desk","hostname":"oversize.lan"}""" + " ".repeat(cap)
+        assertEnrollment413(client.enrollPost("/api/enroll/requests", padded))
+
+        // Absent Content-Length (chunked/streamed channel) must hit the same actual-byte cap.
+        source = "100.64.0.161"
+        val streamed = client.post("/api/enroll/requests") {
+            setBody(object : OutgoingContent.ReadChannelContent() {
+                override val contentType: ContentType = ContentType.Application.Json
+                override val contentLength: Long? = null
+                override fun readFrom(): ByteReadChannel = ByteReadChannel(padded)
+            })
+        }
+        assertEnrollment413(streamed)
+
+        // Size is refused before Content-Type (415) or JSON syntax (400) checks and before rate/pending state.
+        assertEnrollment413(client.enrollPost("/api/enroll/requests", padded, ct = ContentType.Text.Plain))
+        assertEnrollment413(client.enrollPost("/api/enroll/requests", "{".repeat(cap + 1)))
+
+        assertEquals("[]", client.enrollGet("/api/enroll/requests", apiRuleToken).bodyAsText())
+        assertTrue(Whitelist.load(wl).isEmpty())
+        assertFalse(Files.exists(wl), "oversized create refusals must write no whitelist file or directory")
+
+        // Exactly at the cap (valid JSON padded with spaces) still follows the normal 201 path.
+        source = "100.64.0.162"
+        val exactBase = """{"name":"cap-edge","hostname":"cap-edge.lan"}"""
+        val exactBody = exactBase + " ".repeat(cap - exactBase.length)
+        assertEquals(cap, exactBody.toByteArray().size)
+        val ok = client.enrollPost("/api/enroll/requests", exactBody)
+        assertEquals(HttpStatusCode.Created, ok.status, ok.bodyAsText())
+        assertNoSecretFields(ok.bodyAsText())
+
+        val rows = Json.parseToJsonElement(
+            client.enrollGet("/api/enroll/requests", apiRuleToken).bodyAsText()).jsonArray
+        assertEquals(1, rows.size)
+        assertEquals("cap-edge", rows.single().jsonObject.str("name"))
+        assertFalse(Files.exists(wl))
+    }
+
+    @Test fun enrollmentOversizedApproveAndRejectAre413AndKeepRequestPending() = testApplication {
+        val wl = apiWhitelistDir()
+        val source: String? = "100.64.0.163"
+        machinesApp(wl, source = { source })
+        val cap = MAX_ENROLL_BODY_BYTES
+
+        val c1 = client.enrollPost("/api/enroll/requests",
+            """{"name":"pend-big-a","hostname":"pend-big-a.lan"}""")
+        assertEquals(HttpStatusCode.Created, c1.status, c1.bodyAsText())
+        val id1 = Json.parseToJsonElement(c1.bodyAsText()).jsonObject.str("requestId")
+        val c2 = client.enrollPost("/api/enroll/requests",
+            """{"name":"pend-big-b","hostname":"pend-big-b.lan"}""")
+        assertEquals(HttpStatusCode.Created, c2.status, c2.bodyAsText())
+        val id2 = Json.parseToJsonElement(c2.bodyAsText()).jsonObject.str("requestId")
+
+        val oversized = listOf(
+            "{}" to ContentType.Application.Json,
+            "{\"role\":\"rule\"}" to ContentType.Application.Json,
+            "{not json" to ContentType.Application.Json,
+            "{}" to ContentType.Text.Plain,
+        ).map { (prefix, ct) -> Triple(prefix + " ".repeat(cap), ct, prefix.length + cap) }
+
+        for ((body, ct, size) in oversized) {
+            assertTrue(size > cap)
+            assertEnrollment413(client.enrollPost(
+                "/api/enroll/requests/$id1/approve", body, ct = ct, bearer = apiRuleToken))
+            assertEquals("pending", Json.parseToJsonElement(
+                client.enrollGet("/api/enroll/requests/$id1").bodyAsText()).jsonObject.str("status"))
+            assertFalse(Files.exists(wl.resolve("pend-big-a")))
+
+            assertEnrollment413(client.enrollPost(
+                "/api/enroll/requests/$id1/reject", body, ct = ct, bearer = apiRuleToken))
+            assertEquals("pending", Json.parseToJsonElement(
+                client.enrollGet("/api/enroll/requests/$id1").bodyAsText()).jsonObject.str("status"))
+            assertFalse(Files.exists(wl))
+        }
+
+        // Both requests are still pending cards after the refusals, and nothing touched whitelist.d.
+        val cards = Json.parseToJsonElement(
+            client.enrollGet("/api/enroll/requests", apiRuleToken).bodyAsText()).jsonArray
+        assertEquals(listOf("pend-big-a", "pend-big-b"), cards.map { it.jsonObject.str("name") })
+        assertTrue(Whitelist.load(wl).isEmpty())
+        assertFalse(Files.exists(wl))
+
+        // Normal valid bodies still work after the 413s: approve writes one file, reject writes none.
+        val approve = client.enrollPost("/api/enroll/requests/$id1/approve", "{}", bearer = apiRuleToken)
+        assertEquals(HttpStatusCode.OK, approve.status, approve.bodyAsText())
+        assertEquals("approved", Json.parseToJsonElement(approve.bodyAsText()).jsonObject.str("status"))
+        val reject = client.enrollPost("/api/enroll/requests/$id2/reject", "{}", bearer = apiRuleToken)
+        assertEquals(HttpStatusCode.OK, reject.status, reject.bodyAsText())
+        assertEquals("rejected", Json.parseToJsonElement(reject.bodyAsText()).jsonObject.str("status"))
+        assertEquals(setOf("pend-big-a"), Whitelist.load(wl).keys)
+        assertFalse(Files.exists(wl.resolve("pend-big-b")))
     }
 
     @Test fun enrollmentMutationsRefuseForeignOriginWithoutSideEffects() = testApplication {

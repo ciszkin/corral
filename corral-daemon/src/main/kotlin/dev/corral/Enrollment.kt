@@ -46,9 +46,9 @@ sealed interface EnrollmentApproveResult {
 }
 
 /**
- * Credential-free machine enrollment: the daemon's monitor token holder submits a named machine
- * request from the machine's own socket, an operator approves it, and only then is a whitelist
- * entry written. Queue and rate history are memory-only; a daemon restart drops them.
+ * Credential-free machine enrollment: a machine submits an enrollment request from its own socket
+ * without any credential or token, an operator approves it, and only then is a whitelist entry
+ * written. Queue and rate history are memory-only; a daemon restart drops them.
  */
 class Enrollment(
     private val now: () -> Long = System::currentTimeMillis,

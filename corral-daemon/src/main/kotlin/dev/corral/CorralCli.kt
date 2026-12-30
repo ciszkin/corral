@@ -1409,9 +1409,12 @@ object CorralCli {    // A record file means this is a device host (client mode)
 
     @JvmStatic
     fun main(args: Array<String>) {
-        unusableEnvCorralUrl(System.getenv())?.let {
-            System.err.println("corral: CORRAL_URL ($it) is not a usable URL - fix the env or the record file")
-            exitProcess(1)
+        // enroll validates only its winning URL source, so a valid --url overrides a bad CORRAL_URL.
+        if (args.firstOrNull() != "enroll") {
+            unusableEnvCorralUrl(System.getenv())?.let {
+                System.err.println("corral: CORRAL_URL ($it) is not a usable URL - fix the env or the record file")
+                exitProcess(1)
+            }
         }
         try {
             run(args)
@@ -1884,6 +1887,7 @@ object CorralCli {    // A record file means this is a device host (client mode)
                 println(value)
             }
             "machines" -> exitProcess(machinesCommand(args.drop(1)))
+            "enroll" -> exitProcess(enrollCommand(args.drop(1)))
             "install" -> exitProcess(runInstallCommand(args.drop(1)))
             "help" -> usage(0)
             else -> usage(2)
@@ -1918,6 +1922,7 @@ object CorralCli {    // A record file means this is a device host (client mode)
             "|avd [list|start A|stop A [--force]]" +
             "|access token mint|rotate [--role monitor|rule]" +
             "|$MACHINES_USAGE" +
+            "|$ENROLL_USAGE" +
             "|install [--home DIR] (interactive: profile agent|monitor|both)" +
             "|demo [--port P] [--speed X] [--loop] [--no-script] [--keep] [--plain] [--home DIR] | --clean" +
             "\n  selector: --serial S --model M --os V(min) --type usb|wifi|emulator --avd A" +

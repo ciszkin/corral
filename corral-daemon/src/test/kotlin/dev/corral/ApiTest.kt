@@ -9,10 +9,13 @@ import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.post
 import io.ktor.client.request.put
+import io.ktor.client.request.request
 import io.ktor.client.request.setBody
+import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import io.ktor.server.testing.ApplicationTestBuilder
@@ -29,7 +32,9 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.jsonArray
@@ -37,6 +42,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.nio.file.Files
 import java.nio.file.Path
+import java.time.Instant
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
 import kotlin.io.path.createTempDirectory
@@ -2567,11 +2573,12 @@ class ApiTest {
         wl: Path,
         source: () -> String? = { null },
         demo: Boolean = false,
+        enrollment: Enrollment = Enrollment(),
     ): AccessControl? {
         val access = if (demo) null else AccessControl(apiAccessFile(), wl, sourceAddressOf = { source() })
         application {
             corralModule(AppEnv(testDevices, LeaseManager(testDevices, db = null),
-                demo = demo, access = access, whitelistDir = wl))
+                demo = demo, access = access, whitelistDir = wl, enrollment = enrollment))
         }
         return access
     }
@@ -2907,6 +2914,720 @@ class ApiTest {
             assertEquals(expected, r.bodyAsText())
         }
         assertFalse(Files.exists(wl.resolve("desk-1")))
+    }
+
+    // ---- /api/enroll credential-free enrollment routes -------------------------------------
+
+    private val forbiddenSecretFieldNames = setOf("token", "otp", "credential", "secret")
+
+    private suspend fun HttpClient.enrollPost(
+        path: String,
+        body: String? = null,
+        ct: ContentType? = ContentType.Application.Json,
+        bearer: String? = null,
+        origin: String? = null,
+        xff: String? = null,
+    ): HttpResponse = post(path) {
+        bearer?.let { header(HttpHeaders.Authorization, "Bearer $it") }
+        origin?.let { header(HttpHeaders.Origin, it) }
+        xff?.let { header("X-Forwarded-For", it) }
+        if (ct != null) contentType(ct)
+        if (body != null) setBody(body)
+    }
+
+    private suspend fun HttpClient.enrollGet(path: String, bearer: String? = null): HttpResponse =
+        get(path) { bearer?.let { header(HttpHeaders.Authorization, "Bearer $it") } }
+
+    private fun assertNoSecretFields(body: String) {
+        assertFalse(body.contains(apiRuleToken), "response leaked the rule fixture bearer: $body")
+        assertFalse(body.contains(apiMonitorToken), "response leaked the monitor fixture bearer: $body")
+        fun walk(node: JsonElement) {
+            when (node) {
+                is JsonObject -> for ((k, v) in node) {
+                    assertFalse(k.lowercase() in forbiddenSecretFieldNames, "forbidden key '$k' in $body")
+                    walk(v)
+                }
+                is JsonArray -> node.forEach { walk(it) }
+                else -> Unit
+            }
+        }
+        val trimmed = body.trim()
+        if (trimmed.startsWith("{") || trimmed.startsWith("[")) walk(Json.parseToJsonElement(trimmed))
+        for (key in forbiddenSecretFieldNames) {
+            assertFalse(body.contains("\"$key\"", ignoreCase = true), "forbidden field \"$key\" in $body")
+        }
+    }
+
+    private fun JsonObject.str(key: String): String = getValue(key).jsonPrimitive.content
+    private fun JsonObject.strOrNull(key: String): String? =
+        get(key)?.takeIf { it != JsonNull }?.jsonPrimitive?.content
+
+    @Test fun enrollmentTokenlessCreateIs201WhileListApproveRejectRequireMachineAdmin() = testApplication {
+        val wl = apiWhitelistDir()
+        var source: String? = "100.64.0.100"
+        machinesApp(wl, source = { source })
+
+        assertEquals(HttpStatusCode.Unauthorized, client.get("/api/whoami").status)
+        val create = client.enrollPost(
+            "/api/enroll/requests",
+            """{"name":"desk-1","hostname":"desk-1.lan","role":"monitor","note":"front desk","token":"echo-me-not"}""",
+            xff = "203.0.113.250",
+        )
+        assertEquals(HttpStatusCode.Created, create.status, create.bodyAsText())
+        assertNoSecretFields(create.bodyAsText())
+        assertFalse(create.bodyAsText().contains("echo-me-not"), "unknown request fields must never echo")
+        val createdObj = Json.parseToJsonElement(create.bodyAsText()).jsonObject
+        val id = createdObj.str("requestId")
+        assertTrue(id.matches(Regex("[0-9a-f]{32}")), "requestId must be 32 lowercase hex chars: $id")
+        assertEquals("pending", createdObj.str("status"))
+        assertTrue(createdObj.str("pendingExpiresAt").endsWith("Z"))
+        assertTrue(Instant.parse(createdObj.str("pendingExpiresAt")).isAfter(Instant.now()))
+
+        for (r in listOf(
+            client.enrollGet("/api/enroll/requests"),
+            client.enrollPost("/api/enroll/requests/$id/approve", "{}"),
+            client.enrollPost("/api/enroll/requests/$id/approve", null, ct = null),
+            client.enrollPost("/api/enroll/requests/$id/reject", "{}"),
+            client.enrollPost("/api/enroll/requests/$id/reject", null, ct = null),
+        )) {
+            assertEquals(HttpStatusCode.Unauthorized, r.status, r.bodyAsText())
+            assertEquals(MISSING_TOKEN_BODY, r.bodyAsText())
+            assertNoSecretFields(r.bodyAsText())
+        }
+
+        for (r in listOf(
+            client.enrollGet("/api/enroll/requests", apiMonitorToken),
+            client.enrollPost("/api/enroll/requests/$id/approve", "{}", bearer = apiMonitorToken),
+            client.enrollPost("/api/enroll/requests/$id/approve", null, ct = null, bearer = apiMonitorToken),
+            client.enrollPost("/api/enroll/requests/$id/reject", "{}", bearer = apiMonitorToken),
+            client.enrollPost("/api/enroll/requests/$id/reject", null, ct = null, bearer = apiMonitorToken),
+        )) {
+            assertEquals(HttpStatusCode.Forbidden, r.status, r.bodyAsText())
+            assertContains(r.bodyAsText(), "machine:admin")
+            assertNoSecretFields(r.bodyAsText())
+        }
+
+        val listed = client.enrollGet("/api/enroll/requests", apiRuleToken)
+        assertEquals(HttpStatusCode.OK, listed.status, listed.bodyAsText())
+        assertNoSecretFields(listed.bodyAsText())
+        assertEquals(1, Json.parseToJsonElement(listed.bodyAsText()).jsonArray.size)
+
+        val poll = client.enrollGet("/api/enroll/requests/$id")
+        assertEquals(HttpStatusCode.OK, poll.status)
+        assertEquals("pending", Json.parseToJsonElement(poll.bodyAsText()).jsonObject.str("status"))
+        assertTrue(Whitelist.load(wl).isEmpty(), "monitor/tokenless refusals must not approve anything")
+
+        // The request ID is an opaque handle, never a bearer credential for any daemon route.
+        assertEquals(HttpStatusCode.Unauthorized, client.enrollGet("/api/devices", id).status)
+        assertEquals(HttpStatusCode.Unauthorized, client.enrollGet("/api/enroll/requests", id).status)
+        assertEquals(HttpStatusCode.Unauthorized, client.get("/api/whoami") {
+            header(HttpHeaders.Authorization, "Bearer $id")
+        }.status)
+    }
+
+    @Test fun enrollmentRequestedRuleApprovesWithEmptyObjectAsMonitorWithSocketIdentity() = testApplication {
+        val wl = apiWhitelistDir()
+        val start = 1_700_000_000_000L
+        var clock = start
+        val enrollment = Enrollment(now = { clock })
+        var source: String? = "100.64.0.101"
+        machinesApp(wl, source = { source }, enrollment = enrollment)
+
+        assertEquals(HttpStatusCode.Unauthorized, client.get("/api/whoami").status)
+        val create = client.enrollPost(
+            "/api/enroll/requests",
+            """{"name":"desk-a","hostname":"desk-a.lan","role":"rule","note":"shop fitter","ip":"203.0.113.66"}""",
+            xff = "198.51.100.99",
+        )
+        assertEquals(HttpStatusCode.Created, create.status, create.bodyAsText())
+        val created = Json.parseToJsonElement(create.bodyAsText()).jsonObject
+        val id = created.str("requestId")
+        assertEquals("pending", created.str("status"))
+        assertEquals(Instant.ofEpochMilli(start + Enrollment.PENDING_TTL_MS).toString(),
+            created.str("pendingExpiresAt"))
+
+        clock = start + 65_000L
+        val listed = client.enrollGet("/api/enroll/requests", apiRuleToken)
+        assertEquals(HttpStatusCode.OK, listed.status, listed.bodyAsText())
+        assertFalse(listed.bodyAsText().contains("203.0.113.66"), "body ip must never be used or stored")
+        assertFalse(listed.bodyAsText().contains("198.51.100.99"), "X-Forwarded-For must never be used or stored")
+        val rows = Json.parseToJsonElement(listed.bodyAsText()).jsonArray.map { it.jsonObject }
+        assertEquals(1, rows.size)
+        val card = rows.single()
+        assertEquals(id, card.str("requestId"))
+        assertEquals("desk-a", card.str("name"))
+        assertEquals("desk-a.lan", card.str("hostname"))
+        assertEquals("rule", card.str("role"), "list row role is the requested role")
+        assertEquals("shop fitter", card.str("note"))
+        assertEquals("100.64.0.101", card.str("sourceIp"))
+        assertEquals(65L, card.str("ageSeconds").toLong())
+        assertEquals(Instant.ofEpochMilli(start + Enrollment.PENDING_TTL_MS).toString(),
+            card.str("pendingExpiresAt"))
+        assertNoSecretFields(listed.bodyAsText())
+
+        // clock skew never produces a negative age
+        clock = start - 10_000L
+        val skewed = client.enrollGet("/api/enroll/requests", apiRuleToken)
+        assertEquals(0L, Json.parseToJsonElement(skewed.bodyAsText()).jsonArray[0]
+            .jsonObject.str("ageSeconds").toLong())
+        clock = start + 65_000L
+
+        val approve = client.enrollPost("/api/enroll/requests/$id/approve", "{}", bearer = apiRuleToken)
+        assertEquals(HttpStatusCode.OK, approve.status, approve.bodyAsText())
+        assertEquals("""{"status":"approved","name":"desk-a","role":"monitor"}""", approve.bodyAsText())
+        assertNoSecretFields(approve.bodyAsText())
+
+        assertTrue(Files.exists(wl.resolve("desk-a")), "approval must write the whitelist file")
+        val stored = Whitelist.load(wl).getValue("desk-a")
+        assertEquals("desk-a", stored.name)
+        assertEquals("100.64.0.101", stored.ip)
+        assertEquals(DaemonRole.MONITOR, stored.role, "empty {} approval defaults to monitor even for rule")
+        assertTrue(stored.enabled)
+        assertEquals("desk-a.lan", stored.hostname)
+        assertEquals("shop fitter", stored.note)
+        assertTrue(stored.created.endsWith("Z") && Instant.parse(stored.created).toEpochMilli() > 0)
+        val fileText = Files.readString(wl.resolve("desk-a"))
+        assertFalse(fileText.contains("203.0.113.66") || fileText.contains("198.51.100.99"))
+        assertEquals(Instant.ofEpochMilli(clock).epochSecond, Instant.parse(stored.created).epochSecond)
+
+        // Public poll works even with no source principal at all.
+        source = null
+        val poll = client.enrollGet("/api/enroll/requests/$id")
+        assertEquals(HttpStatusCode.OK, poll.status, poll.bodyAsText())
+        assertEquals("""{"status":"approved","name":"desk-a","role":"monitor"}""", poll.bodyAsText())
+        assertNoSecretFields(poll.bodyAsText())
+
+        // The approved socket source now authenticates as the new monitor machine.
+        source = "100.64.0.101"
+        val who = client.get("/api/whoami")
+        assertEquals(HttpStatusCode.OK, who.status, who.bodyAsText())
+        val whoObj = Json.parseToJsonElement(who.bodyAsText()).jsonObject
+        assertEquals("monitor", whoObj.str("role"))
+        assertEquals("desk-a", whoObj.str("machine"))
+    }
+
+    @Test fun enrollmentExplicitRuleApprovalCreatesRuleAndEmptyBodiesDefaultToMonitor() = testApplication {
+        val wl = apiWhitelistDir()
+        var source: String? = "100.64.0.102"
+        machinesApp(wl, source = { source })
+
+        suspend fun createReq(name: String, role: String?, octet: Int): String {
+            source = "100.64.0.$octet"
+            val rolePart = role?.let { ""","role":${jsonStr(it)}""" } ?: ""
+            val r = client.enrollPost("/api/enroll/requests",
+                """{"name":${jsonStr(name)},"hostname":"${name}.lan"$rolePart}""")
+            assertEquals(HttpStatusCode.Created, r.status, r.bodyAsText())
+            return Json.parseToJsonElement(r.bodyAsText()).jsonObject.str("requestId")
+        }
+
+        // Requested monitor, explicitly approved as rule -> RULE entry and rule principal.
+        val ruleId = createReq("desk-r", "monitor", 161)
+        val ruleApprove = client.enrollPost("/api/enroll/requests/$ruleId/approve", """{"role":"rule"}""",
+            bearer = apiRuleToken)
+        assertEquals(HttpStatusCode.OK, ruleApprove.status, ruleApprove.bodyAsText())
+        assertEquals("""{"status":"approved","name":"desk-r","role":"rule"}""", ruleApprove.bodyAsText())
+        assertEquals(DaemonRole.RULE, Whitelist.load(wl).getValue("desk-r").role)
+        val rulePoll = client.enrollGet("/api/enroll/requests/$ruleId")
+        assertEquals("""{"status":"approved","name":"desk-r","role":"rule"}""", rulePoll.bodyAsText())
+
+        source = "100.64.0.161"
+        val who = client.get("/api/whoami")
+        assertEquals(HttpStatusCode.OK, who.status)
+        assertEquals("rule", Json.parseToJsonElement(who.bodyAsText()).jsonObject.str("role"))
+        assertEquals("desk-r", Json.parseToJsonElement(who.bodyAsText()).jsonObject.str("machine"))
+        // A whitelisted rule machine's socket address carries machine:admin.
+        assertEquals(HttpStatusCode.OK, client.enrollGet("/api/enroll/requests").status)
+
+        // Empty body with no Content-Type defaults to monitor; so does {"role":null}.
+        val emptyId = createReq("desk-empty", "rule", 162)
+        val emptyApprove = client.enrollPost("/api/enroll/requests/$emptyId/approve", null,
+            ct = null, bearer = apiRuleToken)
+        assertEquals(HttpStatusCode.OK, emptyApprove.status, emptyApprove.bodyAsText())
+        assertEquals("monitor", Json.parseToJsonElement(emptyApprove.bodyAsText()).jsonObject.str("role"))
+        assertEquals(DaemonRole.MONITOR, Whitelist.load(wl).getValue("desk-empty").role)
+
+        val nullRoleId = createReq("desk-null", null, 163)
+        val nullApprove = client.enrollPost("/api/enroll/requests/$nullRoleId/approve", """{"role":null}""",
+            bearer = apiRuleToken)
+        assertEquals(HttpStatusCode.OK, nullApprove.status, nullApprove.bodyAsText())
+        assertEquals("monitor", Json.parseToJsonElement(nullApprove.bodyAsText()).jsonObject.str("role"))
+
+        // Unrecognized approve role -> 400 and leaves the request pending with no entry.
+        val badRoleId = createReq("desk-badrole", "rule", 164)
+        for (body in listOf("""{"role":"admin"}""", """{"role":"RULE"}""", """{"role":""}""")) {
+            val bad = client.enrollPost("/api/enroll/requests/$badRoleId/approve", body, bearer = apiRuleToken)
+            assertEquals(HttpStatusCode.BadRequest, bad.status, bad.bodyAsText())
+        }
+        assertFalse(Files.exists(wl.resolve("desk-badrole")))
+        assertEquals("pending", Json.parseToJsonElement(
+            client.enrollGet("/api/enroll/requests/$badRoleId").bodyAsText()).jsonObject.str("status"))
+    }
+
+    @Test fun enrollmentRejectWritesNoFileAndPollsRejected() = testApplication {
+        val wl = apiWhitelistDir()
+        var source: String? = "100.64.0.103"
+        machinesApp(wl, source = { source })
+
+        val c1 = client.enrollPost("/api/enroll/requests",
+            """{"name":"rej-a","hostname":"rej-a.lan","role":"rule"}""")
+        assertEquals(HttpStatusCode.Created, c1.status)
+        val id1 = Json.parseToJsonElement(c1.bodyAsText()).jsonObject.str("requestId")
+
+        val rej1 = client.enrollPost("/api/enroll/requests/$id1/reject", "{}", bearer = apiRuleToken)
+        assertEquals(HttpStatusCode.OK, rej1.status, rej1.bodyAsText())
+        assertEquals("""{"status":"rejected","name":"rej-a","role":"rule"}""", rej1.bodyAsText())
+        assertFalse(Files.exists(wl.resolve("rej-a")))
+        val poll1 = client.enrollGet("/api/enroll/requests/$id1")
+        assertEquals(HttpStatusCode.OK, poll1.status)
+        assertEquals("""{"status":"rejected","name":"rej-a","role":"rule"}""", poll1.bodyAsText())
+
+        source = "100.64.0.104"
+        val c2 = client.enrollPost("/api/enroll/requests",
+            """{"name":"rej-b","hostname":"rej-b.lan"}""")
+        val id2 = Json.parseToJsonElement(c2.bodyAsText()).jsonObject.str("requestId")
+        val rej2 = client.enrollPost("/api/enroll/requests/$id2/reject", null, ct = null, bearer = apiRuleToken)
+        assertEquals(HttpStatusCode.OK, rej2.status, rej2.bodyAsText())
+        assertEquals("rejected", Json.parseToJsonElement(rej2.bodyAsText()).jsonObject.str("status"))
+        assertEquals("monitor", Json.parseToJsonElement(rej2.bodyAsText()).jsonObject.str("role"))
+        assertFalse(Files.exists(wl.resolve("rej-b")))
+
+        assertEquals("[]", client.enrollGet("/api/enroll/requests", apiRuleToken).bodyAsText())
+        assertTrue(Whitelist.load(wl).isEmpty())
+        assertEquals(HttpStatusCode.Unauthorized, client.get("/api/whoami").status)
+
+        // Non-pending action IDs are 404.
+        assertEquals(HttpStatusCode.NotFound,
+            client.enrollPost("/api/enroll/requests/$id1/approve", "{}", bearer = apiRuleToken).status)
+        assertEquals(HttpStatusCode.NotFound,
+            client.enrollPost("/api/enroll/requests/$id1/reject", "{}", bearer = apiRuleToken).status)
+        assertFalse(Files.exists(wl.resolve("rej-a")))
+    }
+
+    @Test fun enrollmentUnknownExpiredPurgedPollsByteIdentical404AndTerminalActions404() = testApplication {
+        val wl = apiWhitelistDir()
+        val start = 1_700_000_000_000L
+        var clock = start
+        val enrollment = Enrollment(now = { clock })
+        var source: String? = "100.64.0.105"
+        machinesApp(wl, source = { source }, enrollment = enrollment)
+
+        suspend fun newReq(name: String, octet: Int): String {
+            source = "100.64.0.$octet"
+            val r = client.enrollPost("/api/enroll/requests",
+                """{"name":${jsonStr(name)},"hostname":"$name.lan"}""")
+            assertEquals(HttpStatusCode.Created, r.status, r.bodyAsText())
+            return Json.parseToJsonElement(r.bodyAsText()).jsonObject.str("requestId")
+        }
+
+        val unknownId = "0000000000000000000000000000dead"
+        val unknownPoll = client.enrollGet("/api/enroll/requests/$unknownId")
+        assertEquals(HttpStatusCode.NotFound, unknownPoll.status)
+        val expiredBody = """{"status":"expired","name":null,"role":null}"""
+        assertEquals(expiredBody, unknownPoll.bodyAsText())
+        val shortUnknown = client.enrollGet("/api/enroll/requests/nope")
+        assertEquals(HttpStatusCode.NotFound, shortUnknown.status)
+        assertEquals(expiredBody, shortUnknown.bodyAsText())
+        assertEquals(HttpStatusCode.NotFound,
+            client.enrollPost("/api/enroll/requests/$unknownId/approve", "{}", bearer = apiRuleToken).status)
+        assertEquals(HttpStatusCode.NotFound,
+            client.enrollPost("/api/enroll/requests/$unknownId/reject", "{}", bearer = apiRuleToken).status)
+
+        val expId = newReq("exp-item", 106)
+        val rejId = newReq("rej-item", 107)
+        val appId = newReq("app-item", 108)
+        assertEquals(HttpStatusCode.OK, client.enrollPost("/api/enroll/requests/$rejId/reject", "{}", bearer = apiRuleToken).status)
+        assertEquals(HttpStatusCode.OK, client.enrollPost("/api/enroll/requests/$appId/approve", "{}", bearer = apiRuleToken).status)
+
+        // Retained terminal states poll 200 just before retention expires.
+        clock = start + Enrollment.PENDING_TTL_MS - 1
+        assertEquals("rejected", Json.parseToJsonElement(
+            client.enrollGet("/api/enroll/requests/$rejId").bodyAsText()).jsonObject.str("status"))
+        assertEquals("approved", Json.parseToJsonElement(
+            client.enrollGet("/api/enroll/requests/$appId").bodyAsText()).jsonObject.str("status"))
+
+        // Already-terminal actions are 404 and never rewrite the approved entry.
+        assertEquals(HttpStatusCode.NotFound,
+            client.enrollPost("/api/enroll/requests/$appId/approve", """{"role":"rule"}""", bearer = apiRuleToken).status)
+        assertEquals(HttpStatusCode.NotFound,
+            client.enrollPost("/api/enroll/requests/$appId/reject", "{}", bearer = apiRuleToken).status)
+        assertEquals(HttpStatusCode.NotFound,
+            client.enrollPost("/api/enroll/requests/$rejId/approve", "{}", bearer = apiRuleToken).status)
+        assertEquals(DaemonRole.MONITOR, Whitelist.load(wl).getValue("app-item").role)
+
+        clock = start + Enrollment.PENDING_TTL_MS
+        for (id in listOf(expId, rejId)) {
+            val r = client.enrollGet("/api/enroll/requests/$id")
+            assertEquals(HttpStatusCode.NotFound, r.status)
+            assertEquals(expiredBody, r.bodyAsText())
+            assertEquals(HttpStatusCode.NotFound,
+                client.enrollPost("/api/enroll/requests/$id/approve", "{}", bearer = apiRuleToken).status)
+            assertEquals(HttpStatusCode.NotFound,
+                client.enrollPost("/api/enroll/requests/$id/reject", "{}", bearer = apiRuleToken).status)
+        }
+        assertFalse(Files.exists(wl.resolve("exp-item")))
+        assertFalse(Files.exists(wl.resolve("rej-item")))
+        assertEquals("[]", client.enrollGet("/api/enroll/requests", apiRuleToken).bodyAsText())
+
+        // Purged approved record answers the exact same 404 bytes.
+        clock = start + Enrollment.PENDING_TTL_MS + Enrollment.TERMINAL_TTL_MS
+        val purgedPoll = client.enrollGet("/api/enroll/requests/$appId")
+        assertEquals(HttpStatusCode.NotFound, purgedPoll.status)
+        assertEquals(expiredBody, purgedPoll.bodyAsText())
+        assertEquals(HttpStatusCode.NotFound,
+            client.enrollPost("/api/enroll/requests/$appId/approve", "{}", bearer = apiRuleToken).status)
+    }
+
+    @Test fun enrollmentRejectsInvalidMetadataLoopbackAndUntrustedSources() = testApplication {
+        val wl = apiWhitelistDir()
+        var source: String? = "100.64.0.110"
+        machinesApp(wl, source = { source })
+
+        for (loop in listOf("127.0.0.1", "127.200.10.9", "::1", "0:0:0:0:0:0:0:1")) {
+            source = loop
+            val r = client.enrollPost("/api/enroll/requests",
+                """{"name":"loop-desk","hostname":"loop.lan","ip":"100.64.0.200"}""",
+                xff = "100.64.0.201")
+            assertEquals(HttpStatusCode.BadRequest, r.status, "loopback $loop must be 400: ${r.bodyAsText()}")
+        }
+        for (badSource in listOf<String?>(null, "", "not-an-ip", "example.com", "100.64.0.999")) {
+            source = badSource
+            val r = client.enrollPost("/api/enroll/requests",
+                """{"name":"src-desk","hostname":"src.lan"}""")
+            assertEquals(HttpStatusCode.BadRequest, r.status, "source=$badSource must be 400: ${r.bodyAsText()}")
+        }
+
+        source = "100.64.0.110"
+        val badBodies = listOf(
+            "{}",
+            """{"hostname":"host-1"}""",
+            """{"name":"","hostname":"host-1"}""",
+            """{"name":"   ","hostname":"host-1"}""",
+            """{"name":"Desk","hostname":"host-1"}""",
+            """{"name":"../desk","hostname":"host-1"}""",
+            """{"name":"${"a".repeat(64)}","hostname":"host-1"}""",
+            """{"name":"desk-1"}""",
+            """{"name":"desk-1","hostname":""}""",
+            """{"name":"desk-1","hostname":"  "}""",
+            """{"name":"desk-1","hostname":"bad#host"}""",
+            """{"name":"desk-1","hostname":"\"quoted\""}""",
+            """{"name":"desk-1","hostname":"${"h".repeat(254)}"}""",
+            """{"name":"desk-1","hostname":"host-1","role":"admin"}""",
+            """{"name":"desk-1","hostname":"host-1","role":"RULE"}""",
+            """{"name":"desk-1","hostname":"host-1","role":""}""",
+            """{"name":"desk-1","hostname":"host-1","note":"rack #3"}""",
+            """{"name":"desk-1","hostname":"host-1","note":"bad\nnote"}""",
+            """{"name":123,"hostname":"host-1"}""",
+        )
+        for (body in badBodies) {
+            val r = client.enrollPost("/api/enroll/requests", body)
+            assertEquals(HttpStatusCode.BadRequest, r.status, "expected 400 for $body -> ${r.bodyAsText()}")
+            assertContains(Json.parseToJsonElement(r.bodyAsText()).jsonObject.keys, "error")
+            assertNoSecretFields(r.bodyAsText())
+        }
+        assertTrue(Whitelist.load(wl).isEmpty())
+        assertFalse(Files.exists(wl))
+        assertEquals("[]", client.enrollGet("/api/enroll/requests", apiRuleToken).bodyAsText())
+
+        // Absent role and note default to monitor and "".
+        val minimal = client.enrollPost("/api/enroll/requests", """{"name":"desk-min","hostname":"host-min"}""")
+        assertEquals(HttpStatusCode.Created, minimal.status, minimal.bodyAsText())
+        val row = Json.parseToJsonElement(
+            client.enrollGet("/api/enroll/requests", apiRuleToken).bodyAsText()).jsonArray.single().jsonObject
+        assertEquals("monitor", row.str("role"))
+        assertEquals("", row.str("note"))
+    }
+
+    @Test fun enrollmentMalformedJsonIs400AndWrongContentTypeIs415() = testApplication {
+        val wl = apiWhitelistDir()
+        val source: String? = "100.64.0.111"
+        machinesApp(wl, source = { source })
+
+        for (body in listOf("{not json", """{"name":""")) {
+            val r = client.enrollPost("/api/enroll/requests", body)
+            assertEquals(HttpStatusCode.BadRequest, r.status, "malformed create -> ${r.bodyAsText()}")
+            assertContains(r.bodyAsText(), "error")
+        }
+        val goodBody = """{"name":"ct-desk","hostname":"ct.lan"}"""
+        for (ct in listOf(null, ContentType.Text.Plain, ContentType.Application.Xml, ContentType.Text.Html)) {
+            val r = client.enrollPost("/api/enroll/requests", goodBody, ct = ct)
+            assertEquals(HttpStatusCode.UnsupportedMediaType, r.status, "ct=$ct -> ${r.bodyAsText()}")
+        }
+        // Charset parameter on application/json is still JSON.
+        val withCharset = client.enrollPost("/api/enroll/requests", goodBody,
+            ct = ContentType.parse("application/json; charset=UTF-8"))
+        assertEquals(HttpStatusCode.Created, withCharset.status, withCharset.bodyAsText())
+        val id = Json.parseToJsonElement(withCharset.bodyAsText()).jsonObject.str("requestId")
+
+        assertEquals(HttpStatusCode.BadRequest,
+            client.enrollPost("/api/enroll/requests/$id/approve", "{not json", bearer = apiRuleToken).status)
+        assertEquals(HttpStatusCode.BadRequest,
+            client.enrollPost("/api/enroll/requests/$id/approve", """{"role":123}""", bearer = apiRuleToken).status)
+        assertEquals(HttpStatusCode.UnsupportedMediaType,
+            client.enrollPost("/api/enroll/requests/$id/approve", "{}", ct = ContentType.Text.Plain, bearer = apiRuleToken).status)
+        assertEquals(HttpStatusCode.UnsupportedMediaType,
+            client.enrollPost("/api/enroll/requests/$id/approve", "{}", ct = null, bearer = apiRuleToken).status)
+
+        assertEquals(HttpStatusCode.BadRequest,
+            client.enrollPost("/api/enroll/requests/$id/reject", "{not json", bearer = apiRuleToken).status)
+        assertEquals(HttpStatusCode.UnsupportedMediaType,
+            client.enrollPost("/api/enroll/requests/$id/reject", "{}", ct = ContentType.Text.Plain, bearer = apiRuleToken).status)
+        assertEquals(HttpStatusCode.UnsupportedMediaType,
+            client.enrollPost("/api/enroll/requests/$id/reject", "{}", ct = null, bearer = apiRuleToken).status)
+
+        assertEquals("pending", Json.parseToJsonElement(
+            client.enrollGet("/api/enroll/requests/$id").bodyAsText()).jsonObject.str("status"))
+        assertTrue(Whitelist.load(wl).isEmpty())
+    }
+
+    @Test fun enrollmentMutationsRefuseForeignOriginWithoutSideEffects() = testApplication {
+        val wl = apiWhitelistDir()
+        val source: String? = "100.64.0.112"
+        machinesApp(wl, source = { source })
+
+        val foreign = "https://evil.example"
+        val badCreate = client.enrollPost("/api/enroll/requests",
+            """{"name":"evil-desk","hostname":"evil.lan"}""", origin = foreign)
+        assertEquals(HttpStatusCode.Forbidden, badCreate.status, badCreate.bodyAsText())
+
+        val ok = client.enrollPost("/api/enroll/requests", """{"name":"good-desk","hostname":"good.lan"}""")
+        assertEquals(HttpStatusCode.Created, ok.status)
+        val id = Json.parseToJsonElement(ok.bodyAsText()).jsonObject.str("requestId")
+
+        assertEquals(HttpStatusCode.Forbidden,
+            client.enrollPost("/api/enroll/requests/$id/approve", "{}", bearer = apiRuleToken, origin = foreign).status)
+        assertEquals(HttpStatusCode.Forbidden,
+            client.enrollPost("/api/enroll/requests/$id/reject", "{}", bearer = apiRuleToken, origin = foreign).status)
+
+        // Port-mismatched loopback Origin against the request Host is foreign too.
+        val portMismatch = client.post("/api/enroll/requests/$id/approve") {
+            header(HttpHeaders.Authorization, "Bearer $apiRuleToken")
+            header(HttpHeaders.Host, "localhost:8798")
+            header(HttpHeaders.Origin, "http://localhost:9999")
+            contentType(ContentType.Application.Json)
+            setBody("{}")
+        }
+        assertEquals(HttpStatusCode.Forbidden, portMismatch.status, portMismatch.bodyAsText())
+
+        assertEquals("pending", Json.parseToJsonElement(
+            client.enrollGet("/api/enroll/requests/$id").bodyAsText()).jsonObject.str("status"))
+        assertTrue(Whitelist.load(wl).isEmpty())
+        assertEquals(1, Json.parseToJsonElement(
+            client.enrollGet("/api/enroll/requests", apiRuleToken).bodyAsText()).jsonArray.size)
+    }
+
+    @Test fun enrollmentDuplicatesAgainstPendingAndWhitelistNameOrIpAre409() = testApplication {
+        val wl = apiWhitelistDir()
+        Whitelist.write(wl, MachineEntry(name = "taken-on", ip = "100.64.0.121",
+            role = DaemonRole.MONITOR, enabled = true))
+        Whitelist.write(wl, MachineEntry(name = "taken-off", ip = "100.64.0.122",
+            role = DaemonRole.RULE, enabled = false))
+        var source: String? = "100.64.0.123"
+        machinesApp(wl, source = { source })
+
+        suspend fun expect409(body: String, from: String) {
+            source = from
+            val r = client.enrollPost("/api/enroll/requests", body)
+            assertEquals(HttpStatusCode.Conflict, r.status, "expected 409 for $body from $from -> ${r.bodyAsText()}")
+            assertTrue(Json.parseToJsonElement(r.bodyAsText()).jsonObject.str("error").isNotBlank())
+            assertNoSecretFields(r.bodyAsText())
+        }
+
+        val first = client.enrollPost("/api/enroll/requests", """{"name":"pend-dup","hostname":"h1"}""")
+        assertEquals(HttpStatusCode.Created, first.status)
+        expect409("""{"name":"pend-dup","hostname":"h2"}""", "100.64.0.124")
+        expect409("""{"name":"taken-on","hostname":"h3"}""", "100.64.0.125")
+        expect409("""{"name":"taken-off","hostname":"h4"}""", "100.64.0.126")
+        expect409("""{"name":"fresh-ip-a","hostname":"h5"}""", "100.64.0.121")
+        expect409("""{"name":"fresh-ip-b","hostname":"h6"}""", "100.64.0.122")
+
+        // Enabled/disabled flags on existing entries never change their IP/role.
+        assertEquals("100.64.0.121", Whitelist.load(wl).getValue("taken-on").ip)
+        assertEquals(DaemonRole.RULE, Whitelist.load(wl).getValue("taken-off").role)
+        assertEquals(1, Json.parseToJsonElement(
+            client.enrollGet("/api/enroll/requests", apiRuleToken).bodyAsText()).jsonArray.size)
+    }
+
+    @Test fun enrollmentApprovalTimeConflictPreservesExistingWhitelistAndStaysPending() = testApplication {
+        val wl = apiWhitelistDir()
+        var source: String? = "100.64.0.130"
+        machinesApp(wl, source = { source })
+
+        val c1 = client.enrollPost("/api/enroll/requests",
+            """{"name":"race-name","hostname":"race.lan","role":"rule","note":"requested"}""")
+        assertEquals(HttpStatusCode.Created, c1.status)
+        val id1 = Json.parseToJsonElement(c1.bodyAsText()).jsonObject.str("requestId")
+
+        assertEquals(HttpStatusCode.Created, client.rulePost("/api/machines",
+            """{"name":"race-name","ip":"100.64.0.199","role":"rule","note":"keeper"}""").status)
+        val race1 = client.enrollPost("/api/enroll/requests/$id1/approve", "{}", bearer = apiRuleToken)
+        assertEquals(HttpStatusCode.Conflict, race1.status, race1.bodyAsText())
+        assertNoSecretFields(race1.bodyAsText())
+        val kept = Whitelist.load(wl).getValue("race-name")
+        assertEquals("100.64.0.199", kept.ip)
+        assertEquals(DaemonRole.RULE, kept.role)
+        assertEquals("keeper", kept.note)
+        assertEquals("pending", Json.parseToJsonElement(
+            client.enrollGet("/api/enroll/requests/$id1").bodyAsText()).jsonObject.str("status"))
+
+        source = "100.64.0.131"
+        val c2 = client.enrollPost("/api/enroll/requests",
+            """{"name":"race-ip","hostname":"race2.lan"}""")
+        val id2 = Json.parseToJsonElement(c2.bodyAsText()).jsonObject.str("requestId")
+        assertEquals(HttpStatusCode.Created, client.rulePost("/api/machines",
+            """{"name":"other-holder","ip":"100.64.0.131","role":"monitor"}""").status)
+        val race2 = client.enrollPost("/api/enroll/requests/$id2/approve", "{}", bearer = apiRuleToken)
+        assertEquals(HttpStatusCode.Conflict, race2.status, race2.bodyAsText())
+        assertFalse(Files.exists(wl.resolve("race-ip")))
+        assertEquals("100.64.0.131", Whitelist.load(wl).getValue("other-holder").ip)
+        assertEquals("pending", Json.parseToJsonElement(
+            client.enrollGet("/api/enroll/requests/$id2").bodyAsText()).jsonObject.str("status"))
+    }
+
+    @Test fun enrollmentRateLimitedReturns429WithRetryAfterHeaderAndBody() = testApplication {
+        val wl = apiWhitelistDir()
+        val start = 1_700_000_000_000L
+        val enrollment = Enrollment(now = { start })
+        val source: String? = "100.64.0.140"
+        machinesApp(wl, source = { source }, enrollment = enrollment)
+
+        for (i in 0 until Enrollment.MAX_PENDING_PER_SOURCE) {
+            val r = client.enrollPost("/api/enroll/requests",
+                """{"name":"cap-$i","hostname":"cap-$i.lan"}""")
+            assertEquals(HttpStatusCode.Created, r.status, r.bodyAsText())
+            assertNoSecretFields(r.bodyAsText())
+        }
+        val refused = client.enrollPost("/api/enroll/requests", """{"name":"cap-over","hostname":"cap-over.lan"}""")
+        assertEquals(HttpStatusCode.TooManyRequests, refused.status, refused.bodyAsText())
+        assertEquals(ContentType.Application.Json, refused.contentType()?.withoutParameters())
+        val headerVal = refused.headers[HttpHeaders.RetryAfter]
+        assertNotNull(headerVal, "429 must carry Retry-After")
+        assertTrue(headerVal!!.all { it.isDigit() }, "Retry-After must be integer seconds: $headerVal")
+        val bodyObj = Json.parseToJsonElement(refused.bodyAsText()).jsonObject
+        assertEquals(headerVal.toLong(), bodyObj.str("retryAfterSeconds").toLong())
+        assertTrue(bodyObj.str("error").isNotBlank())
+        assertNoSecretFields(refused.bodyAsText())
+
+        val rows = Json.parseToJsonElement(
+            client.enrollGet("/api/enroll/requests", apiRuleToken).bodyAsText()).jsonArray
+        assertEquals(Enrollment.MAX_PENDING_PER_SOURCE, rows.size)
+        assertEquals(listOf("cap-0", "cap-1", "cap-2"), rows.map { it.jsonObject.str("name") })
+        assertEquals(0L, rows.first().jsonObject.str("ageSeconds").toLong())
+    }
+
+    private suspend fun assertAllEnrollmentRoutes409(client: HttpClient, label: String, adminBearer: String?) {
+        val id = "0123456789abcdef0123456789abcdef"
+        val responses = listOf(
+            client.enrollPost("/api/enroll/requests", """{"name":"mode-desk","hostname":"mode.lan"}"""),
+            client.enrollGet("/api/enroll/requests/$id"),
+            client.enrollGet("/api/enroll/requests", adminBearer),
+            client.enrollPost("/api/enroll/requests/$id/approve", "{}", bearer = adminBearer),
+            client.enrollPost("/api/enroll/requests/$id/reject", "{}", bearer = adminBearer),
+            client.enrollPost("/api/enroll/requests/$id/approve", null, ct = null, bearer = adminBearer),
+            client.enrollPost("/api/enroll/requests/$id/reject", null, ct = null, bearer = adminBearer),
+        )
+        for (r in responses) {
+            assertEquals(HttpStatusCode.Conflict, r.status, "$label -> ${r.status}: ${r.bodyAsText()}")
+            assertNoSecretFields(r.bodyAsText())
+        }
+    }
+
+    @Test fun enrollmentLegacyLocalNullAccessAnswers409OnEveryRoute() = testApplication {
+        val wl = apiWhitelistDir()
+        application {
+            corralModule(AppEnv(testDevices, LeaseManager(testDevices, db = null),
+                access = null, whitelistDir = wl))
+        }
+        assertAllEnrollmentRoutes409(client, "legacy-local access=null tokenless", null)
+        assertAllEnrollmentRoutes409(client, "legacy-local access=null bearer", apiRuleToken)
+        assertTrue(Whitelist.load(wl).isEmpty())
+    }
+
+    @Test fun enrollmentLegacyLocalNonTokenAccessAnswers409AndStaysNonToken() = testApplication {
+        val wl = apiWhitelistDir()
+        val access = AccessControl(apiAccessFile().resolveSibling("absent-access"), wl)
+        assertFalse(access.tokenMode)
+        application {
+            corralModule(AppEnv(testDevices, LeaseManager(testDevices, db = null),
+                access = access, whitelistDir = wl))
+        }
+        assertAllEnrollmentRoutes409(client, "legacy-local tokenMode=false tokenless", null)
+        assertAllEnrollmentRoutes409(client, "legacy-local tokenMode=false bearer", apiRuleToken)
+        assertFalse(access.tokenMode, "enrollment routes must not latch token mode on")
+        assertTrue(Whitelist.load(wl).isEmpty())
+    }
+
+    @Test fun enrollmentDemoWithoutAccessAnswers409OnEveryRoute() = testApplication {
+        val wl = apiWhitelistDir()
+        val access = machinesApp(wl, demo = true)
+        assertNull(access)
+        assertAllEnrollmentRoutes409(client, "demo access=null tokenless", null)
+        assertAllEnrollmentRoutes409(client, "demo access=null bearer", apiRuleToken)
+        assertTrue(Whitelist.load(wl).isEmpty())
+    }
+
+    @Test fun enrollmentDemoWithTokenAccessAnswers409AndKeepsTokenModeLatched() = testApplication {
+        val wl = apiWhitelistDir()
+        val source: String? = "100.64.0.150"
+        val access = AccessControl(apiAccessFile(), wl, sourceAddressOf = { source })
+        assertTrue(access.tokenMode)
+        application {
+            corralModule(AppEnv(testDevices, LeaseManager(testDevices, db = null),
+                demo = true, access = access, whitelistDir = wl))
+        }
+        assertAllEnrollmentRoutes409(client, "demo with token access (bearer)", apiRuleToken)
+        // Public routes bypass the gate, reach the demo check tokenless and answer 409.
+        assertEquals(HttpStatusCode.Conflict,
+            client.enrollPost("/api/enroll/requests", """{"name":"mode-desk","hostname":"mode.lan"}""").status)
+        assertEquals(HttpStatusCode.Conflict,
+            client.enrollGet("/api/enroll/requests/0123456789abcdef0123456789abcdef").status)
+        assertTrue(access.tokenMode, "demo refusal must not change the latched token mode")
+        assertTrue(Whitelist.load(wl).isEmpty())
+    }
+
+    @Test fun enrollmentResponsesNeverContainBearerTokensOrSecretFields() = testApplication {
+        val wl = apiWhitelistDir()
+        var source: String? = "100.64.0.151"
+        machinesApp(wl, source = { source })
+        val bodies = mutableListOf<String>()
+
+        suspend fun collect(r: HttpResponse): HttpResponse { bodies += r.bodyAsText(); return r }
+
+        val c1 = collect(client.enrollPost("/api/enroll/requests",
+            """{"name":"sec-a","hostname":"sec-a.lan","role":"rule","note":"n"}"""))
+        assertEquals(HttpStatusCode.Created, c1.status)
+        val id1 = Json.parseToJsonElement(c1.bodyAsText()).jsonObject.str("requestId")
+        val c2 = collect(client.enrollPost("/api/enroll/requests",
+            """{"name":"sec-b","hostname":"sec-b.lan"}"""))
+        val id2 = Json.parseToJsonElement(c2.bodyAsText()).jsonObject.str("requestId")
+
+        collect(client.enrollGet("/api/enroll/requests/$id1"))
+        collect(client.enrollGet("/api/enroll/requests", apiRuleToken))
+        collect(client.enrollPost("/api/enroll/requests/$id1/approve", "{}", bearer = apiRuleToken))
+        collect(client.enrollGet("/api/enroll/requests/$id1"))
+        collect(client.enrollPost("/api/enroll/requests/$id2/reject", "{}", bearer = apiRuleToken))
+        collect(client.enrollGet("/api/enroll/requests/$id2"))
+        collect(client.enrollGet("/api/enroll/requests/does-not-exist"))
+        collect(client.enrollPost("/api/enroll/requests/does-not-exist/approve", "{}", bearer = apiRuleToken))
+        collect(client.enrollPost("/api/enroll/requests", "{}"))
+        collect(client.enrollPost("/api/enroll/requests", "{not json"))
+        collect(client.enrollPost("/api/enroll/requests", "{}", ct = ContentType.Text.Plain))
+        collect(client.enrollGet("/api/enroll/requests"))
+        collect(client.enrollGet("/api/enroll/requests", apiMonitorToken))
+        collect(client.enrollPost("/api/enroll/requests/$id2/approve", "{}", bearer = apiMonitorToken))
+
+        // Fill pending up to the per-source cap from an IP that is not already whitelisted.
+        source = "100.64.0.152"
+        for (i in 0 until Enrollment.MAX_PENDING_PER_SOURCE) {
+            assertEquals(HttpStatusCode.Created,
+                collect(client.enrollPost("/api/enroll/requests",
+                    """{"name":"sec-cap-$i","hostname":"sec-cap-$i.lan"}""")).status)
+        }
+        assertEquals(HttpStatusCode.TooManyRequests,
+            collect(client.enrollPost("/api/enroll/requests",
+                """{"name":"sec-cap-over","hostname":"sec-cap-over.lan"}""")).status)
+
+        assertTrue(bodies.isNotEmpty())
+        bodies.forEach { assertNoSecretFields(it) }
     }
 
     private suspend fun WebSocketSession.nextText() =

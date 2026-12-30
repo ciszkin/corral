@@ -114,6 +114,21 @@ import kotlinx.serialization.json.decodeFromJsonElement
 @Serializable data class MachineUpsertRequest(val name: String? = null, val ip: String? = null,
     val role: String? = null, val note: String? = null, val enabled: Boolean? = null)
 
+@Serializable data class EnrollmentCreateRequest(val name: String? = null,
+    val hostname: String? = null, val role: String? = null, val note: String? = null)
+
+@Serializable data class EnrollmentCreatedResponse(val requestId: String,
+    val status: String, val pendingExpiresAt: String)
+
+@Serializable data class EnrollmentRequestResponse(val requestId: String, val name: String,
+    val hostname: String, val role: String, val note: String, val sourceIp: String,
+    val ageSeconds: Long, val pendingExpiresAt: String)
+
+@Serializable data class EnrollmentStatusResponse(val status: String,
+    val name: String?, val role: String?)
+
+@Serializable data class EnrollmentApproveRequest(val role: String? = null)
+
 @Serializable data class DoctorLayer(val layer: String, val status: String, val detail: String)
 
 @Serializable data class DoctorResponse(val adb: String, val layers: List<DoctorLayer>)
@@ -160,6 +175,8 @@ class AppEnv(
     val whitelistDir: Path = Whitelist.defaultDir(),
     /** Expected install records and their live check; null in demo or when not configured. */
     val provenance: BuildProvenance? = null,
+    /** Memory-only credential-free enrollment queue (token mode only; routes refuse otherwise). */
+    val enrollment: Enrollment = Enrollment(),
 )
 
 /** Any control char (C0 + DEL) smuggled into a value could inject lines or corrupt env/rules files. */
@@ -311,6 +328,7 @@ internal fun Application.corralModule(env: AppEnv, hosts: HostAllowList = HostAl
     })
     routing {
         machinesRoutes(env, hosts)
+        enrollmentRoutes(env, hosts)
         webSocket("/ws/events") {
             val ev = env.events
                 ?: run { close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "corral: events not configured")); return@webSocket }

@@ -151,6 +151,7 @@ class AccessControl(
         sourceAddress: String? = null,
     ): AccessDecision {
         val current = current() ?: return AccessDecision.Allow
+        if (isPublicEnrollmentRoute(method, path)) return AccessDecision.Allow
         val principal = resolve(current, bearer, sourceAddress) ?: return AccessDecision.Unauthorized
         return authorize(current, principal, method, path) ?: AccessDecision.Allow
     }
@@ -240,6 +241,7 @@ class AccessControl(
                 path == "/api/whoami" -> RouteRule(Capability.PRINCIPAL)
                 path == "/api/config" -> RouteRule(Capability.CONFIG_READ)
                 path == "/api/machines" -> RouteRule(Capability.MACHINE_ADMIN)
+                path == "/api/enroll/requests" -> RouteRule(Capability.MACHINE_ADMIN)
                 path == "/api/devices" || path == "/api/status" || path == "/api/doctor" ||
                     path == "/api/queue" || path == "/api/check" || path == "/api/emulators" ||
                     path == "/api/update" -> RouteRule(Capability.POOL_READ)
@@ -256,6 +258,10 @@ class AccessControl(
                 path == "/mcp" -> RouteRule(Capability.MCP)
                 path == "/api/machines" -> RouteRule(Capability.MACHINE_ADMIN)
                 segments.size == 3 && segments[0] == "api" && segments[1] == "machines" ->
+                    RouteRule(Capability.MACHINE_ADMIN)
+                segments.size == 5 && segments[0] == "api" && segments[1] == "enroll" &&
+                    segments[2] == "requests" &&
+                    (segments[4] == "approve" || segments[4] == "reject") ->
                     RouteRule(Capability.MACHINE_ADMIN)
                 path == "/api/leases" -> RouteRule(Capability.LEASE_WRITE)
                 segments.size == 5 && segments[0] == "api" && segments[1] == "leases" &&
@@ -297,6 +303,22 @@ val PrincipalKey = AttributeKey<Principal>("corral.principal")
 
 const val MISSING_TOKEN_BODY = "corral: access token required (see ~/.config/corral/access)"
 
+/**
+ * The only two public enrollment route shapes: collection POST `/api/enroll/requests` and
+ * four-segment status GET `/api/enroll/requests/<non-empty-id>`. No trailing slash, empty id,
+ * query string or prefix sibling qualifies; collection GET and approve/reject are never public.
+ */
+internal fun isPublicEnrollmentRoute(method: String, path: String): Boolean {
+    if ('?' in path || '#' in path) return false
+    val segments = path.split('/').drop(1)
+    return when (method) {
+        "POST" -> path == "/api/enroll/requests"
+        "GET" -> segments.size == 4 && segments[0] == "api" && segments[1] == "enroll" &&
+            segments[2] == "requests" && segments[3].isNotEmpty()
+        else -> false
+    }
+}
+
 /** `Authorization: Bearer <token>` → token; any other scheme is unauthenticated, never guessed. */
 fun bearerToken(header: String?): String? {
     val value = header?.trim() ?: return null
@@ -310,6 +332,7 @@ fun bearerToken(header: String?): String? {
  */
 fun Application.installAccessControl(access: AccessControl) = intercept(ApplicationCallPipeline.Plugins) {
     if (!access.tokenMode) return@intercept   // legacy-local, latched at start: no gate
+    if (isPublicEnrollmentRoute(call.request.httpMethod.value, call.request.path())) return@intercept
     val current = access.current() ?: return@intercept
     val principal = access.resolve(
         current,

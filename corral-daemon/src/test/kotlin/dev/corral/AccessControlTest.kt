@@ -1,5 +1,6 @@
 package dev.corral
 
+import io.ktor.client.HttpClient
 import io.ktor.client.plugins.websocket.DefaultClientWebSocketSession
 import io.ktor.client.plugins.websocket.WebSockets
 import io.ktor.client.plugins.websocket.webSocketSession
@@ -1059,5 +1060,181 @@ class AccessControlTest {
             "disabling a machine must drop its MCP session; last status was $last")
         withTimeout(5_000) { while (leases.queueSnapshot().isNotEmpty()) delay(10) }
         claim.cancelAndJoin()
+    }
+
+    // ---- enrollment gate exception and rule-only classification -----------------------------
+
+    private val machineAdminEnrollmentShapes = listOf(
+        "GET" to "/api/enroll/requests",
+        "POST" to "/api/enroll/requests/abc123/approve",
+        "POST" to "/api/enroll/requests/abc123/reject",
+        "POST" to "/api/enroll/requests//approve",
+    )
+
+    private val unclassifiedEnrollmentShapes = listOf(
+        "GET" to "/api/enroll",
+        "GET" to "/api/enroll/",
+        "POST" to "/api/enroll",
+        "GET" to "/api/enroll/requests/",
+        "POST" to "/api/enroll/requests/",
+        "POST" to "/api/enroll/requests/abc123",
+        "PUT" to "/api/enroll/requests",
+        "DELETE" to "/api/enroll/requests",
+        "PUT" to "/api/enroll/requests/abc123",
+        "DELETE" to "/api/enroll/requests/abc123",
+        "PATCH" to "/api/enroll/requests/abc123",
+        "GET" to "/api/enroll/requests/abc123/",
+        "GET" to "/api/enroll/requests/abc123/extra",
+        "GET" to "/api/enroll/requests/abc123/approve",
+        "GET" to "/api/enroll/requests/abc123/reject",
+        "POST" to "/api/enroll/requests/abc123/other",
+        "POST" to "/api/enroll/requests/abc123/approve/",
+        "POST" to "/api/enroll/requests/abc123/reject/extra",
+        "POST" to "/api/enroll/requests/abc123/approve/deep",
+        "DELETE" to "/api/enroll/requests/abc123/reject",
+        "POST" to "/api/enroll/requestsXYZ",
+        "GET" to "/api/enroll/requestsXYZ/abc123",
+    )
+
+    @Test fun enrollmentDecideMatrixClassifiesOnlyExactShapes() {
+        val wl = whitelistDir()
+        addMachine(wl, "rule-src", "100.64.0.9", DaemonRole.RULE)
+        val access = AccessControl(accessFile(), wl)
+
+        val publicShapes = listOf(
+            "POST" to "/api/enroll/requests",
+            "GET" to "/api/enroll/requests/abc123",
+            "GET" to "/api/enroll/requests/0123456789abcdef0123456789abcdef",
+        )
+        for ((m, p) in publicShapes) {
+            assertEquals(AccessDecision.Allow, access.decide(m, p, null, null), "$m $p tokenless null source")
+            assertEquals(AccessDecision.Allow, access.decide(m, p, null, "127.0.0.1"), "$m $p loopback")
+            assertEquals(AccessDecision.Allow, access.decide(m, p, "garbage", "100.64.0.50"),
+                "$m $p must bypass even a bad bearer")
+            assertEquals(AccessDecision.Allow, access.decide(m, p, monitor, "100.64.0.50"), "$m $p monitor")
+        }
+
+        for ((m, p) in machineAdminEnrollmentShapes) {
+            assertEquals(AccessDecision.Unauthorized, access.decide(m, p, null, null), "$m $p tokenless")
+            assertEquals(AccessDecision.Unauthorized, access.decide(m, p, null, "100.64.0.50"), "$m $p unknown src")
+            assertEquals(AccessDecision.Unauthorized, access.decide(m, p, "bad-bearer", "100.64.0.50"), "$m $p bad bearer")
+            val mon = access.decide(m, p, monitor, null)
+            assertTrue(mon is AccessDecision.Forbidden, "$m $p monitor bearer must be 403, got $mon")
+            assertEquals(AccessDecision.Allow, access.decide(m, p, rule, null), "$m $p rule bearer")
+            assertEquals(AccessDecision.Allow, access.decide(m, p, null, "100.64.0.9"), "$m $p rule machine src")
+        }
+
+        for ((m, p) in unclassifiedEnrollmentShapes) {
+            assertEquals(AccessDecision.Unauthorized, access.decide(m, p, null, null), "$m $p tokenless")
+            assertEquals(AccessDecision.Unauthorized, access.decide(m, p, null, "100.64.0.50"), "$m $p unknown src")
+            for (bearer in listOf(monitor, rule)) {
+                val d = access.decide(m, p, bearer, null)
+                assertTrue(d is AccessDecision.Forbidden && "unknown route" in d.reason,
+                    "$m $p bearer must be unknown-route 403, got $d")
+            }
+            val srcRule = access.decide(m, p, null, "100.64.0.9")
+            assertTrue(srcRule is AccessDecision.Forbidden, "$m $p rule machine src must be 403, got $srcRule")
+        }
+
+        // decide() given raw strings containing query/fragment suffixes never treats them as public.
+        for ((m, p) in listOf(
+            "POST" to "/api/enroll/requests?x=1",
+            "GET" to "/api/enroll/requests/abc123?x=1",
+        )) {
+            assertEquals(AccessDecision.Unauthorized, access.decide(m, p, null, null))
+            assertTrue(access.decide(m, p, rule, null) is AccessDecision.Forbidden)
+        }
+
+        // Legacy-local gate stays inert; the route layer answers its own 409.
+        val legacy = AccessControl(accessFile().resolveSibling("absent"), wl)
+        assertFalse(legacy.tokenMode)
+        assertEquals(AccessDecision.Allow, legacy.decide("GET", "/api/enroll/requests", null, null))
+    }
+
+    private suspend fun HttpClient.enrollMatrixStatus(
+        method: String,
+        path: String,
+        bearer: String? = null,
+        body: String? = null,
+    ): Pair<HttpStatusCode, String> {
+        val r = request(path) {
+            this.method = HttpMethod.parse(method)
+            bearer?.let { header(HttpHeaders.Authorization, "Bearer $it") }
+            if (method == "POST" || method == "PUT" || method == "PATCH") {
+                contentType(ContentType.Application.Json)
+                setBody(body ?: if (path.endsWith("/approve")) "{}" else """{"name":"matrix-desk","hostname":"matrix.lan"}""")
+            }
+        }
+        return r.status to r.bodyAsText()
+    }
+
+    @Test fun enrollmentHttpGateBypassesOnlyTwoPublicShapesAndDeniesByDefault() = testApplication {
+        val wl = whitelistDir()
+        addMachine(wl, "mon-machine", "100.64.0.220", DaemonRole.MONITOR)
+        addMachine(wl, "rule-machine", "100.64.0.221", DaemonRole.RULE)
+        var source: String? = "100.64.0.210"
+        val access = AccessControl(accessFile(), wl, sourceAddressOf = { source })
+        val devices = listOf(Device("dev1", "device"))
+        corral(AppEnv({ devices }, LeaseManager({ devices }, null), access = access, whitelistDir = wl))
+
+        // Two public shapes pass the gate with no bearer, no whitelisted source and even a garbage bearer.
+        val (createStatus, createBody) = client.enrollMatrixStatus("POST", "/api/enroll/requests")
+        assertEquals(HttpStatusCode.Created, createStatus, createBody)
+        val id = Json.parseToJsonElement(createBody).jsonObject.getValue("requestId").jsonPrimitive.content
+
+        source = null
+        assertEquals(HttpStatusCode.OK,
+            client.enrollMatrixStatus("GET", "/api/enroll/requests/$id").first)
+        source = "127.0.0.1"
+        assertEquals(HttpStatusCode.OK,
+            client.enrollMatrixStatus("GET", "/api/enroll/requests/$id").first)
+        assertEquals(HttpStatusCode.OK,
+            client.enrollMatrixStatus("GET", "/api/enroll/requests/$id", bearer = "garbage").first)
+        source = "100.64.0.211"
+        assertEquals(HttpStatusCode.Created,
+            client.enrollMatrixStatus("POST", "/api/enroll/requests", bearer = "garbage",
+                body = """{"name":"matrix-desk-2","hostname":"matrix2.lan"}""").first)
+
+        // MACHINE_ADMIN shapes: tokenless 401, monitor bearer/source 403, rule bearer/source allowed.
+        source = "100.64.0.210"
+        val adminHttp = listOf(
+            "GET" to "/api/enroll/requests",
+            "POST" to "/api/enroll/requests/$id/approve",
+            "POST" to "/api/enroll/requests/$id/reject",
+        )
+        // Check refusals before rule approval, because approval whitelists source 100.64.0.210 itself.
+        for ((m, p) in adminHttp) {
+            assertEquals(HttpStatusCode.Unauthorized, client.enrollMatrixStatus(m, p).first, "$m $p tokenless")
+            assertEquals(HttpStatusCode.Forbidden,
+                client.enrollMatrixStatus(m, p, bearer = monitor).first, "$m $p monitor bearer")
+        }
+        source = "100.64.0.220"
+        for ((m, p) in adminHttp) {
+            assertEquals(HttpStatusCode.Forbidden, client.enrollMatrixStatus(m, p).first, "$m $p monitor machine")
+        }
+        source = "100.64.0.210"
+        for ((m, p) in adminHttp) {
+            assertAllowed(client.enrollMatrixStatus(m, p, bearer = rule).first, "$m $p rule bearer")
+        }
+        source = "100.64.0.221"
+        assertEquals(HttpStatusCode.OK, client.enrollMatrixStatus("GET", "/api/enroll/requests").first)
+
+        // Every other enrollment-shaped path/method: 401 tokenless, 403 with rule or monitor bearer.
+        for ((m, p) in unclassifiedEnrollmentShapes) {
+            source = "100.64.0.212"
+            val (noAuth, body401) = client.enrollMatrixStatus(m, p)
+            assertEquals(HttpStatusCode.Unauthorized, noAuth, "$m $p tokenless -> $body401")
+            assertEquals(MISSING_TOKEN_BODY, body401)
+            source = "127.0.0.1"
+            assertEquals(HttpStatusCode.Unauthorized, client.enrollMatrixStatus(m, p).first, "$m $p loopback")
+            source = "100.64.0.212"
+            val (ruleStatus, ruleBody) = client.enrollMatrixStatus(m, p, bearer = rule)
+            assertEquals(HttpStatusCode.Forbidden, ruleStatus, "$m $p rule bearer -> $ruleBody")
+            assertEquals(HttpStatusCode.Forbidden,
+                client.enrollMatrixStatus(m, p, bearer = monitor).first, "$m $p monitor bearer")
+            source = "100.64.0.221"
+            assertEquals(HttpStatusCode.Forbidden, client.enrollMatrixStatus(m, p).first,
+                "$m $p rule machine source must be 403")
+        }
     }
 }

@@ -1345,6 +1345,160 @@ closing that machine's open WebSocket and MCP sessions while other machines'
 sessions stay open. Rotating the access file still revokes every session of
 the old token generation.
 
+### Credential-free enrollment (`corral enroll`)
+
+An agent machine with no token can ask to be whitelisted, and a rule operator
+approves or rejects the request from the console. The daemon adds the entry by
+the agent's captured socket IP; no token is minted, sent or stored on the
+agent. Enrollment runs only on an access-file daemon in token mode (not
+legacy-local, not `corral demo`); in any other mode every enrollment route
+answers `409` and the agent's `corral enroll` exits non-zero.
+
+On the agent (with `corral` on PATH), targeting a daemon bound to its tailnet
+address via `CORRAL_BIND`:
+
+```sh
+corral enroll [--url URL] [--name N] [--role monitor|rule] [--note T]
+corral enroll --url http://100.x.y.z:8798 --name my-laptop --role monitor --note "lab agent"
+```
+
+The command POSTs `/api/enroll/requests` with no credential, then runs a
+2-second poll (`GET /api/enroll/requests/<requestId>` every 2 seconds) until
+the request is approved, rejected or expired. Flags and exact defaults:
+
+- **URL precedence.** The precedence is explicit `--url`, then a non-blank
+  `CORRAL_URL`, then the install record (`~/.config/corral/url`), then the
+  local default `http://127.0.0.1:8798`. A bare `host:port` value gains
+  `http://`; only `http` and `https` schemes are accepted and a trailing
+  slash is trimmed. Only the winning URL source is
+  validated: an unusable explicit `--url` or non-blank `CORRAL_URL` exits `2`
+  with a `corral: enrollment ... is not a usable URL` error instead of
+  silently falling through to the next source, and an explicit valid `--url`
+  overrides even an invalid `CORRAL_URL`.
+- **Name default.** An explicit `--name` must already match
+  `[a-z0-9][a-z0-9._-]{0,62}` (1-63 characters, starting with a lowercase
+  letter or digit) or the command exits `2` without sending anything.
+  Without `--name`, the default name comes from the short hostname (the
+  reported hostname before its first `.`): lowercased, every character
+  outside `a-z`, `0-9`, `.`, `_` and `-` replaced with `-`, leading characters
+  that are not `a-z` or `0-9` dropped, truncated to 63 characters, and
+  falling back to `machine` if the result is not a valid machine name.
+- **Hostname default.** The `hostname` sent in the request is self-reported at
+  request time from the existing OS/environment machine-hostname ladder: the
+  first non-blank of `COMPUTERNAME`, `HOSTNAME`, then the OS hostname
+  (`InetAddress.getLocalHost().hostName`, never reverse DNS of an IP
+  address), or `unknown` if none is available. It is stored as informational
+  metadata only and is never used for matching.
+- **Role and note defaults.** `--role` defaults to `monitor` (only `monitor`
+  or `rule` are accepted; anything else exits `2`). `--note` defaults to
+  empty, is trimmed, and must be at most 512 characters with no control
+  characters, no `#` and no matching surrounding quotes. Repeating a flag or
+  passing an unknown flag exits `2` with usage.
+
+**Warning: nothing is written or delivered on the agent.** On every path
+(approved, rejected, expired, refused, rate-limited or interrupted) there are
+no agent writes to disk and no credential delivery to the agent: `corral enroll`
+writes no file, reads no local access/token file, sends no `Authorization`
+header and follows no HTTP redirects. Nothing is downloaded, copied or
+installed on the agent. The single durable write is on the daemon host:
+`whitelist.d/<name>` created by the operator's approval.
+
+In the console (rule consoles only; the **Machines** section under Settings
+requires `machine:admin`), each pending request appears as a pending card
+in a "Pending enrollment requests" group above the machine rows, refreshed
+every 2 seconds while connected and granted `machine:admin` (oldest first).
+Each card shows the requested name, a `requested role: ...` pill, the
+captured socket IP, the hostname labelled `(self-reported, unverified)`,
+`age <n>s` and `expires <pendingExpiresAt>`, and the note when non-blank:
+
+- **Approve (default monitor).** The "Approve as" picker starts at the
+  default monitor role (`monitor`) even when `rule` was requested. Approving
+  with `monitor` needs no second dialog and immediately writes
+  `whitelist.d/<name>` with the captured socket IP, `CORRAL_MACHINE_ENABLED=true`
+  and the selected role.
+- **Rule approval keeps the rule second confirmation.** Choosing `rule` in
+  the picker only changes the picker. Clicking Approve with `rule` opens the
+  existing rule second confirmation dialog naming leases, config writes,
+  emulator control and `/mcp`. Cancelling it writes nothing and leaves the
+  request pending.
+- **Reject.** Reject calls `/api/enroll/requests/<id>/reject`, writes nothing
+  to `whitelist.d` and removes the card once refreshed.
+
+Operators can also drive the same rule-only API directly with a rule bearer
+token (`GET /api/enroll/requests`, `POST /api/enroll/requests/<id>/approve`
+with `{}` for `monitor` or `{"role":"rule"}` for `rule` - an empty body or
+`{"role":null}` also defaults to `monitor` - and `POST .../reject`). Once
+approved, manage or revoke the entry with `corral machines list`, `show`,
+`disable` or `remove` (or `corral machines add` directly on the daemon host
+as above, which never needed enrollment in the first place).
+
+Outcomes on the agent:
+
+- **Approved.** Approval is live-reloaded on the daemon on the next request.
+  The poll answers `200` with `{"status":"approved","name":...,"role":...}`
+  carrying the approved role, and `corral enroll` exits `0` after printing
+  "enrolled as <name> (<role>) - this machine is authorized by its tailnet IP"
+  (for the example: "enrolled as my-laptop (monitor) - this machine is authorized by its tailnet IP").
+  From then on, point the agent's client at the daemon URL (`CORRAL_URL` or
+  the install record) and run `corral` commands normally: with no local
+  access file the CLI sends no `Authorization` header and is matched by its
+  socket IP (and if a valid bearer is presented, that bearer still wins over
+  the whitelist). Revoke on the daemon with `corral machines disable <name>`
+  or `corral machines remove <name> --yes`.
+- **Rejected.** Reject writes no whitelist entry. The poll answers `200`
+  with `"status":"rejected"`, `corral enroll` prints
+  `corral: enrollment request rejected` on stderr and exits non-zero (`1`).
+- **Expired or dropped by restart.** A pending request has a 10-minute expiry
+  reported in `pendingExpiresAt` (10 minutes from creation), and approved or
+  rejected records remain pollable for 10 minutes after the decision before
+  being purged. Expired, purged and unknown ids all answer the same `404`
+  with `{"status":"expired","name":null,"role":null}`, and `corral enroll`
+  exits `1` with `corral: enrollment request expired` (or
+  `corral: enrollment request expired (or unknown to the daemon)` after a
+  `404`). The queue is memory-only, so a daemon restart drops pending requests
+  along with the rate history: the agent's next poll gets `404` and the agent
+  exits `1`. After reject, expiry or restart, run `corral enroll` again to
+  submit a fresh request.
+
+Conflicts and limits (all enforced by the daemon, with a lazy time sweep on
+access and no background reaper):
+
+- **Duplicates (`409`).** Create refuses (`409`, agent exits `1`) when the
+  name is already pending, or when the name or the source socket IP already
+  exists in `whitelist.d` (even if that entry is disabled).
+- **Approve-time race (`409`).** Approval re-checks `whitelist.d` and is
+  never an upsert: if the name or socket IP was added meanwhile (by
+  `corral machines add`, a hand edit or another approval), approve answers
+  `409`, leaves existing entries untouched and keeps the request pending so
+  you can resolve the conflict or Reject it. An unknown, expired or
+  already-decided id answers `404` on approve/reject; an invalid approve role
+  answers `400` and leaves the request pending.
+- **Queue caps and creation rate (`429`).** The queue holds at most 3 pending
+  requests per source IP and 20 pending requests globally (at most 3 pending
+  from any one socket address, 20 pending across all sources combined), and
+  allows at most 5 successfully created requests per 10 minutes per source IP.
+  Only successfully created requests count toward the 5-per-10-minute window
+  (`400` and `409` refusals do not). Exceeding a cap or the rate answers `429`
+  with an integer `Retry-After` header (whole seconds to wait) and
+  `retryAfterSeconds` in the body. `corral enroll` does not retry creation: it
+  prints the HTTP failure with `(retry after Ns)` when present and exits `1`.
+  Re-run after the wait, or after an operator decides on an existing card.
+
+**Direct tailnet source identity is required.** Enrollment binds authority
+to the socket peer IP only: `X-Forwarded-For` is never trusted and body IPs
+or hostnames never choose the address. The agent must reach the daemon over
+a direct tailnet link (daemon bound to its tailnet IP with `CORRAL_BIND`,
+WireGuard cryptokey routing, no subnet router in between) and the console's
+socket IP is what you verify against `tailscale status` or the tailnet admin
+console. Do not enroll through a proxy, TLS terminator or NAT/port forward:
+a loopback proxy makes every source loopback (refused), and a non-loopback
+proxy or NAT makes every client share one address, so approving would grant
+the middlebox's address to everyone behind it. For any proxy, TLS
+terminator, NAT/port-forward or subnet-router deployment - and any host
+whose source address is rewritten - keep bearer token authentication (the
+existing `access` file bearer tokens) instead of the whitelist or
+`corral enroll`.
+
 ## `corral doctor`
 
 `corral doctor` is the health check. It reports, in one pass:
